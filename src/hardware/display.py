@@ -1162,23 +1162,41 @@ class Display:
                 if in_dither and now_h >= hold_until:
                     self._hybrid_in_dither = False
                     in_dither = False
-                    if pwm_budget < 80:
-                        pwm_budget = 224
+                    # Comment (invariant): Restore probe budget to 256B on hold expiry because shm_pwm_flag=0 pauses compositor budget scaling; without this, 80<=pwm_budget<total_pwm_b traps the frame in dither indefinitely.
+                    if pwm_budget < 256:
+                        pwm_budget = 256
                         if _shm_b is not None and len(_shm_b) >= 40:
-                            _shm_b[36:40] = struct.pack("<I", 224)
+                            _shm_b[36:40] = struct.pack("<I", 256)
                 elif not in_dither and pwm_budget < 80:
                     self._hybrid_dither_hold_until = now_h + 1.0
                     self._hybrid_in_dither = True
                     in_dither = True
+                overflow_pages = None
                 if not in_dither:
-                    total_pwm_b = 0
+                    page_costs = []
                     for p in range(8):
                         x_b = (int.from_bytes(c_hi[p][1], "little") ^ int.from_bytes(c_lo[p][1], "little")).to_bytes(128, "little")
-                        total_pwm_b += 128 - x_b.count(0)
-                    # Comment (invariant): Promote all 8 pages coherently to full-frame 8-bit dither whenever total_pwm_b exceeds pwm_budget so adjacent 8px strips never tear or flash between 3-phase PWM and 1-bit stipple during scaled/zoomed playback.
-                    if total_pwm_b > pwm_budget:
-                        in_dither = True
-                if in_dither:
+                        page_costs.append(128 - x_b.count(0))
+                    # Comment (decision): Per-page Hybrid PWM+dither packs the lightest gray pages into pwm_budget for 3-phase PWM and swaps only overflow pages to static 8-bit dither (0 PWM delta bytes) so part of the frame stays in PWM during heavy gray scenes.
+                    if sum(page_costs) > pwm_budget:
+                        used_b = 0
+                        kept_gray = 0
+                        overflow_pages = set()
+                        for p in sorted(range(8), key=lambda idx: page_costs[idx]):
+                            cost = page_costs[p]
+                            if cost == 0:
+                                continue
+                            if used_b + cost <= pwm_budget:
+                                used_b += cost
+                                kept_gray += 1
+                            else:
+                                overflow_pages.add(p)
+                        if kept_gray == 0:
+                            self._hybrid_dither_hold_until = now_h + 1.0
+                            self._hybrid_in_dither = True
+                            in_dither = True
+                            overflow_pages = None
+                if in_dither or overflow_pages:
                     src_l = gray_planes[3] if (len(gray_planes) >= 4 and gray_planes[3] is not None) else None
                     if src_l is not None:
                         if self.invert_mode:
@@ -1187,10 +1205,21 @@ class Display:
                         if getattr(self, "_gray_scaled_source", False) and d_algo in ("bayer8", "bayer4", "bayer2", "cluster"):
                             d_algo = "ign"
                         d_img = self._apply_dither_img(src_l, algo=d_algo)
-                        c_hi = self._compile_page_buffers(d_img, getattr(self, "_ui_pages_hi", None))
-                        self._ui_pages_hi = c_hi
-                        c_ph1 = None
-                        c_lo = None
+                        c_dither = self._compile_page_buffers(d_img, getattr(self, "_ui_pages_hi", None))
+                        if in_dither:
+                            c_hi = c_dither
+                            self._ui_pages_hi = c_hi
+                            c_ph1 = None
+                            c_lo = None
+                        else:
+                            c_hi = list(c_hi)
+                            c_ph1 = list(c_ph1)
+                            c_lo = list(c_lo)
+                            for p in overflow_pages:
+                                c_hi[p] = c_dither[p]
+                                c_ph1[p] = c_dither[p]
+                                c_lo[p] = c_dither[p]
+                            self._ui_pages_hi = c_hi
 
         shm = getattr(self, "_shm", None)
         if shm is not None:
