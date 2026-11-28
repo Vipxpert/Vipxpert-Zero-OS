@@ -145,19 +145,24 @@ class LockScreenApp(BaseApp):
         if getattr(self, "_phys_ready", False):
             return
         self._phys_ready = True
-        raw_dn = self.ui.db.get_setting("scn_pond_drops", "2")
-        drop_n = 2 if raw_dn in ("4", "5") else max(1, min(8, int(raw_dn)))
+        raw_dn = self.ui.db.get_setting("scn_pond_drops", "1")
+        drop_n = 1 if raw_dn in ("2", "4", "5") else max(1, min(8, int(raw_dn)))
         self.pond_ripples = [[64.0, 36.0, 6.0, 44.0]]
-        self.pond_drops = [[random.randint(14, 114), float(-i * 18 - random.randint(0, 10)), random.randint(22, 50)] for i in range(drop_n)]
+        self.pond_drops = [[random.randint(14, 114), float(-i * 45 - random.randint(10, 35)), random.randint(24, 50)] for i in range(drop_n)]
         self.pond_ripple_spd = float(self.ui.db.get_setting("scn_pond_spd", "1.85"))
         self.pond_storm = 0
-        self.star_cx, self.star_cy = 64.0, 32.0
+        self.pond_show_leaves = self.ui.db.get_setting("scn_pond_leaves", "1") != "0"
+        self.pond_show_koi = self.ui.db.get_setting("scn_pond_koi", "1") != "0"
+        self.pond_show_rain = self.ui.db.get_setting("scn_pond_rain", "1") != "0"
+        self.star_cx = float(self.ui.db.get_setting("scn_star_cx", "64.0"))
+        self.star_cy = float(self.ui.db.get_setting("scn_star_cy", "32.0"))
         self.star_speed = float(self.ui.db.get_setting("scn_star_spd", "0.85"))
         self.stars_3d = [[random.uniform(-60, 60), random.uniform(-32, 32), random.uniform(4, 64)] for _ in range(36)]
         self.meteors = []
         b_spd = float(self.ui.db.get_setting("scn_bnc_spd", "1.8"))
         self.bnc_x, self.bnc_y = 42.0, 22.0
-        self.bnc_vx, self.bnc_vy = b_spd, round(b_spd * 0.72, 2)
+        self.bnc_vx = float(self.ui.db.get_setting("scn_bnc_vx", str(b_spd)))
+        self.bnc_vy = float(self.ui.db.get_setting("scn_bnc_vy", str(round(b_spd * 0.72, 2))))
         self.bnc_w, self.bnc_h = 26, 13
         self.bnc_shape = int(self.ui.db.get_setting("scn_bnc_shape", "0")) % 3
         self.bnc_walls = 0
@@ -166,7 +171,30 @@ class LockScreenApp(BaseApp):
         self.grass_wind = float(self.ui.db.get_setting("scn_grass_wind", "1.35"))
         self.grass_target_wind = self.grass_wind
         self.grass_height = int(self.ui.db.get_setting("scn_grass_ht", "14"))
-        self.fireflies = [[random.uniform(6, 122), random.uniform(8, 42), random.uniform(0, 6.28)] for _ in range(6)]
+        ff_n = max(1, min(14, int(self.ui.db.get_setting("scn_grass_ff", "6"))))
+        self.fireflies = [[random.uniform(6, 122), random.uniform(8, 42), random.uniform(0, 6.28)] for _ in range(ff_n)]
+
+    def _save_ambient_physics_state(self, scene_id: str):
+        db = getattr(self.ui, "db", None)
+        if not db:
+            return
+        if scene_id == "ambient_pond":
+            db.set_setting("scn_pond_leaves", "1" if getattr(self, "pond_show_leaves", True) else "0")
+            db.set_setting("scn_pond_koi", "1" if getattr(self, "pond_show_koi", True) else "0")
+            db.set_setting("scn_pond_rain", "1" if getattr(self, "pond_show_rain", True) else "0")
+            return
+        if scene_id == "ambient_stars":
+            db.set_setting("scn_star_cx", f"{self.star_cx:.1f}")
+            db.set_setting("scn_star_cy", f"{self.star_cy:.1f}")
+            db.set_setting("scn_star_spd", f"{self.star_speed:.2f}")
+        elif scene_id == "ambient_bounce":
+            db.set_setting("scn_bnc_vx", f"{self.bnc_vx:.2f}")
+            db.set_setting("scn_bnc_vy", f"{self.bnc_vy:.2f}")
+            db.set_setting("scn_bnc_shape", str(int(self.bnc_shape) % 3))
+        elif scene_id == "ambient_grass":
+            db.set_setting("scn_grass_wind", f"{self.grass_target_wind:.2f}")
+            db.set_setting("scn_grass_ht", str(int(self.grass_height)))
+            db.set_setting("scn_grass_ff", str(max(1, min(14, len(self.fireflies)))))
 
     def _get_enabled_slots(self):
         db = self.ui.db
@@ -1529,15 +1557,35 @@ finally:
         if action not in ("DOWN", "REPEAT", "CLICK"):
             return
         if scene_id == "ambient_pond":
-            if action == "CLICK" and key in "123456789":
+            if action == "DOWN" and key in "123456":
                 idx = int(key) - 1
-                gx = 22 + (idx % 3) * 42 + random.randint(-6, 6)
-                gy = 18 + (idx // 3) * 18 + random.randint(-4, 4)
-                self.pond_ripples.append([float(gx), float(gy), 1.0, 32.0])
+                gx = float(26 + (idx % 3) * 38 + random.randint(-5, 5))
+                gy = float(22 + (idx // 3) * 22 + random.randint(-4, 4))
+                if not hasattr(self, "pond_pebbles"):
+                    self.pond_pebbles = []
+                # [sx0, sy0, tx, ty, u_flight]
+                self.pond_pebbles.append([gx + random.uniform(-8.0, 8.0), -3.0, gx, gy, 0.0])
+            elif action == "CLICK" and key == "7":
+                self.pond_show_leaves = not getattr(self, "pond_show_leaves", True)
+                self._save_ambient_physics_state("ambient_pond")
+                if hasattr(self.ui, "show_toast"):
+                    self.ui.show_toast("Pond: Leaves ON" if self.pond_show_leaves else "Pond: Leaves OFF", duration=1.0)
+            elif action == "CLICK" and key == "8":
+                self.pond_show_koi = not getattr(self, "pond_show_koi", True)
+                self._save_ambient_physics_state("ambient_pond")
+                if hasattr(self.ui, "show_toast"):
+                    self.ui.show_toast("Pond: Koi ON" if self.pond_show_koi else "Pond: Koi OFF", duration=1.0)
+            elif action == "CLICK" and key == "9":
+                self.pond_show_rain = not getattr(self, "pond_show_rain", True)
+                self._save_ambient_physics_state("ambient_pond")
+                if hasattr(self.ui, "show_toast"):
+                    self.ui.show_toast("Pond: Rain ON" if self.pond_show_rain else "Pond: Rain OFF", duration=1.0)
             elif action == "CLICK" and key == "0":
                 self.pond_storm = 8
                 for _ in range(5):
-                    self.pond_ripples.append([float(random.randint(12, 116)), float(random.randint(16, 56)), 1.0, 34.0])
+                    gy = random.randint(18, 54)
+                    depth_u = max(0.0, min(1.0, (gy - 18.0) / 37.0))
+                    self.pond_ripples.append([float(random.randint(12, 116)), float(gy), 1.8, 34.0 + 12.0 * depth_u, 1.15, 0.36 + 0.20 * depth_u, 1.08])
         elif scene_id == "ambient_stars":
             if key == "4":
                 self.star_cx = max(16.0, self.star_cx - 6.0)
@@ -1589,6 +1637,8 @@ finally:
                 self.fireflies = self.fireflies[-14:]
             elif key == "0" and action == "CLICK":
                 self.grass_target_wind, self.grass_height = 0.5, 22
+        if scene_id in ("ambient_stars", "ambient_bounce", "ambient_grass"):
+            self._save_ambient_physics_state(scene_id)
         self.ui.request_render()
 
     async def handle_key(self, action: str, key: str):
@@ -2301,17 +2351,17 @@ finally:
                 u_s = max(0.0, min(1.0, el_s / dur_s))
                 p_s = 1.0 - ((1.0 - u_s) ** 3)
                 d_dir = getattr(self, "_scn_trans_dir", 1)
-                shift = int(round(128.0 * p_s))
+                shift = int(round(64.0 * p_s))
                 new_im = self.display.image.copy()
                 self.display.draw.rectangle((0, 0, 127, 63), fill=0)
                 if d_dir >= 0:
-                    # B (Next): slide left
-                    self.display.image.paste(prev_scn, (-shift, 0))
-                    self.display.image.paste(new_im, (128 - shift, 0))
+                    # B (Next): scroll lockscreen down
+                    self.display.image.paste(prev_scn, (0, shift))
+                    self.display.image.paste(new_im, (0, shift - 64))
                 else:
-                    # A (Prev): slide right
-                    self.display.image.paste(prev_scn, (shift, 0))
-                    self.display.image.paste(new_im, (shift - 128, 0))
+                    # A (Prev): scroll lockscreen up
+                    self.display.image.paste(prev_scn, (0, -shift))
+                    self.display.image.paste(new_im, (0, 64 - shift))
                 self.display.has_active_marquee = True
         t2 = time.monotonic()
         self._apply_hud_and_banner_fx(scene_id)
