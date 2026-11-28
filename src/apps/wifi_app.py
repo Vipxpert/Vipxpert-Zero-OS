@@ -41,57 +41,41 @@ class WiFiSubMenu(ListMenuApp):
 
 class WiFiManagerApp(ListMenuApp):
     """Asynchronous Wi-Fi Manager parsing direct nmcli hardware states."""
+    LIVE_REFRESH_INTERVAL = 5.0
+
     def __init__(self, display, ui_manager, db):
         super().__init__(display, ui_manager, title="Wi-Fi", items=[], parent_app_id='settings')
         self.is_working: bool = False
-        self._poll_task: Optional[asyncio.Task] = None
         self._ssid_to_profile: dict = {}
+        self._has_boot_scanned: bool = False
 
     async def on_start(self):
         self.show_blocking_toast("Loading...")
         await self._fetch_list()
-        
-        # Start the silent background polling loop (every 5 seconds)
-        if self._poll_task is None or self._poll_task.done():
-            self._poll_task = asyncio.create_task(self._auto_poll())
 
     async def on_stop(self):
-        if self._poll_task and not self._poll_task.done():
-            self._poll_task.cancel()
         if getattr(self, 'is_working', False):
             self.clear_toast()
 
-    async def _auto_poll(self):
-        """Silently refreshes the network list based on the global OS boot policy."""
-        # Initialize the boot flag if it doesn't exist yet
-        if not hasattr(self, '_has_boot_scanned'):
-            self._has_boot_scanned = False
-            
-        while True:
-            await asyncio.sleep(5)
-            if self.is_working or self.ui.current_app_id != 'wifi_manager':
-                continue
-                
-            policy = self.ui.db.get_setting("wifi_boot_policy", "Smart")
-            
-            if policy == "Keep Alive":
+    async def on_live_refresh(self):
+        """Universal DRY screen-awake refresh driven by UIManager (zero polling while screen is off)."""
+        if self.is_working or self.ui.current_app_id != 'wifi_manager':
+            return
+        policy = self.ui.db.get_setting("wifi_boot_policy", "Smart")
+        if policy == "Keep Alive":
+            await self._fetch_list()
+        elif policy == "Smart" and not self._has_boot_scanned:
+            await self._fetch_list()
+            self._has_boot_scanned = True
+        else:
+            proc = await asyncio.create_subprocess_exec(
+                'nmcli', '-t', 'radio', 'wifi',
+                stdout=asyncio.subprocess.PIPE
+            )
+            out, _ = await proc.communicate()
+            is_on = (out.decode().strip() == 'enabled')
+            if getattr(self, '_last_radio_state', None) != is_on:
                 await self._fetch_list()
-            else:
-                if policy == "Smart" and not self._has_boot_scanned:
-                    await self._fetch_list()
-                    self._has_boot_scanned = True
-                else:
-                    # Lightweight zero-cost check to detect if the background OS daemon killed the radio
-                    proc = await asyncio.create_subprocess_exec(
-                        'nmcli', '-t', 'radio', 'wifi',
-                        stdout=asyncio.subprocess.PIPE
-                    )
-                    out, _ = await proc.communicate()
-                    is_on = (out.decode().strip() == 'enabled')
-                    
-                    # If the physical hardware state drifted from our UI state, force a redraw
-                    if getattr(self, '_last_radio_state', None) != is_on:
-                        await self._fetch_list()
 
     async def _fetch_list(self):
         try:

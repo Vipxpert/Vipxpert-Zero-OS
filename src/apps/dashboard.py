@@ -9,6 +9,8 @@ class DashboardApp(BaseApp):
     Default Home Screen application. Fetches and displays core hardware 
     metrics (CPU temperature, network IP) utilizing the declarative LayoutEngine.
     """
+    LIVE_REFRESH_INTERVAL = 5.0
+
     def __init__(self, display, ui_manager):
         super().__init__(display)
         self.ui = ui_manager
@@ -16,13 +18,20 @@ class DashboardApp(BaseApp):
         self.ram_usage = "N/A"
         self.ip4_address = "Loading..."
         self.ip6_address = None
-        self.last_net_check = 0.0
 
     async def on_start(self):
         self.scroll_offset = 0
         if hasattr(self, 'layout_engine'):
             self.layout_engine.selected_index = 0
+        self._refresh_network()
         await self.update()
+
+    async def on_live_refresh(self):
+        """Universal DRY screen-awake network refresh driven by UIManager (immediate on wake, zero work while asleep)."""
+        prev = (self.ip4_address, self.ip6_address)
+        self._refresh_network()
+        if (self.ip4_address, self.ip6_address) != prev:
+            self.ui.request_render()
 
     async def on_stop(self):
         pass
@@ -75,11 +84,30 @@ class DashboardApp(BaseApp):
         if key == 'C':
             await self.ui.switch_app('app_selector')
 
+    def _refresh_network(self):
+        """Native IPv4/IPv6 fetch without spawning kernel subprocesses (0 kernel forks)."""
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.connect(("10.255.255.255", 1))
+                self.ip4_address = s.getsockname()[0]
+        except Exception:
+            self.ip4_address = "Offline"
+
+        try:
+            self.ip6_address = None
+            if os.path.exists("/proc/net/if_inet6"):
+                with open("/proc/net/if_inet6", "r") as f:
+                    for line in f:
+                        parts = line.strip().split()
+                        if len(parts) >= 6 and parts[5] != "lo":
+                            raw_ipv6 = parts[0]
+                            self.ip6_address = ":".join([raw_ipv6[i:i+4] for i in range(0, 32, 4)])
+                            break
+        except Exception:
+            self.ip6_address = None
+
     def _refresh_metrics(self):
         """Parses local system endpoints natively without spawning kernel subprocesses."""
-        import time
-        current_time = time.time()
-        
         # 1. CPU Temp & RAM Usage: Pure file reads (Execute in < 1ms, 0 kernel forks)
         try:
             if os.path.exists("/sys/class/thermal/thermal_zone0/temp"):
@@ -109,33 +137,6 @@ class DashboardApp(BaseApp):
                     self.ram_usage = f"{used_mb}M ({pct_ram}%)"
         except Exception:
             self.ram_usage = "N/A"
-
-        # 2. Network Check: Throttled to every 10 seconds to save CPU
-        if current_time - self.last_net_check >= 10.0:
-            self.last_net_check = current_time
-            
-            # Native IPv4 fetch via dummy UDP socket (0 kernel forks)
-            try:
-                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-                    # Target doesn't need to be reachable, it just forces OS to resolve active routing interface
-                    s.connect(("10.255.255.255", 1))
-                    self.ip4_address = s.getsockname()[0]
-            except Exception:
-                self.ip4_address = "Offline"
-
-            # Native IPv6 fetch via procfs (0 kernel forks)
-            try:
-                self.ip6_address = None
-                if os.path.exists("/proc/net/if_inet6"):
-                    with open("/proc/net/if_inet6", "r") as f:
-                        for line in f:
-                            parts = line.strip().split()
-                            if len(parts) >= 6 and parts[5] != "lo":  # Skip loopback
-                                raw_ipv6 = parts[0]
-                                self.ip6_address = ":".join([raw_ipv6[i:i+4] for i in range(0, 32, 4)])
-                                break
-            except Exception:
-                self.ip6_address = None
 
     async def update(self):
         """Invoked by the UI Manager telemetry loop every 1 second."""

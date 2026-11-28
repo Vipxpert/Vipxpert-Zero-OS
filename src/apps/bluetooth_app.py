@@ -138,12 +138,24 @@ class BluetoothManagerApp(ListMenuApp):
         self._rebuild_menu()
         self.ui.request_render()
 
+    LIVE_REFRESH_INTERVAL = 3.0
+
     async def on_start(self):
         """Asynchronous startup hook to fetch DBus states before rendering."""
         await self._fetch_async_state()
         self._rebuild_menu()
         if hasattr(super(), 'on_start'):
             await super().on_start()
+
+    async def on_live_refresh(self):
+        """Universal DRY screen-awake refresh driven by UIManager (zero polling while screen is off)."""
+        if getattr(self, 'is_working', False) or self.ui.current_app is not self:
+            return
+        prev = (getattr(self, 'is_powered', None), getattr(self, 'active_mac', None))
+        await self._fetch_async_state()
+        if (getattr(self, 'is_powered', None), getattr(self, 'active_mac', None)) != prev:
+            self._rebuild_menu()
+            self.ui.request_render()
 
     async def _fetch_async_state(self):
         """Gathers DBus states asynchronously to prevent UI dead-hangs."""

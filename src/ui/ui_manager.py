@@ -1533,6 +1533,8 @@ class UIManager:
                         self.is_screen_off = False
                         if hasattr(self, 'power_monitor') and self.power_monitor:
                             self.power_monitor.notify_screen_wake()
+                        if self.current_app is not None:
+                            self.current_app._live_refresh_ts = 0.0
                         if self.current_app and hasattr(self.current_app, 'on_screen_wake'):
                             await self.current_app.on_screen_wake()
                         self.request_render()
@@ -1890,15 +1892,29 @@ class UIManager:
         await self._ensure_devctl_server()
         dac_tick = 0
         while True:
-            if not getattr(self, 'is_screen_off', False):
+            if not getattr(self, 'is_screen_off', False) and not getattr(self.display, 'is_asleep', False):
                 try:
                     if self.active_overlay and hasattr(self.active_overlay, 'update'):
                         await self.active_overlay.update()
                     elif self.current_app:
                         await self.current_app.update()
+                        # Comment (invariant): Universal DRY screen-awake live refresh; runs strictly while screen is on and cancels on sleep so zero nmcli/DBus polls interfere with audio when asleep.
+                        app = self.current_app
+                        interval = getattr(app, 'LIVE_REFRESH_INTERVAL', 0.0)
+                        if interval > 0 and hasattr(app, 'on_live_refresh') and not getattr(app, 'is_working', False):
+                            now_r = time.monotonic()
+                            last_r = getattr(app, '_live_refresh_ts', 0.0)
+                            r_task = getattr(self, '_live_refresh_task', None)
+                            if (now_r - last_r) >= interval and (r_task is None or r_task.done()):
+                                app._live_refresh_ts = now_r
+                                self._live_refresh_task = asyncio.create_task(app.on_live_refresh())
                     self.request_render()
                 except Exception as e:
                     print(f"[UI Manager] Telemetry exception dropped: {e}")
+            else:
+                r_task = getattr(self, '_live_refresh_task', None)
+                if r_task is not None and not r_task.done():
+                    r_task.cancel()
             dac_tick = (dac_tick + 1) % 3
             if dac_tick == 0:
                 try:
