@@ -5,9 +5,23 @@ A lightweight, fully customizable, machine-accurate headless audio & 3-phase PWM
 ## Key Highlights
 - **Audiophile Signal Chain:** Custom PipeWire + LDAC/AAC/aptX/mSBC Bluetooth receiver, internal I2S **PCM5122** hardware register tuning (`0.5 dB` volume/balance, PLL/OSR/Charge-Pump dividers, ROM oversampling filters), external USB DAC autosuspend/routing, dual **ICS-43434** 24-bit I2S MEMS microphone array with live ambient transparency & wind-cut DSP, and **USB-C Hub / Android ADB 48 kHz PCM Last-Active Takeover**.
 - **Deterministic 4-Core Split Architecture:**
-  - **Core 1:** Isolated `OLED_Compositor` driving an **SH1106 128x64 OLED** over `800 kHz` chunked `I2C0` with 3-phase grayscale PWM sub-frames and V-Sync slot marquees.
+  - **Core 1:** Isolated `OLED_Compositor` driving an **SH1106 128x64 OLED** over `800 kHz` chunked `I2C0` with 3-phase grayscale PWM sub-frames (`155.18 FPS` / `51.73 Hz`) and V-Sync slot marquees.
   - **Core 3:** Isolated `SCHED_FIFO` PipeWire real-time audio `data-loop` & I2S DMA IRQs.
   - **Cores 0 & 2:** Asyncio Python OS UI, 16 customizable Lock/Visualizer/Ambient/MV scenes, **90 Hz Open-Drain 3-pass batch-ioctl 4x4 matrix keypad** (`<11 ms` cycle, zero-lag event queue), INA219 battery/power scope, IR transceiver, BLE tracker radar, and **zero-GC ARM64 Rust DSP workers** (`rust_workers/`: `viz_dsp` 20-band Constant-Q Goertzel RTA & `mic_scope_dsp` ultrasonic heterodyne scope).
+- **DRY Headless UI Framework:** Shared `ListMenuApp`, `CrudListApp`, `TextInputModal`, and smooth-scrolling `MultiSelectModal` components with `D`-back sequential multi-field wizards, live marquee scrolling, and universal **hold-`#` popup search** across every list app.
+- **Smart IR Remote Hub:** Asynchronous `v4l-utils` LIRC transceiver with NEC/Samsung/SIRC/RC5/RC6 decoding, live Mode2 logic analyzer, **Wi-Fi-prioritized `★` pinning**, **Room categorization**, bulk **`[ Rooms ]`** / **`[ Wi-Fi Pins ]`** assignment, and a persistent **`[ Wi-Fi Prompt ]`** toggle.
+
+## 4x4 Keypad Controls
+| Key | Action |
+|---|---|
+| `A` / `B` | Scroll Up / Down (or tune value in Tuning Mode) |
+| `C` | Confirm / Enter / Tick option |
+| `D` | Back / Cancel / Clear active search filter / Step back in multi-field forms |
+| `Hold D` | Open Recent Apps task manager |
+| `#` | Cycle Sort Mode (or switch `abc` / `ABC` / `123` in text input) |
+| `Hold #` | Open live popup Search filter in any list app |
+| `1`–`9` | Set one-shot scroll jump multiplier (`1x`–`9x`) |
+| `Hold *` | Lock / Unlock screen |
 
 ## Quick Install (Armbian / Banana Pi M4 Zero)
 1. Clone into `/home/<user>/vipxpert_minimal_os` so systemd & PipeWire paths match out of the box:
