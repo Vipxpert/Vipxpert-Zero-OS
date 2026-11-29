@@ -101,6 +101,17 @@ class ListMenuApp(BaseApp):
             else:
                 dynamic_sorted = sorted(self.original_dynamic, key=sort_config)
                 
+        q = (getattr(self, 'search_query', '') or '').strip().lower()
+        if q:
+            filtered = []
+            for it in dynamic_sorted:
+                hay = " ".join(str(it.get(k, '') or '') for k in ('name', 'suffix', 'prefix', 'room')).lower()
+                if q in hay:
+                    filtered.append(it)
+            if not filtered:
+                filtered = [{"name": f"(No match: {self.search_query})", "raw": None, "action": lambda: None}]
+            dynamic_sorted = filtered
+
         # Stitch the dynamic sorted items and static footer items together
         self.items = dynamic_sorted + self.static_items
         self._dynamic_count = len(dynamic_sorted)
@@ -223,6 +234,11 @@ class ListMenuApp(BaseApp):
             await self.update()
             return
 
+        if action == 'HOLD' and key == '#':
+            # Comment (invariant): Launch search TextInputModal as a background task so handle_key() never blocks the keypad loop.
+            __import__('asyncio').create_task(self._open_search_popup())
+            return
+
         # NOW we kill anything that isn't a single click
         if action != 'CLICK':
             return
@@ -285,6 +301,12 @@ class ListMenuApp(BaseApp):
             if getattr(self, 'is_tuning', False):
                 self.is_tuning = False
                 return
+            if getattr(self, 'search_query', ''):
+                self.search_query = ""
+                self.update_items(self.original_dynamic, preserve_cursor=False)
+                self.show_info_toast("Search cleared", duration=0.9)
+                await self.update()
+                return
             await self.ui.switch_app(self.parent_app_id)
             return
 
@@ -300,9 +322,35 @@ class ListMenuApp(BaseApp):
         # Triggered by external events. Request compositor hardware flush.
         self.ui.request_render()
 
+    async def _open_search_popup(self):
+        """DRY hold-# popup search input modal shared across all ListMenuApp / CrudListApp screens."""
+        cur_q = getattr(self, 'search_query', '') or ''
+
+        async def _on_complete(val):
+            self.search_query = (val or '').strip()
+            self.ui.active_overlay = None
+            self.update_items(self.original_dynamic, preserve_cursor=False)
+            if self.search_query:
+                self.show_info_toast(f"Filter: {self.search_query}", duration=1.0)
+            else:
+                self.show_info_toast("Search cleared", duration=0.9)
+            self._draw_state()
+            self.ui.request_render()
+
+        async def _on_cancel():
+            self.ui.active_overlay = None
+            self._draw_state()
+            self.ui.request_render()
+
+        modal = TextInputModal(self.display, self.ui, "Search:", _on_complete, _on_cancel, default_text=cur_q)
+        modal.is_dismissed = False
+        self.ui.active_overlay = modal
+        self.ui.request_render()
+
     def _draw_state(self):
         """Synchronous layout compilation and render function."""
-        self.layout.header_text = self.title
+        q = (getattr(self, 'search_query', '') or '').strip()
+        self.layout.header_text = f"{self.title} [/{q}]" if q else self.title
         
         if not self.items:
             self.layout.full_scroll_lines = None
