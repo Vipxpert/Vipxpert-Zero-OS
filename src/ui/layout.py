@@ -138,7 +138,8 @@ class LayoutEngine:
                 
         def _clip_px(txt: str, max_px: int) -> str:
             txt = str(txt or "")
-            if _px_w(txt) <= max_px:
+            # Comment (invariant): Never truncate strings containing \x1f marquee control tokens from scroll_text(); draw_text() parses them and enforces their pixel width.
+            if "\x1f" in txt or _px_w(txt) <= max_px:
                 return txt
             ell = ".."
             ell_w = _px_w(ell)
@@ -208,11 +209,43 @@ class LayoutEngine:
             body_bottom = (footer_y_pos - 2) if has_footer else (box_y2 - 2)
             max_body_lines = max(1, (body_bottom - body_top) // self.font_h)
 
-            if self.modal.get('body'):
+            m_sb = self.modal.get('scrollbar')
+            has_m_sb = bool(m_sb and m_sb[0] > m_sb[1])
+            body_inner_w = (inner_w - 4) if has_m_sb else inner_w
+
+            scroll_lines = self.modal.get('scroll_lines')
+            scroll_px = self.modal.get('scroll_px')
+            if scroll_lines is not None and scroll_px is not None:
+                # Comment (invariant): Smooth-scroll modal rows in pixel space and repaint title/footer/border bands to clip cleanly without leaking outside the modal body.
+                cur_y = body_top - int(round(scroll_px))
+                for m_line in scroll_lines:
+                    if cur_y + self.font_h > body_top and cur_y < body_bottom:
+                        self.display.draw_text(inner_x, cur_y, _clip_px(m_line, body_inner_w))
+                    cur_y += self.font_h
+                self.display.draw.rectangle((box_x1 + 1, box_y1 + 1, box_x2 - 1, body_top - 1), fill="black")
+                self.display.draw.rectangle((box_x1 + 1, body_bottom, box_x2 - 1, box_y2 - 1), fill="black")
+                if self.modal.get('title'):
+                    self.display.draw_text(inner_x, box_y1 + 2, _clip_px(self.modal['title'], inner_w))
+                    self.display.draw.line((box_x1, box_y1 + 14, box_x2, box_y1 + 14), fill="white")
+                self.display.draw.rectangle((box_x1, box_y1, box_x2, box_y2), outline="white")
+            elif self.modal.get('body'):
                 raw_body = self.modal['body'] if isinstance(self.modal['body'], list) else [str(self.modal['body'])]
-                fitted_body = _wrap_px(raw_body, inner_w, max_body_lines)
+                if self.modal.get('no_wrap'):
+                    fitted_body = [_clip_px(r, body_inner_w) for r in raw_body[:max_body_lines]]
+                else:
+                    fitted_body = _wrap_px(raw_body, body_inner_w, max_body_lines)
                 for i, m_line in enumerate(fitted_body):
                     self.display.draw_text(inner_x, body_top + (i * self.font_h), m_line)
+
+            if has_m_sb:
+                m_tot, m_win, m_top = m_sb
+                bar_max_h = max(4, body_bottom - body_top - 1)
+                bar_h = max(4, int(bar_max_h * (m_win / float(m_tot))))
+                pct = max(0.0, min(1.0, float(m_top) / float(max(1, m_tot - m_win))))
+                bar_y = body_top + int(round((bar_max_h - bar_h) * pct))
+                sb_x = box_x2 - 3
+                self.display.draw.line((sb_x, body_top, sb_x, body_bottom - 1), fill=255)
+                self.display.draw.rectangle((sb_x - 1, bar_y, sb_x + 1, bar_y + bar_h), fill=255)
 
             if has_footer:
                 footer_txt = _clip_px(self.modal['footer'], inner_w)

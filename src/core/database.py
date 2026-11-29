@@ -31,9 +31,17 @@ class DatabaseManager:
                 CREATE TABLE IF NOT EXISTS ir_devices (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     name TEXT UNIQUE NOT NULL,
+                    room TEXT DEFAULT '',
+                    wifi_ssid TEXT DEFAULT '',
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
                 )
             ''')
+            cursor.execute("PRAGMA table_info(ir_devices)")
+            dev_cols = {row[1] for row in cursor.fetchall()}
+            if "room" not in dev_cols:
+                cursor.execute("ALTER TABLE ir_devices ADD COLUMN room TEXT DEFAULT ''")
+            if "wifi_ssid" not in dev_cols:
+                cursor.execute("ALTER TABLE ir_devices ADD COLUMN wifi_ssid TEXT DEFAULT ''")
             
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS ir_commands (
@@ -115,11 +123,14 @@ class DatabaseManager:
             cursor.execute("SELECT * FROM ir_devices ORDER BY name COLLATE NOCASE")
             return [dict(row) for row in cursor.fetchall()]
 
-    def add_ir_device(self, name: str) -> bool:
-        """Creates a new IR device. Returns False if name already exists."""
+    def add_ir_device(self, name: str, room: str = "", wifi_ssid: str = "") -> bool:
+        """Creates a new IR device with optional room and Wi-Fi SSID tags. Returns False if name already exists."""
         try:
             with self._get_connection() as conn:
-                conn.cursor().execute("INSERT INTO ir_devices (name) VALUES (?)", (name,))
+                conn.cursor().execute(
+                    "INSERT INTO ir_devices (name, room, wifi_ssid) VALUES (?, ?, ?)",
+                    (name.strip(), (room or "").strip(), (wifi_ssid or "").strip())
+                )
                 conn.commit()
             return True
         except sqlite3.IntegrityError:
@@ -223,14 +234,123 @@ class DatabaseManager:
                 cursor.execute("UPDATE ir_commands SET payload = ? WHERE id = ?", (payload, command_id))
             conn.commit()
             
-    def update_ir_device(self, device_id: int, name: str):
-        """Updates the name of an existing device."""
+    def update_ir_device(self, device_id: int, name: str, room: Optional[str] = None, wifi_ssid: Optional[str] = None):
+        """Updates the name, room, and/or Wi-Fi SSID of an existing device."""
         try:
             with self._get_connection() as conn:
-                conn.cursor().execute("UPDATE ir_devices SET name = ? WHERE id = ?", (name, device_id))
+                cursor = conn.cursor()
+                if room is not None and wifi_ssid is not None:
+                    cursor.execute(
+                        "UPDATE ir_devices SET name = ?, room = ?, wifi_ssid = ? WHERE id = ?",
+                        (name.strip(), room.strip(), wifi_ssid.strip(), device_id)
+                    )
+                else:
+                    cursor.execute("UPDATE ir_devices SET name = ? WHERE id = ?", (name.strip(), device_id))
                 conn.commit()
         except sqlite3.IntegrityError:
             pass
+
+    def get_ir_rooms(self) -> list:
+        """Returns sorted saved IR room categories, auto-seeding any rooms already used by ir_devices."""
+        import json
+        raw = self.get_setting('ir_rooms', '[]')
+        try:
+            rooms = [str(r).strip() for r in json.loads(raw) if str(r).strip()]
+        except Exception:
+            rooms = []
+        seen = {r.lower(): r for r in rooms}
+        for d in self.get_ir_devices():
+            for part in str(d.get('room') or '').split(','):
+                p = part.strip()
+                if p and p.lower() not in seen:
+                    seen[p.lower()] = p
+                    rooms.append(p)
+        return sorted(rooms, key=lambda s: s.lower())
+
+    def add_ir_room(self, room_name: str):
+        import json
+        clean = (room_name or "").strip()
+        if not clean:
+            return
+        rooms = self.get_ir_rooms()
+        if not any(r.lower() == clean.lower() for r in rooms):
+            rooms.append(clean)
+            rooms.sort(key=lambda s: s.lower())
+            self.set_setting('ir_rooms', json.dumps(rooms))
+
+    def rename_ir_room(self, old_name: str, new_name: str):
+        import json
+        old_c, new_c = (old_name or "").strip(), (new_name or "").strip()
+        if not old_c or not new_c:
+            return
+        rooms = [new_c if r.lower() == old_c.lower() else r for r in self.get_ir_rooms()]
+        dedup = []
+        seen = set()
+        for r in rooms:
+            if r.lower() not in seen:
+                seen.add(r.lower())
+                dedup.append(r)
+        dedup.sort(key=lambda s: s.lower())
+        self.set_setting('ir_rooms', json.dumps(dedup))
+        with self._get_connection() as conn:
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            cur.execute("SELECT id, room FROM ir_devices WHERE room IS NOT NULL AND room != ''")
+            for row in cur.fetchall():
+                parts = [p.strip() for p in str(row['room']).split(',') if p.strip()]
+                updated = [new_c if p.lower() == old_c.lower() else p for p in parts]
+                if updated != parts:
+                    cur.execute("UPDATE ir_devices SET room = ? WHERE id = ?", (", ".join(updated), row['id']))
+            conn.commit()
+
+    def delete_ir_room(self, room_name: str):
+        import json
+        clean = (room_name or "").strip()
+        if not clean:
+            return
+        rooms = [r for r in self.get_ir_rooms() if r.lower() != clean.lower()]
+        self.set_setting('ir_rooms', json.dumps(rooms))
+        with self._get_connection() as conn:
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            cur.execute("SELECT id, room FROM ir_devices WHERE room IS NOT NULL AND room != ''")
+            for row in cur.fetchall():
+                parts = [p.strip() for p in str(row['room']).split(',') if p.strip()]
+                updated = [p for p in parts if p.lower() != clean.lower()]
+                if updated != parts:
+                    cur.execute("UPDATE ir_devices SET room = ? WHERE id = ?", (", ".join(updated), row['id']))
+            conn.commit()
+
+    def _set_ir_tag_devices(self, column: str, tag_value: str, selected_device_names: list):
+        """DRY bulk-assigns or removes a single comma-separated tag (room or wifi_ssid) across all ir_devices."""
+        if column not in ('room', 'wifi_ssid'):
+            return
+        clean_tag = (tag_value or "").strip()
+        if not clean_tag:
+            return
+        selected_set = {str(n).strip().lower() for n in (selected_device_names or []) if str(n).strip()}
+        with self._get_connection() as conn:
+            conn.row_factory = sqlite3.Row
+            cur = conn.cursor()
+            cur.execute(f"SELECT id, name, {column} FROM ir_devices")
+            for row in cur.fetchall():
+                parts = [p.strip() for p in str(row[column] or '').split(',') if p.strip()]
+                has_tag = any(p.lower() == clean_tag.lower() for p in parts)
+                want_tag = row['name'].strip().lower() in selected_set
+                if want_tag and not has_tag:
+                    parts.append(clean_tag)
+                    cur.execute(f"UPDATE ir_devices SET {column} = ? WHERE id = ?", (", ".join(parts), row['id']))
+                elif not want_tag and has_tag:
+                    parts = [p for p in parts if p.lower() != clean_tag.lower()]
+                    cur.execute(f"UPDATE ir_devices SET {column} = ? WHERE id = ?", (", ".join(parts), row['id']))
+            conn.commit()
+
+    def set_ir_room_devices(self, room_name: str, selected_device_names: list):
+        self.add_ir_room(room_name)
+        self._set_ir_tag_devices('room', room_name, selected_device_names)
+
+    def set_ir_wifi_devices(self, ssid: str, selected_device_names: list):
+        self._set_ir_tag_devices('wifi_ssid', ssid, selected_device_names)
 
     def delete_ir_command(self, command_id: int):
         """Removes a specific key slot."""

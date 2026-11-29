@@ -107,6 +107,14 @@ class ListMenuApp(BaseApp):
                 
         if preserve_cursor and self.items:
             self.cursor_index = min(self.cursor_index, max(0, len(self.items) - 1))
+            # Comment (invariant): Clamp top_index to valid viewport bounds when item count shrinks (e.g. entering CRUD mode) to prevent viewport jump/shake.
+            win = max(1, getattr(self, 'window_size', 4))
+            max_top = max(0, len(self.items) - win)
+            self.top_index = max(0, min(self.top_index, max_top))
+            if self.cursor_index < self.top_index:
+                self.top_index = self.cursor_index
+            elif self.cursor_index >= self.top_index + win:
+                self.top_index = max(0, self.cursor_index - win + 1)
         else:
             self.cursor_index = 0
             self.top_index = 0
@@ -460,13 +468,20 @@ class TextInputModal(BaseApp):
             if parent_app and hasattr(parent_app, 'layout'):
                 parent_app.layout.modal = None
 
+    def _get_parent_app(self):
+        """Resolve parent layout whether mounted as a global overlay or via previous_app_id."""
+        if getattr(self.ui, 'active_overlay', None) is self:
+            return self.ui.current_app
+        if self.ui.previous_app_id:
+            return self.ui.active_apps.get(self.ui.previous_app_id)
+        return None
+
     def _clear_canvas(self):
         """Brutally wipes the floating box from the parent layout before executing callbacks."""
-        if self.ui.previous_app_id:
-            parent_app = self.ui.active_apps.get(self.ui.previous_app_id)
-            if parent_app and hasattr(parent_app, 'layout'):
-                parent_app.layout.modal = None
-                parent_app.layout.render()
+        parent_app = self._get_parent_app()
+        if parent_app and hasattr(parent_app, 'layout'):
+            parent_app.layout.modal = None
+            parent_app.layout.render()
 
     async def handle_key(self, action: str, key: str):
         if action != 'CLICK':
@@ -495,6 +510,7 @@ class TextInputModal(BaseApp):
                 self._clear_canvas()
                 self.is_dismissed = True
                 await self.on_cancel()
+                return
             await self.update()
             return
             
@@ -564,10 +580,9 @@ class TextInputModal(BaseApp):
         self._draw_state()
 
     def _draw_state(self):
-        parent_app = None
-        if self.ui.previous_app_id:
-            parent_app = self.ui.active_apps.get(self.ui.previous_app_id)
-        
+        if self.is_dismissed:
+            return
+        parent_app = self._get_parent_app()
         active_layout = parent_app.layout if (parent_app and hasattr(parent_app, 'layout')) else self.layout
         
         modes = ["[abc]", "[ABC]", "[123]"]
@@ -604,6 +619,390 @@ class TextInputModal(BaseApp):
             'footer': "[C] OK   [D] Del"
         }
         active_layout.render()
+
+class MultiSelectModal(BaseApp):
+    """DRY multi-select checklist overlay with optional inline Add/Edit/Delete option CRUD."""
+    def __init__(self, display, ui_manager, title: str, options, selected, on_complete, on_cancel, crud_callbacks=None):
+        super().__init__(display)
+        self.ui = ui_manager
+        self.title = title
+        self._options_source = options
+        self.options = list(options() if callable(options) else (options or []))
+        self.selected = {s.strip() for s in (selected or []) if str(s).strip()}
+        self.on_complete = on_complete
+        self.on_cancel = on_cancel
+        self.crud_callbacks = crud_callbacks or {}
+        self.sub_mode = 'NORMAL'  # NORMAL | EDIT | DELETE
+        self.cursor_index = 0
+        self.top_index = 0
+        self.window_size = 2
+        self.is_dismissed = False
+
+    def _get_parent_app(self):
+        if getattr(self.ui, 'active_overlay', None) is self:
+            return self.ui.current_app
+        if self.ui.previous_app_id:
+            return self.ui.active_apps.get(self.ui.previous_app_id)
+        return None
+
+    def _clear_canvas(self):
+        parent_app = self._get_parent_app()
+        if parent_app and hasattr(parent_app, 'layout'):
+            parent_app.layout.modal = None
+            parent_app.layout.render()
+
+    def _reload_options(self):
+        if callable(self._options_source):
+            self.options = list(self._options_source() or [])
+        rows = self._build_rows()
+        if rows:
+            self.cursor_index = min(self.cursor_index, len(rows) - 1)
+            max_top = max(0, len(rows) - self.window_size)
+            self.top_index = max(0, min(self.top_index, max_top))
+        else:
+            self.cursor_index = 0
+            self.top_index = 0
+
+    def _build_rows(self):
+        rows = []
+        if self.sub_mode == 'NORMAL':
+            for opt in self.options:
+                mark = "[x]" if opt in self.selected else "[ ]"
+                rows.append(('opt', opt, f"{mark} {opt}"))
+            rows.append(('save', None, "[ Save ]"))
+            if 'on_add' in self.crud_callbacks:
+                rows.append(('add', None, "[ + Add ]"))
+            if 'on_edit' in self.crud_callbacks and self.options:
+                rows.append(('mode_edit', None, "[ Edit ]"))
+            if 'on_delete' in self.crud_callbacks and self.options:
+                rows.append(('mode_del', None, "[ Del ]"))
+        else:
+            tag = "[E]" if self.sub_mode == 'EDIT' else "[D]"
+            for opt in self.options:
+                rows.append(('crud_opt', opt, f"{tag} {opt}"))
+            rows.append(('cancel_sub', None, "[ Back ]"))
+        return rows
+
+    async def _prompt_text(self, title: str, default_text: str = ""):
+        asyncio = __import__('asyncio')
+        ans = []
+        ev = asyncio.Event()
+
+        async def _ok(val):
+            ans.append(val)
+            ev.set()
+
+        async def _no():
+            ev.set()
+
+        tm = TextInputModal(self.display, self.ui, title, _ok, _no, default_text=default_text)
+        tm.is_dismissed = False
+        self.ui.active_overlay = tm
+        self.ui.request_render()
+        await ev.wait()
+        self.ui.active_overlay = self
+        self.ui.request_render()
+        return ans[0] if ans else None
+
+    async def _do_add_option(self):
+        new_val = await self._prompt_text("New:")
+        if new_val and new_val.strip():
+            clean = new_val.strip()
+            cb = self.crud_callbacks['on_add']
+            r = cb(clean)
+            if __import__('asyncio').iscoroutine(r):
+                await r
+            self.selected.add(clean)
+            self._reload_options()
+        self._draw_state()
+
+    async def _do_edit_option(self, val: str):
+        new_val = await self._prompt_text("Rename:", default_text=val)
+        if new_val and new_val.strip() and new_val.strip() != val:
+            clean = new_val.strip()
+            cb = self.crud_callbacks['on_edit']
+            r = cb(val, clean)
+            if __import__('asyncio').iscoroutine(r):
+                await r
+            if val in self.selected:
+                self.selected.remove(val)
+                self.selected.add(clean)
+            self._reload_options()
+        self.sub_mode = 'NORMAL'
+        self.cursor_index = 0
+        self.top_index = 0
+        self._draw_state()
+
+    async def _finish(self):
+        self.is_dismissed = True
+        self._clear_canvas()
+        if getattr(self.ui, 'active_overlay', None) is self:
+            self.ui.active_overlay = None
+        ordered = [o for o in self.options if o in self.selected]
+        for s in sorted(self.selected):
+            if s not in ordered:
+                ordered.append(s)
+        res = self.on_complete(ordered)
+        if __import__('asyncio').iscoroutine(res):
+            await res
+
+    async def handle_key(self, action: str, key: str):
+        if action != 'CLICK' or self.is_dismissed:
+            return
+        rows = self._build_rows()
+        if not rows:
+            return
+
+        if key == 'A':
+            self.cursor_index = (self.cursor_index - 1) % len(rows)
+        elif key == 'B':
+            self.cursor_index = (self.cursor_index + 1) % len(rows)
+        elif key == '#' and self.sub_mode == 'NORMAL':
+            await self._finish()
+            return
+        elif key == 'D':
+            if self.sub_mode != 'NORMAL':
+                self.sub_mode = 'NORMAL'
+                self.cursor_index = 0
+                self.top_index = 0
+                self._draw_state()
+                return
+            self.is_dismissed = True
+            self._clear_canvas()
+            if getattr(self.ui, 'active_overlay', None) is self:
+                self.ui.active_overlay = None
+            res = self.on_cancel()
+            if __import__('asyncio').iscoroutine(res):
+                await res
+            return
+        elif key == 'C':
+            kind, val, _ = rows[self.cursor_index]
+            if kind == 'opt':
+                if val in self.selected:
+                    self.selected.remove(val)
+                else:
+                    self.selected.add(val)
+            elif kind == 'save':
+                await self._finish()
+                return
+            elif kind == 'add':
+                # Comment (invariant): Never await a nested TextInputModal inside handle_key() — doing so blocks the keypad event loop and freezes all input.
+                __import__('asyncio').create_task(self._do_add_option())
+                return
+            elif kind == 'mode_edit':
+                self.sub_mode = 'EDIT'
+                self.cursor_index = 0
+                self.top_index = 0
+            elif kind == 'mode_del':
+                self.sub_mode = 'DELETE'
+                self.cursor_index = 0
+                self.top_index = 0
+            elif kind == 'cancel_sub':
+                self.sub_mode = 'NORMAL'
+                self.cursor_index = 0
+                self.top_index = 0
+            elif kind == 'crud_opt':
+                if self.sub_mode == 'EDIT':
+                    __import__('asyncio').create_task(self._do_edit_option(val))
+                    return
+                elif self.sub_mode == 'DELETE':
+                    cb = self.crud_callbacks['on_delete']
+                    r = cb(val)
+                    if __import__('asyncio').iscoroutine(r):
+                        await r
+                    self.selected.discard(val)
+                    self._reload_options()
+                    self.sub_mode = 'NORMAL'
+                    self.cursor_index = 0
+                    self.top_index = 0
+
+        rows = self._build_rows()
+        if rows:
+            self.cursor_index = max(0, min(self.cursor_index, len(rows) - 1))
+            if self.cursor_index < self.top_index:
+                self.top_index = self.cursor_index
+            elif self.cursor_index >= self.top_index + self.window_size:
+                self.top_index = self.cursor_index - self.window_size + 1
+        self._draw_state()
+
+    def _draw_state(self):
+        if self.is_dismissed:
+            return
+        parent_app = self._get_parent_app()
+        active_layout = parent_app.layout if (parent_app and hasattr(parent_app, 'layout')) else self.layout
+        rows = self._build_rows()
+        footer = "C:Ok #:Save D:Back" if self.sub_mode == 'NORMAL' else "C:Pick  D:Back"
+        if not rows:
+            active_layout.modal = {'title': self.title, 'body': ["(None)"], 'footer': footer, 'no_wrap': True}
+            active_layout.render()
+            return
+
+        font_h = active_layout.font_h
+        window_size = self.window_size
+        target_px = float(self.top_index * font_h)
+        now_t = time.monotonic()
+        dt = max(0.004, min(0.08, now_t - getattr(self, "_last_scroll_t", now_t - 0.016)))
+        self._last_scroll_t = now_t
+        db_obj = getattr(self.ui, "db", None)
+        is_min = self.ui.is_minimal_ui() if hasattr(self.ui, "is_minimal_ui") else False
+        smooth_on = (not is_min) and ((db_obj.get_setting("ui_smooth_scroll", "1") != "0") if db_obj else True)
+
+        cur_px = float(getattr(self, "_anim_scroll_px", target_px))
+        max_px = float(max(0, len(rows) - window_size) * font_h)
+        cur_px = max(0.0, min(max_px, cur_px))
+        if not smooth_on or abs(target_px - cur_px) > font_h * (window_size + 2):
+            cur_px = target_px
+        elif abs(target_px - cur_px) > 0.35:
+            alpha = 1.0 - (2.718281828 ** (-24.0 * dt))
+            cur_px += (target_px - cur_px) * alpha
+            if abs(target_px - cur_px) <= 0.35:
+                cur_px = target_px
+            else:
+                self.display.has_active_marquee = True
+        else:
+            cur_px = target_px
+        self._anim_scroll_px = cur_px
+
+        font = getattr(self.display, "font_small", None)
+        px_fn = (lambda s: int(round(font.getlength(s)))) if (font is not None and hasattr(font, "getlength")) else (lambda s: len(s) * 6)
+        has_sb = len(rows) > window_size
+        avail_w = 109 if has_sb else 113
+
+        def _fmt_modal_row(g_i: int) -> str:
+            kind, val, label = rows[g_i]
+            cursor_str = ">" if g_i == self.cursor_index else " "
+            if kind in ('opt', 'crud_opt') and " " in label:
+                tag, text_part = label.split(" ", 1)
+                prefix = f"{cursor_str}{tag} "
+                rem_px = max(24, avail_w - px_fn(prefix))
+                if px_fn(text_part) > rem_px:
+                    max_c = max(4, rem_px // 6)
+                    if g_i == self.cursor_index:
+                        self.display.has_active_marquee = True
+                        text_part = scroll_text(text_part, max_chars=max_c)
+                    else:
+                        text_part = text_part[:max(1, max_c - 2)] + ".."
+                return f"{prefix}{text_part}"
+            full = f"{cursor_str}{label}"
+            if px_fn(full) > avail_w and g_i == self.cursor_index:
+                self.display.has_active_marquee = True
+                return f"{cursor_str}{scroll_text(label, max_chars=max(4, (avail_w - 6) // 6))}"
+            return full
+
+        if abs(cur_px - target_px) > 0.01:
+            first_vis = max(0, int(cur_px // font_h))
+            last_vis = min(len(rows), first_vis + window_size + 2)
+            full_rows = [""] * len(rows)
+            for g_i in range(first_vis, last_vis):
+                full_rows[g_i] = _fmt_modal_row(g_i)
+            active_layout.modal = {
+                'title': self.title,
+                'scroll_lines': full_rows,
+                'scroll_px': cur_px,
+                'no_wrap': True,
+                'scrollbar': (len(rows), window_size, cur_px / float(font_h)),
+                'footer': footer
+            }
+        else:
+            vis_rows = [_fmt_modal_row(g_i) for g_i in range(self.top_index, min(len(rows), self.top_index + window_size))]
+            active_layout.modal = {
+                'title': self.title,
+                'body': vis_rows,
+                'no_wrap': True,
+                'scrollbar': (len(rows), window_size, float(self.top_index)),
+                'footer': footer
+            }
+        active_layout.render()
+
+    async def on_start(self):
+        await self.update()
+
+    async def on_stop(self):
+        self._clear_canvas()
+
+    async def update(self):
+        self._draw_state()
+
+
+async def run_multi_field_input(display, ui_manager, fields, initial_values=None):
+    """DRY sequential multi-field wizard (text & multiselect): confirm advances, D returns to previous field (or cancels on field 0)."""
+    asyncio = __import__('asyncio')
+    specs = []
+    for f in fields:
+        if isinstance(f, dict):
+            specs.append(dict(f, label=f.get('label', f['key']), type=f.get('type', 'text')))
+        else:
+            specs.append({'key': str(f), 'label': str(f), 'type': 'text'})
+    if not specs:
+        return {}
+
+    values = dict(initial_values or {})
+    idx = 0
+    total = len(specs)
+    # Comment (invariant): Preserve entered values in `values` across D-back steps so users can tweak a previous field without retyping.
+    while 0 <= idx < total:
+        spec = specs[idx]
+        key = spec['key']
+        label = spec['label']
+        ftype = spec.get('type', 'text')
+        title = f"{label} ({idx + 1}/{total})" if total > 1 else f"{label}"
+        answer = []
+        event = asyncio.Event()
+
+        async def on_complete(val, ev=event, ans=answer):
+            ans.append(val)
+            ev.set()
+
+        async def on_cancel(ev=event):
+            ev.set()
+
+        if ftype == 'multiselect':
+            cur_raw = values.get(key, "")
+            if isinstance(cur_raw, (list, set, tuple)):
+                cur_sel = [str(x).strip() for x in cur_raw if str(x).strip()]
+            else:
+                cur_sel = [x.strip() for x in str(cur_raw).split(",") if x.strip()]
+            opts_src = spec.get('options', [])
+            if asyncio.iscoroutinefunction(opts_src):
+                opts_src = await opts_src()
+            modal = MultiSelectModal(
+                display, ui_manager, title, opts_src, cur_sel, on_complete, on_cancel,
+                crud_callbacks=spec.get('crud_callbacks')
+            )
+            modal.is_dismissed = False
+            ui_manager.active_overlay = modal
+            ui_manager.request_render()
+            await event.wait()
+            if not answer:
+                if idx == 0:
+                    ui_manager.active_overlay = None
+                    ui_manager.request_render()
+                    return None
+                idx -= 1
+                continue
+            values[key] = ", ".join(answer[0])
+            idx += 1
+        else:
+            default_val = str(values.get(key, ""))
+            modal = TextInputModal(display, ui_manager, f"{title}:", on_complete, on_cancel, default_text=default_val)
+            modal.is_dismissed = False
+            ui_manager.active_overlay = modal
+            ui_manager.request_render()
+            await event.wait()
+            if not answer:
+                if idx == 0:
+                    ui_manager.active_overlay = None
+                    ui_manager.request_render()
+                    return None
+                idx -= 1
+                continue
+            values[key] = answer[0]
+            idx += 1
+
+    ui_manager.active_overlay = None
+    ui_manager.request_render()
+    return values
+
 
 class ConfirmModal(BaseApp):
     """A simple Yes/No confirmation overlay."""
@@ -702,7 +1101,10 @@ class CrudListApp(ListMenuApp):
             for cm in self.crud_config.get('custom_modes', []):
                 if mode == cm['mode']: prefix = cm.get('prefix', '')
         
+        # Comment (invariant): Non-CRUD utility rows (raw is None or non_crud=True) must never appear as targets in EDIT/DELETE/custom modes.
         for item in self.raw_dynamic_items:
+            if mode != 'NORMAL' and (item.get('raw') is None or item.get('non_crud')):
+                continue
             new_item = item.copy()
             new_item['prefix'] = prefix + new_item.get('prefix', '')
             processed_items.append(new_item)
@@ -725,34 +1127,31 @@ class CrudListApp(ListMenuApp):
 
     async def _run_wizard(self, edit_item=None):
         fields = self.crud_config.get('fields', [])
-        results = {}
         return_app_id = self.ui.current_app_id
-        asyncio = __import__('asyncio')
-        
-        for field in fields:
-            answer = []
-            event = asyncio.Event()
-            
-            async def on_complete(val, ev=event, ans=answer, f=field):
-                ans.append(val)
-                ev.set()
-                
-            async def on_cancel(ev=event):
-                ev.set()
-                
-            default_val = str(edit_item.get('name', '')) if (edit_item and field == 'Name') else ""
-            modal = TextInputModal(self.display, self.ui, f"{field}:", on_complete, on_cancel, default_text=default_val)
-            modal.is_dismissed = False
-            self.ui.active_overlay = modal
+        initial_values = {}
+        raw_obj = edit_item.get('raw') if isinstance(edit_item, dict) else None
+        for spec in fields:
+            if isinstance(spec, dict):
+                key = spec['key']
+                raw_key = spec.get('raw_key', key.lower())
+                if isinstance(raw_obj, dict) and raw_key in raw_obj and raw_obj[raw_key] is not None:
+                    initial_values[key] = str(raw_obj[raw_key])
+                elif edit_item and key == 'Name':
+                    initial_values[key] = str(edit_item.get('name', ''))
+                elif not edit_item and callable(spec.get('default_fn')):
+                    initial_values[key] = str(spec['default_fn']() or "")
+                elif not edit_item and 'default' in spec:
+                    initial_values[key] = str(spec['default'] or "")
+            else:
+                if edit_item and spec == 'Name':
+                    initial_values[spec] = str(edit_item.get('name', ''))
+
+        results = await run_multi_field_input(self.display, self.ui, fields, initial_values=initial_values)
+        if results is None:
+            self._apply_mode('NORMAL')
+            self.ui.active_overlay = None
             self.ui.request_render()
-            
-            await event.wait()
-            if not answer:
-                self._apply_mode('NORMAL')
-                self.ui.active_overlay = None
-                self.ui.request_render()
-                return
-            results[field] = answer[0]
+            return
                 
         self.show_blocking_toast("Saving...")
         try:

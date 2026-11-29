@@ -12,6 +12,8 @@ class IRRootApp(CrudListApp):
 
     async def _prompt_wifi_disable(self):
         """Safely checks and prompts to disable Wi-Fi once per IR app launch."""
+        if self.controller.db.get_setting('ir_wifi_prompt', '1') != '1':
+            return
         # Comment (invariant): Fire once per IR launch so CRUD refreshes (_mount_remotes -> switch_app('ir_remotes')) and child menus never re-prompt; reset only on D exit.
         if getattr(self.controller, 'wifi_prompted', False):
             return
@@ -97,6 +99,7 @@ class IRControllerApp(BaseApp):
         self.ir = ir_hardware
         self.wifi_was_on = False
         self.wifi_prompted = False
+        self.connected_wifi_ssid = ""
 
     async def _check_wifi(self) -> bool:
         """Polls the kernel for actual Wi-Fi radio state."""
@@ -109,6 +112,71 @@ class IRControllerApp(BaseApp):
         state = "on" if enable else "off"
         proc = await asyncio.create_subprocess_shell(f"sudo nmcli radio wifi {state}")
         await proc.communicate()
+
+    async def _get_connected_wifi_ssid(self) -> str:
+        """Fast active Wi-Fi SSID lookup via active NM connection (~115ms, never triggers a slow Wi-Fi scan)."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                'nmcli', '-t', '-f', 'TYPE,NAME', 'con', 'show', '--active',
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=1.5)
+            profile_name = ""
+            for line in stdout.decode().strip().split('\n'):
+                if line.startswith('802-11-wireless:'):
+                    profile_name = line.split(':', 1)[1].strip()
+                    break
+            if not profile_name:
+                return ""
+            p2 = await asyncio.create_subprocess_exec(
+                'nmcli', '-t', '-f', '802-11-wireless.ssid', 'con', 'show', 'id', profile_name,
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+            )
+            o2, _ = await asyncio.wait_for(p2.communicate(), timeout=1.5)
+            s = o2.decode().strip()
+            return s.split(':', 1)[1].strip() if ':' in s else profile_name
+        except Exception:
+            return ""
+
+    async def _refresh_wifi_ssid_bg(self):
+        live_ssid = await self._get_connected_wifi_ssid()
+        if live_ssid and live_ssid != self.connected_wifi_ssid:
+            self.connected_wifi_ssid = live_ssid
+            if getattr(self.ui, 'current_app_id', None) == 'ir_remotes':
+                await self._mount_remotes(refresh_ssid=False)
+
+    async def _get_saved_wifi_ssids(self) -> list:
+        """Returns sorted saved Wi-Fi SSIDs from NetworkManager profiles (works even if Wi-Fi radio is off)."""
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                'nmcli', '-t', '-f', 'NAME,TYPE', 'con', 'show',
+                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+            )
+            out, _ = await asyncio.wait_for(proc.communicate(), timeout=2.5)
+            profiles = []
+            for line in out.decode().strip().split('\n'):
+                if ':' not in line:
+                    continue
+                pname, ptype = line.rsplit(':', 1)
+                if ptype == '802-11-wireless' and pname:
+                    profiles.append(pname)
+
+            async def _fetch_ssid(pname: str):
+                p = await asyncio.create_subprocess_exec(
+                    'nmcli', '-t', '-f', '802-11-wireless.ssid', 'con', 'show', 'id', pname,
+                    stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
+                )
+                o, _ = await asyncio.wait_for(p.communicate(), timeout=1.5)
+                s = o.decode().strip()
+                return s.split(':', 1)[1].strip() if ':' in s else ""
+
+            ssids = await asyncio.gather(*(_fetch_ssid(n) for n in profiles)) if profiles else []
+            unique = sorted({s for s in ssids if s}, key=lambda x: x.lower())
+            if self.connected_wifi_ssid and not any(x.lower() == self.connected_wifi_ssid.lower() for x in unique):
+                unique.insert(0, self.connected_wifi_ssid)
+            return unique
+        except Exception:
+            return [self.connected_wifi_ssid] if self.connected_wifi_ssid else []
 
     async def on_start(self):
         # Mount the visual list first so the background isn't black. 
@@ -125,49 +193,227 @@ class IRControllerApp(BaseApp):
 
     # --- 1. REMOTE HUB ---
 
-    async def _mount_remotes(self):
+    @staticmethod
+    def _matches_wifi(device_ssids: str, current_ssid: str) -> bool:
+        if not device_ssids or not current_ssid:
+            return False
+        cur = current_ssid.strip().lower()
+        return any(s.strip().lower() == cur for s in device_ssids.split(",") if s.strip())
+
+    async def _mount_remotes(self, refresh_ssid: bool = True):
+        # Comment (invariant): Mount immediately with cached SSID so IR launch has 0ms delay, then refresh active SSID asynchronously.
+        if refresh_ssid:
+            asyncio.create_task(self._refresh_wifi_ssid_bg())
+
         devices = self.db.get_ir_devices()
-        
         items = []
-        
-        # Inject the hardware tester at the top of the hub
+
+        # Inject the hardware tester and Wi-Fi prompt toggle at the top of the hub
         items.append({
             "name": "[ Test Receiver ]",
             "raw": None,
+            "is_pinned_tool": True,
+            "wifi_match": False,
+            "room": "",
             "action": self._launch_tester
         })
-        
+        items.append({
+            "name": "[ Rooms ]",
+            "raw": None,
+            "is_pinned_tool": True,
+            "wifi_match": False,
+            "room": "",
+            "action": lambda: asyncio.create_task(self._mount_rooms_bulk())
+        })
+        items.append({
+            "name": "[ Wi-Fi Pins ]",
+            "raw": None,
+            "is_pinned_tool": True,
+            "wifi_match": False,
+            "room": "",
+            "action": lambda: asyncio.create_task(self._mount_wifi_bulk())
+        })
+        wifi_prompt_on = (self.db.get_setting('ir_wifi_prompt', '1') == '1')
+        items.append({
+            "name": f"[ Wi-Fi Prompt: {'ON' if wifi_prompt_on else 'OFF'} ]",
+            "raw": None,
+            "is_pinned_tool": True,
+            "wifi_match": False,
+            "room": "",
+            "action": lambda: asyncio.create_task(self._toggle_wifi_prompt())
+        })
+
         for d in devices:
+            room = (d.get('room') or "").strip()
+            wifi_ssid = (d.get('wifi_ssid') or "").strip()
+            matched = self._matches_wifi(wifi_ssid, self.connected_wifi_ssid)
+            display_name = f"★ {d['name']}" if matched else d['name']
+            suffix = f"[{room}]" if room else ""
             items.append({
-                "name": d['name'], 
-                "raw": d, 
+                "name": display_name,
+                "suffix": suffix,
+                "raw": d,
+                "is_pinned_tool": False,
+                "wifi_match": matched,
+                "room": room,
                 "action": lambda dev=d: asyncio.create_task(self._mount_commands(dev))
             })
-            
+
         if not items:
             items.append({"name": "(No Devices)", "raw": None, "action": lambda: None})
-            
+
         crud_config = {
-            'fields': ['Name'],
-            'on_add': lambda res: self.db.add_ir_device(res['Name']),
-            'on_edit': lambda dev, res: self.db.update_ir_device(dev['id'], res['Name']),
+            'fields': [
+                {'key': 'Name', 'label': 'Name', 'raw_key': 'name'},
+                {
+                    'key': 'Room',
+                    'label': 'Room',
+                    'type': 'multiselect',
+                    'raw_key': 'room',
+                    'options': self.db.get_ir_rooms,
+                    'crud_callbacks': {
+                        'on_add': self.db.add_ir_room,
+                        'on_edit': self.db.rename_ir_room,
+                        'on_delete': self.db.delete_ir_room,
+                    }
+                },
+                {
+                    'key': 'Wi-Fi',
+                    'label': 'Wi-Fi Pin',
+                    'type': 'multiselect',
+                    'raw_key': 'wifi_ssid',
+                    'options': self._get_saved_wifi_ssids,
+                    'default_fn': lambda: self.connected_wifi_ssid
+                }
+            ],
+            'on_add': lambda res: self.db.add_ir_device(res['Name'], res.get('Room', ''), res.get('Wi-Fi', '')),
+            'on_edit': lambda dev, res: self.db.update_ir_device(dev['id'], res['Name'], res.get('Room', ''), res.get('Wi-Fi', '')),
             'on_delete': lambda dev: self.db.delete_ir_device(dev['id']),
             'on_refresh': self._mount_remotes
         }
-        
+
         safe_sorts = {
-            "A-Z": (lambda x: x.get('name', '').lower(), False),
-            "Z-A": (lambda x: x.get('name', '').lower(), True)
+            "Smart": (lambda x: (
+                0 if x.get('is_pinned_tool') else (1 if x.get('wifi_match') else 2),
+                (x.get('room') or 'zzz').lower(),
+                (x.get('raw', {}).get('name') if isinstance(x.get('raw'), dict) else x.get('name', '')).lower()
+            ), False),
+            "Room": (lambda x: (
+                0 if x.get('is_pinned_tool') else 1,
+                (x.get('room') or 'zzz').lower(),
+                (x.get('raw', {}).get('name') if isinstance(x.get('raw'), dict) else x.get('name', '')).lower()
+            ), False),
+            "A-Z": (lambda x: (0 if x.get('is_pinned_tool') else 1, x.get('name', '').lstrip('★ ').lower()), False),
+            "Z-A": (lambda x: (0 if x.get('is_pinned_tool') else 1, x.get('name', '').lstrip('★ ').lower()), True)
         }
-        
+
         active_apps = getattr(self.ui, 'active_apps', {})
         if 'ir_remotes' in active_apps:
             app = active_apps['ir_remotes']
+            app.crud_config = crud_config
             app.refresh_dynamic_items(items)
             await self.ui.switch_app('ir_remotes')
         else:
-            app = IRRootApp(self.display, self.ui, "IR Remotes", items, crud_config, controller=self, sort_methods=safe_sorts, default_sort_key="A-Z", parent_app_id='app_selector')
+            app = IRRootApp(self.display, self.ui, "IR Remotes", items, crud_config, controller=self, sort_methods=safe_sorts, default_sort_key="Smart", parent_app_id='app_selector')
             await self.ui.switch_app('ir_remotes', fallback_app=app)
+
+    async def _toggle_wifi_prompt(self):
+        cur = self.db.get_setting('ir_wifi_prompt', '1') == '1'
+        self.db.set_setting('ir_wifi_prompt', '0' if cur else '1')
+        await self._mount_remotes()
+
+    async def _open_bulk_assign(self, title: str, column: str, tag_value: str, on_save_cb, on_done_refresh):
+        """DRY bulk multi-select overlay to tick which IR remotes belong to a given room or Wi-Fi SSID."""
+        from src.ui.components import MultiSelectModal
+        devices = self.db.get_ir_devices()
+        all_names = [d['name'] for d in devices]
+        preselected = []
+        for d in devices:
+            parts = [p.strip().lower() for p in str(d.get(column) or '').split(',') if p.strip()]
+            if tag_value.strip().lower() in parts:
+                preselected.append(d['name'])
+
+        async def _on_complete(selected_names):
+            on_save_cb(tag_value, selected_names)
+            await on_done_refresh()
+
+        async def _on_cancel():
+            self.ui.request_render()
+
+        modal = MultiSelectModal(self.display, self.ui, title, all_names, preselected, _on_complete, _on_cancel)
+        modal.is_dismissed = False
+        self.ui.active_overlay = modal
+        self.ui.request_render()
+
+    async def _mount_rooms_bulk(self):
+        """Room manager: Add/Edit/Delete rooms, or select a room to bulk-tick its IR remotes."""
+        from src.ui.components import CrudListApp
+        rooms = self.db.get_ir_rooms()
+        devices = self.db.get_ir_devices()
+        items = []
+        for r in rooms:
+            cnt = sum(
+                1 for d in devices
+                if any(p.strip().lower() == r.lower() for p in str(d.get('room') or '').split(','))
+            )
+            items.append({
+                "name": r,
+                "suffix": f"({cnt})",
+                "raw": r,
+                "action": lambda rn=r: asyncio.create_task(
+                    self._open_bulk_assign(f"Room: {rn}", 'room', rn, self.db.set_ir_room_devices, self._mount_rooms_bulk)
+                )
+            })
+        if not items:
+            items.append({"name": "(No Rooms)", "raw": None, "action": lambda: None})
+
+        crud_config = {
+            'fields': ['Name'],
+            'on_add': lambda res: self.db.add_ir_room(res['Name']),
+            'on_edit': lambda old_r, res: self.db.rename_ir_room(old_r, res['Name']),
+            'on_delete': lambda old_r: self.db.delete_ir_room(old_r),
+            'on_refresh': self._mount_rooms_bulk
+        }
+        active_apps = getattr(self.ui, 'active_apps', {})
+        if 'ir_rooms_bulk' in active_apps:
+            app = active_apps['ir_rooms_bulk']
+            app.refresh_dynamic_items(items)
+            await self.ui.switch_app('ir_rooms_bulk')
+        else:
+            app = CrudListApp(self.display, self.ui, "IR Rooms", items, crud_config, parent_app_id='ir_remotes')
+            await self.ui.switch_app('ir_rooms_bulk', fallback_app=app)
+
+    async def _mount_wifi_bulk(self):
+        """Saved Wi-Fi list: select any saved SSID to bulk-tick which IR remotes pin to the top on it."""
+        from src.ui.components import ListMenuApp
+        ssids = await self._get_saved_wifi_ssids()
+        devices = self.db.get_ir_devices()
+        items = []
+        for s in ssids:
+            cnt = sum(
+                1 for d in devices
+                if any(p.strip().lower() == s.lower() for p in str(d.get('wifi_ssid') or '').split(','))
+            )
+            is_cur = bool(self.connected_wifi_ssid and s.lower() == self.connected_wifi_ssid.lower())
+            items.append({
+                "name": f"★ {s}" if is_cur else s,
+                "suffix": f"({cnt})",
+                "raw": s,
+                "action": lambda ssid=s: asyncio.create_task(
+                    self._open_bulk_assign(f"Wi-Fi: {ssid}", 'wifi_ssid', ssid, self.db.set_ir_wifi_devices, self._mount_wifi_bulk)
+                )
+            })
+        if not items:
+            items.append({"name": "(No Saved Wi-Fi)", "raw": None, "action": lambda: None})
+
+        active_apps = getattr(self.ui, 'active_apps', {})
+        if 'ir_wifi_bulk' in active_apps:
+            app = active_apps['ir_wifi_bulk']
+            app.update_items(items, preserve_cursor=True)
+            await self.ui.switch_app('ir_wifi_bulk')
+        else:
+            app = ListMenuApp(self.display, self.ui, "IR Wi-Fi Pins", items, parent_app_id='ir_remotes')
+            await self.ui.switch_app('ir_wifi_bulk', fallback_app=app)
 
     def _launch_tester(self):
         """Spawns the raw Oscilloscope UI."""
