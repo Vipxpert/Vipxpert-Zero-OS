@@ -136,33 +136,97 @@ class LayoutEngine:
                 self.display.draw.line((126, start_y, 126, end_y), fill=255)
                 self.display.draw.rectangle((125, bar_y, 127, bar_y + bar_h), fill=255)
                 
+        def _clip_px(txt: str, max_px: int) -> str:
+            txt = str(txt or "")
+            if _px_w(txt) <= max_px:
+                return txt
+            ell = ".."
+            ell_w = _px_w(ell)
+            out = txt
+            while len(out) > 1 and (_px_w(out) + ell_w) > max_px:
+                out = out[:-1]
+            return (out + ell) if (_px_w(out) + ell_w) <= max_px else out
+
+        def _wrap_px(lines: List[str], max_px: int, max_lines: int) -> List[str]:
+            wrapped: List[str] = []
+            for raw in lines:
+                raw_s = str(raw or "").strip()
+                if not raw_s:
+                    wrapped.append("")
+                    continue
+                if _px_w(raw_s) <= max_px:
+                    wrapped.append(raw_s)
+                    continue
+                cur = ""
+                for word in raw_s.split():
+                    cand = f"{cur} {word}".strip() if cur else word
+                    if _px_w(cand) <= max_px:
+                        cur = cand
+                    else:
+                        if cur:
+                            wrapped.append(cur)
+                            cur = ""
+                        if _px_w(word) <= max_px:
+                            cur = word
+                        else:
+                            # Hard-split single overlong token to fit inside modal bounds
+                            chunk = ""
+                            for ch in word:
+                                if _px_w(chunk + ch) <= max_px:
+                                    chunk += ch
+                                else:
+                                    if chunk:
+                                        wrapped.append(chunk)
+                                    chunk = ch
+                            cur = chunk
+                if cur:
+                    wrapped.append(cur)
+            if len(wrapped) > max_lines:
+                wrapped = wrapped[:max_lines]
+                wrapped[-1] = _clip_px(wrapped[-1], max_px)
+            return wrapped
+
         # 5. Floating Modal Overlay (Z-Index Top)
         if self.modal:
-            # Centered floating box (Option B)
-            box_x1, box_y1 = 8, 8
-            box_x2, box_y2 = 120, 56
-            
-            # Black out background and draw white border
+            # Comment (invariant): Use (4,4)-(123,60) with pixel-measured wrap/clip so 2 body lines + footer never overlap vertically or spill past the border.
+            box_x1, box_y1 = 4, 4
+            box_x2, box_y2 = 123, 60
+            inner_x = box_x1 + 3
+            inner_w = (box_x2 - box_x1) - 6
+
             self.display.draw.rectangle((box_x1, box_y1, box_x2, box_y2), fill="black", outline="white")
-            
-            if 'title' in self.modal:
-                self.display.draw_text(box_x1 + 4, box_y1 + 2, self.modal['title'])
+
+            body_top = box_y1 + 2
+            if self.modal.get('title'):
+                title_txt = _clip_px(self.modal['title'], inner_w)
+                self.display.draw_text(inner_x, box_y1 + 2, title_txt)
                 self.display.draw.line((box_x1, box_y1 + 14, box_x2, box_y1 + 14), fill="white")
-                
-            if 'body' in self.modal:
-                for i, m_line in enumerate(self.modal['body']):
-                    self.display.draw_text(box_x1 + 4, box_y1 + 16 + (i * 12), m_line)
-                    
-            if 'footer' in self.modal:
-                self.display.draw_text(box_x1 + 4, box_y2 - 12, self.modal['footer'])
-                
+                body_top = box_y1 + 16
+
+            has_footer = bool(self.modal.get('footer'))
+            footer_y_pos = box_y2 - self.font_h - 1
+            body_bottom = (footer_y_pos - 2) if has_footer else (box_y2 - 2)
+            max_body_lines = max(1, (body_bottom - body_top) // self.font_h)
+
+            if self.modal.get('body'):
+                raw_body = self.modal['body'] if isinstance(self.modal['body'], list) else [str(self.modal['body'])]
+                fitted_body = _wrap_px(raw_body, inner_w, max_body_lines)
+                for i, m_line in enumerate(fitted_body):
+                    self.display.draw_text(inner_x, body_top + (i * self.font_h), m_line)
+
+            if has_footer:
+                footer_txt = _clip_px(self.modal['footer'], inner_w)
+                self.display.draw_text(inner_x, footer_y_pos, footer_txt)
+
         # 6. Toast Notification (Bottom Center Float)
         if self.toast_text:
-            toast_w = (len(self.toast_text) * 6) + 8
-            toast_x = (self.screen_w - toast_w) // 2
+            max_toast_text_w = self.screen_w - 12
+            toast_txt = _clip_px(self.toast_text, max_toast_text_w)
+            toast_w = min(self.screen_w - 4, _px_w(toast_txt) + 8)
+            toast_x = max(2, (self.screen_w - toast_w) // 2)
             toast_y = end_y - self.font_h - 4
-            
+
             self.display.draw.rectangle((toast_x, toast_y, toast_x + toast_w, toast_y + self.font_h + 2), fill="black", outline="white")
-            self.display.draw_text(toast_x + 4, toast_y + 2, self.toast_text)
+            self.display.draw_text(toast_x + 4, toast_y + 2, toast_txt)
                 
         # OS Kernel + UIManager Compositor now handle self.display.show()
