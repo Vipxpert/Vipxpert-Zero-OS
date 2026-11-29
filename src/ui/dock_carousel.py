@@ -1,0 +1,433 @@
+# /vipxpert_minimal_os/src/ui/dock_carousel.py
+import asyncio
+import time
+from typing import Callable, Dict, List, Optional
+from PIL import Image
+from src.ui.components import ListMenuApp
+
+ICON_W = 24
+ICON_H = 18
+
+
+def draw_dock_vector_icon(draw, cx: int, cy: int, kind: str):
+    """Single-source crisp pixel-art vector icons for OS Apps, Cartridge Categories, and ROM platforms."""
+    d = draw
+    if kind == "gamepad":
+        d.rectangle((cx - 9, cy - 5, cx + 9, cy + 5), outline=1, fill=0)
+        d.line((cx - 5, cy - 2, cx - 5, cy + 2), fill=1)
+        d.line((cx - 7, cy, cx - 3, cy), fill=1)
+        d.point((cx + 4, cy - 1), fill=1)
+        d.point((cx + 6, cy + 1), fill=1)
+    elif kind == "j2me":
+        # Classic J2ME feature-phone silhouette (screen + 3x3 keypad)
+        d.rectangle((cx - 5, cy - 8, cx + 5, cy + 7), outline=1, fill=0)
+        d.rectangle((cx - 3, cy - 6, cx + 3, cy - 1), outline=1, fill=0)
+        for ky in (cy + 2, cy + 4, cy + 6):
+            for kx in (cx - 3, cx, cx + 3):
+                d.point((kx, ky), fill=1)
+    elif kind == "nes":
+        d.rectangle((cx - 8, cy - 7, cx + 8, cy + 6), outline=1, fill=0)
+        d.line((cx - 5, cy - 7, cx - 5, cy + 3), fill=1)
+        d.rectangle((cx - 2, cy - 4, cx + 5, cy), outline=1, fill=0)
+        d.line((cx - 5, cy + 6, cx + 5, cy + 6), fill=1)
+    elif kind in ("gb", "gbc"):
+        d.rectangle((cx - 6, cy - 8, cx + 6, cy + 7), outline=1, fill=0)
+        d.rectangle((cx - 4, cy - 6, cx + 4, cy - 1), outline=1, fill=0)
+        d.line((cx - 3, cy + 3, cx - 1, cy + 3), fill=1)
+        d.line((cx - 2, cy + 2, cx - 2, cy + 4), fill=1)
+        d.point((cx + 2, cy + 4), fill=1)
+        d.point((cx + 4, cy + 2), fill=1)
+    elif kind == "gba":
+        d.rectangle((cx - 10, cy - 5, cx + 10, cy + 5), outline=1, fill=0)
+        d.rectangle((cx - 4, cy - 3, cx + 4, cy + 3), outline=1, fill=0)
+        d.line((cx - 8, cy, cx - 6, cy), fill=1)
+        d.line((cx - 7, cy - 1, cx - 7, cy + 1), fill=1)
+        d.point((cx + 7, cy - 1), fill=1)
+        d.point((cx + 8, cy + 1), fill=1)
+    elif kind == "wasm4":
+        d.rectangle((cx - 6, cy - 6, cx + 6, cy + 6), outline=1, fill=0)
+        d.rectangle((cx - 2, cy - 2, cx + 2, cy + 2), fill=1)
+        for o in (-4, 0, 4):
+            d.line((cx + o, cy - 8, cx + o, cy - 7), fill=1)
+            d.line((cx + o, cy + 7, cx + o, cy + 8), fill=1)
+            d.line((cx - 8, cy + o, cx - 7, cy + o), fill=1)
+            d.line((cx + 7, cy + o, cx + 8, cy + o), fill=1)
+    elif kind == "all_grid":
+        for gy in (-5, 1):
+            for gx in (-5, 1):
+                d.rectangle((cx + gx, cy + gy, cx + gx + 4, cy + gy + 4), outline=1, fill=0)
+    elif kind == "folder":
+        d.line((cx - 8, cy - 6, cx - 2, cy - 6), fill=1)
+        d.line((cx - 2, cy - 6, cx, cy - 4), fill=1)
+        d.rectangle((cx - 8, cy - 4, cx + 8, cy + 6), outline=1, fill=0)
+    elif kind == "rescan":
+        d.arc((cx - 6, cy - 6, cx + 6, cy + 6), 35, 315, fill=1)
+        d.line((cx + 3, cy - 6, cx + 6, cy - 6), fill=1)
+        d.line((cx + 6, cy - 6, cx + 6, cy - 3), fill=1)
+    elif kind == "music":
+        d.line((cx - 3, cy + 4, cx - 3, cy - 6), fill=1)
+        d.line((cx + 5, cy + 3, cx + 5, cy - 7), fill=1)
+        d.line((cx - 3, cy - 6, cx + 5, cy - 7), fill=1)
+        d.line((cx - 3, cy - 4, cx + 5, cy - 5), fill=1)
+        d.rectangle((cx - 6, cy + 2, cx - 3, cy + 5), fill=1)
+        d.rectangle((cx + 2, cy + 1, cx + 5, cy + 4), fill=1)
+    elif kind == "audio":
+        for ox, kh in ((-6, -2), (0, 3), (6, -4)):
+            d.line((cx + ox, cy - 7, cx + ox, cy + 7), fill=1)
+            d.rectangle((cx + ox - 2, cy + kh - 1, cx + ox + 2, cy + kh + 1), fill=1)
+    elif kind == "bt":
+        d.line((cx, cy - 7, cx, cy + 7), fill=1)
+        d.line((cx, cy - 7, cx + 5, cy - 3), fill=1)
+        d.line((cx + 5, cy - 3, cx - 4, cy + 4), fill=1)
+        d.line((cx, cy + 7, cx + 5, cy + 3), fill=1)
+        d.line((cx + 5, cy + 3, cx - 4, cy - 4), fill=1)
+    elif kind == "wifi":
+        d.arc((cx - 9, cy - 7, cx + 9, cy + 11), 215, 325, fill=1)
+        d.arc((cx - 6, cy - 4, cx + 6, cy + 8), 215, 325, fill=1)
+        d.arc((cx - 3, cy - 1, cx + 3, cy + 5), 215, 325, fill=1)
+        d.rectangle((cx - 1, cy + 4, cx + 1, cy + 6), fill=1)
+    elif kind == "ir":
+        d.rectangle((cx - 8, cy - 3, cx - 2, cy + 5), outline=1, fill=0)
+        d.point((cx - 5, cy + 1), fill=1)
+        d.arc((cx - 3, cy - 7, cx + 7, cy + 3), 290, 20, fill=1)
+        d.arc((cx - 5, cy - 10, cx + 10, cy + 5), 290, 20, fill=1)
+    elif kind == "tasks":
+        d.rectangle((cx - 7, cy - 6, cx + 4, cy + 2), outline=1, fill=0)
+        d.rectangle((cx - 4, cy - 3, cx + 7, cy + 6), outline=1, fill=0)
+    else:
+        d.ellipse((cx - 6, cy - 6, cx + 6, cy + 6), outline=1, fill=0)
+        d.ellipse((cx - 2, cy - 2, cx + 2, cy + 2), outline=1, fill=0)
+        for dx, dy in ((0, -8), (0, 8), (-8, 0), (8, 0), (-6, -6), (6, 6), (-6, 6), (6, -6)):
+            d.point((cx + dx, cy + dy), fill=1)
+
+
+class IconDockCarousel:
+    """
+    Single-source DRY Modern Icon Dock Carousel <-> Minimal ListMenuApp controller.
+    Supports both 1-bit pixel-art vector icons and 4-shade 24x18 embedded bitmap icons (e.g. J2ME MIDlet PNGs).
+    """
+
+    def __init__(
+        self,
+        display,
+        ui_manager,
+        db,
+        title: str,
+        entries: List[Dict],
+        parent_app_id: str,
+        on_select: Callable,
+        on_back: Optional[Callable] = None,
+    ):
+        self.display = display
+        self.ui = ui_manager
+        self.db = db
+        self.title = title
+        self.entries: List[Dict] = []
+        self.parent_app_id = parent_app_id
+        self.on_select = on_select
+        self.on_back = on_back
+        self.cursor_index = 0
+        self._anim_pos = 0.0
+        self._last_t = time.monotonic()
+        self._marquee_t0 = time.monotonic()
+        self._side_icon_cache: Dict[int, bytes] = {}
+        self._minimal_menu = ListMenuApp(
+            display,
+            ui_manager,
+            title=title,
+            items=[],
+            parent_app_id=parent_app_id,
+            use_numbers=True,
+        )
+        self._minimal_menu.layout.header_right_cb = self.ui.draw_top_right_battery
+        self.set_entries(entries, title=title, preserve_cursor=False)
+
+    def is_minimal(self) -> bool:
+        if hasattr(self.ui, "is_minimal_ui") and self.ui.is_minimal_ui():
+            return True
+        return self.db.get_setting("ui_launcher_style", "modern") == "minimal"
+
+    def set_entries(
+        self,
+        entries: List[Dict],
+        title: Optional[str] = None,
+        preserve_cursor: bool = True,
+        cursor_index: Optional[int] = None,
+    ):
+        if title is not None:
+            self.title = title
+            self._minimal_menu.title = title
+        self.entries = list(entries)
+        self._side_icon_cache.clear()
+        n = len(self.entries)
+        if cursor_index is not None:
+            self.cursor_index = max(0, min(max(0, n - 1), int(cursor_index)))
+        elif not preserve_cursor or self.cursor_index >= n:
+            self.cursor_index = max(0, min(self.cursor_index, max(0, n - 1)))
+        self._anim_pos = float(self.cursor_index)
+        self._marquee_t0 = time.monotonic()
+
+        min_items = [
+            {
+                "name": e.get("minimal_name") or e["name"],
+                "suffix": e.get("suffix", "->"),
+                "entry_idx": i,
+            }
+            for i, e in enumerate(self.entries)
+        ]
+        self._minimal_menu.update_items(min_items, preserve_cursor=preserve_cursor)
+        self.sync_minimal_cursor()
+
+    def sync_minimal_cursor(self):
+        if not self._minimal_menu.items:
+            return
+        self._minimal_menu.cursor_index = max(0, min(len(self._minimal_menu.items) - 1, self.cursor_index))
+        cap = max(1, self._minimal_menu.layout.get_body_capacity())
+        if self._minimal_menu.cursor_index < self._minimal_menu.top_index:
+            self._minimal_menu.top_index = self._minimal_menu.cursor_index
+        elif self._minimal_menu.cursor_index >= self._minimal_menu.top_index + cap:
+            self._minimal_menu.top_index = self._minimal_menu.cursor_index - cap + 1
+        self._minimal_menu._anim_scroll_px = float(self._minimal_menu.top_index * self._minimal_menu.layout.font_h)
+
+    def on_enter(self):
+        self._last_t = time.monotonic()
+        self._marquee_t0 = time.monotonic()
+        self._anim_pos = float(self.cursor_index)
+        self.sync_minimal_cursor()
+
+    def toggle_style(self):
+        nxt = "modern" if self.is_minimal() else "minimal"
+        self.db.set_setting("ui_launcher_style", nxt)
+        if nxt == "minimal":
+            self.sync_minimal_cursor()
+            if hasattr(self.ui, "show_toast"):
+                self.ui.show_toast("View: Minimal List", duration=1.1)
+        else:
+            if self._minimal_menu.items and 0 <= self._minimal_menu.cursor_index < len(self._minimal_menu.items):
+                self.cursor_index = int(
+                    self._minimal_menu.items[self._minimal_menu.cursor_index].get("entry_idx", self.cursor_index)
+                )
+            self._anim_pos = float(self.cursor_index)
+            if hasattr(self.ui, "show_toast"):
+                self.ui.show_toast("View: Icon Dock", duration=1.1)
+        self.ui.request_render()
+
+    async def _call(self, fn: Callable, *args):
+        res = fn(*args)
+        if asyncio.iscoroutine(res):
+            await res
+
+    async def handle_key(self, action: str, key: str):
+        # CLICK '#' toggles Modern Dock <-> Minimal List in both views (leaving HOLD '#' for ListMenuApp search)
+        if action == "CLICK" and key == "#":
+            self.toggle_style()
+            return
+
+        n = len(self.entries)
+        if self.is_minimal():
+            if action == "CLICK" and key == "D" and self.on_back is not None:
+                await self._call(self.on_back)
+                return
+            if action == "CLICK" and key == "C" and self._minimal_menu.items:
+                cur_row = self._minimal_menu.items[self._minimal_menu.cursor_index]
+                idx = int(cur_row.get("entry_idx", self._minimal_menu.cursor_index))
+                if 0 <= idx < n:
+                    self.cursor_index = idx
+                    await self._call(self.on_select, idx, self.entries[idx])
+                return
+            if action == "CLICK" and key in ("1", "2", "3", "4", "5", "6", "7", "8", "9"):
+                idx = int(key) - 1
+                if 0 <= idx < n:
+                    self.cursor_index = idx
+                    self.sync_minimal_cursor()
+                    await self._call(self.on_select, idx, self.entries[idx])
+                    return
+            await self._minimal_menu.handle_key(action, key)
+            if self._minimal_menu.items and 0 <= self._minimal_menu.cursor_index < len(self._minimal_menu.items):
+                self.cursor_index = int(
+                    self._minimal_menu.items[self._minimal_menu.cursor_index].get("entry_idx", self.cursor_index)
+                )
+            return
+
+        if action == "DOWN" and getattr(self.ui, "_toast_message", None) and not getattr(self.ui, "_toast_blocking", False):
+            self.ui.clear_toast()
+
+        if n > 0 and action in ("DOWN", "REPEAT"):
+            if key in ("A", "4"):
+                self.cursor_index = (self.cursor_index - 1) % n
+                self._marquee_t0 = time.monotonic()
+                self.ui.request_render()
+                return
+            if key in ("B", "6"):
+                self.cursor_index = (self.cursor_index + 1) % n
+                self._marquee_t0 = time.monotonic()
+                self.ui.request_render()
+                return
+
+        if action != "CLICK":
+            return
+
+        if key in ("1", "2", "3", "5", "7", "8", "9") and n > 0:
+            idx = int(key) - 1
+            if 0 <= idx < n:
+                self.cursor_index = idx
+                self._marquee_t0 = time.monotonic()
+                await self._call(self.on_select, idx, self.entries[idx])
+            return
+        if key == "C" and n > 0:
+            await self._call(self.on_select, self.cursor_index, self.entries[self.cursor_index])
+            return
+        if key == "D":
+            if self.on_back is not None:
+                await self._call(self.on_back)
+            elif self.parent_app_id:
+                await self.ui.switch_app(self.parent_app_id)
+
+    def _get_side_icon_bytes(self, idx: int, full_gray: bytes) -> bytes:
+        cached = self._side_icon_cache.get(idx)
+        if cached is not None:
+            return cached
+        im = Image.frombytes("L", (ICON_W, ICON_H), full_gray).resize((16, 12), Image.Resampling.BILINEAR)
+        dimmed = bytes(int(p * 0.58) for p in im.tobytes())
+        self._side_icon_cache[idx] = dimmed
+        return dimmed
+
+    def _blit_clipped_gray(self, x0: int, y0: int, w: int, h: int, gray_bytes: bytes):
+        if x0 >= 128 or x0 + w <= 0 or y0 >= 64 or y0 + h <= 0:
+            return
+        if 0 <= x0 and x0 + w <= 128 and 0 <= y0 and y0 + h <= 64:
+            self.display.draw_gray_frame(x0, y0, w, h, gray_bytes)
+            return
+        cx0 = max(0, x0)
+        cy0 = max(0, y0)
+        cx1 = min(128, x0 + w)
+        cy1 = min(64, y0 + h)
+        cw = cx1 - cx0
+        ch = cy1 - cy0
+        if cw <= 0 or ch <= 0:
+            return
+        im = Image.frombytes("L", (w, h), gray_bytes).crop((cx0 - x0, cy0 - y0, cx1 - x0, cy1 - y0))
+        self.display.draw_gray_frame(cx0, cy0, cw, ch, im.tobytes())
+
+    def draw(self):
+        if self.is_minimal():
+            self._minimal_menu._draw_state()
+            return
+
+        now_t = time.monotonic()
+        dt = max(0.004, min(0.08, now_t - self._last_t))
+        self._last_t = now_t
+
+        d = self.display.draw
+        n = len(self.entries)
+        if n == 0:
+            self.display.draw_text(2, 0, self.title)
+            self.ui.draw_top_right_battery()
+            d.line((0, 12, 127, 12), fill=1)
+            self.display.draw_text(12, 28, "No items found")
+            self.display.draw_text(2, 53, "D:Back")
+            return
+
+        target = float(self.cursor_index)
+        diff = target - self._anim_pos
+        if n > 2:
+            if diff > n * 0.5:
+                diff -= n
+            elif diff < -n * 0.5:
+                diff += n
+
+        smooth_on = self.db.get_setting("ui_smooth_scroll", "1") != "0"
+        if smooth_on and abs(diff) > 0.01:
+            step = diff * (1.0 - (2.718281828 ** (-22.0 * dt)))
+            self._anim_pos = (self._anim_pos + step) % n if n > 2 else (self._anim_pos + step)
+            self.display.has_active_marquee = True
+        else:
+            self._anim_pos = target
+
+        hdr_txt = f"{self.title} {self.cursor_index + 1}/{n}"
+        self.display.draw_text(2, 0, hdr_txt[:15])
+        self.ui.draw_top_right_battery()
+        d.line((0, 12, 127, 12), fill=1)
+
+        spacing = 42.0
+        gray_patches = []
+        slots = (-2, -1, 1, 2, 0) if n >= 3 else tuple(range(n))
+        drawn_indices = set()
+
+        for slot in slots:
+            if n >= 3:
+                idx = (int(round(self._anim_pos)) + slot) % n
+                rel = idx - self._anim_pos
+                if rel > n * 0.5:
+                    rel -= n
+                elif rel < -n * 0.5:
+                    rel += n
+            else:
+                idx = slot
+                if idx in drawn_indices:
+                    continue
+                drawn_indices.add(idx)
+                rel = float(idx) - self._anim_pos
+
+            if abs(rel) > 1.65:
+                continue
+            cx = int(round(64.0 + rel * spacing))
+            cy = 27
+            entry = self.entries[idx]
+            icon_gray = entry.get("icon_gray")
+            has_gray = isinstance(icon_gray, (bytes, bytearray)) and len(icon_gray) == ICON_W * ICON_H
+            is_focus = (idx == self.cursor_index and abs(rel) < 0.45)
+
+            if is_focus:
+                d.rectangle((cx - 17, cy - 12, cx + 17, cy + 11), outline=1, fill=0)
+                d.rectangle((cx - 18, cy - 11, cx + 18, cy + 10), outline=1, fill=0)
+                if has_gray:
+                    gray_patches.append((cx - ICON_W // 2, cy - ICON_H // 2, ICON_W, ICON_H, bytes(icon_gray)))
+                else:
+                    draw_dock_vector_icon(d, cx, cy, entry.get("icon", "gear"))
+            else:
+                x0, y0, x1, y1 = max(0, cx - 13), cy - 9, min(127, cx + 13), cy + 8
+                if x1 - x0 >= 6:
+                    self.display.draw_shaded_rect(x0, y0, x1, y1, shade=0.35, phase_id=idx)
+                    d.rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), fill=0)
+                    if has_gray:
+                        gray_patches.append((cx - 8, cy - 6, 16, 12, self._get_side_icon_bytes(idx, bytes(icon_gray))))
+                    else:
+                        draw_dock_vector_icon(d, cx, cy, entry.get("icon", "gear"))
+
+        cur_entry = self.entries[self.cursor_index]
+        sub = cur_entry.get("sub", "")
+        title = f"{cur_entry['name']} ({sub})" if sub and cur_entry.get("show_sub_inline") else cur_entry["name"]
+        font = self.display.font_small
+        tw = int(round(font.getlength(title))) if hasattr(font, "getlength") else len(title) * 6
+        if tw <= 124:
+            tx = max(2, (128 - tw) // 2)
+            self.display.draw_text(tx, 41, title)
+        else:
+            # Smooth horizontal marquee for long game / MIDlet titles
+            overflow = tw - 120
+            elapsed = max(0.0, now_t - self._marquee_t0 - 0.6)
+            cycle = (overflow / 24.0) + 1.2
+            pos_t = elapsed % cycle
+            px_off = int(min(overflow, pos_t * 24.0))
+            self.display.draw_text(4 - px_off, 41, title)
+            self.display.has_active_marquee = True
+
+        # Windowed pagination dots (never collides with A/B or C:Open even with 50+ ROMs)
+        max_dots = min(n, 11)
+        win_start = max(0, min(n - max_dots, self.cursor_index - max_dots // 2))
+        dots_w = max_dots * 5 - 2
+        dx0 = (128 - dots_w) // 2
+        for di in range(max_dots):
+            gi = win_start + di
+            px = dx0 + di * 5
+            if gi == self.cursor_index:
+                d.rectangle((px, 57, px + 2, 59), fill=1)
+            else:
+                d.point((px + 1, 58), fill=1)
+        self.display.draw_text(2, 53, "A/B")
+        self.display.draw_text(100, 53, "C:Open")
+
+        # Comment (order): Blit 8-bit gray icon patches AFTER all 1-bit borders/text/dots so Display.draw_gray_frame() snapshots solid 1-bit chrome onto all 3 PWM planes.
+        for gx, gy, gw, gh, gbytes in gray_patches:
+            self._blit_clipped_gray(gx, gy, gw, gh, gbytes)

@@ -93,8 +93,8 @@ def step_purge_ghosts():
 def step_apt_packages():
     if prompt("Install APT dependencies"):
         # PipeWire is now built from source. APT provides build tools and hardware dev libs.
-        # APT Package Manifest (Includes build tools, gcc/rustc/cargo for zero-GC DSP workers, adb for Android USB audio bridge, mpv, and ffmpeg/ffprobe)
-        packages = "gcc cmake git meson ninja-build pkg-config rustc cargo adb python3 python3-pip python3-venv i2c-tools libgpiod-dev python3-dev libjpeg-dev zlib1g-dev libfreetype-dev libasound2-dev libdbus-1-dev libglib2.0-dev libudev-dev mpv ffmpeg socat cpufrequtils rtkit v4l-utils libbluetooth-dev libsbc-dev libfreeaptx-dev libfdk-aac-dev"
+        # APT Package Manifest (Includes build tools, gcc/g++/rustc/cargo for zero-GC DSP workers, default-jdk-headless for FreeJ2ME-Plus .jar/.jad games, adb for Android USB audio bridge, mpv, and ffmpeg/ffprobe)
+        packages = "gcc g++ cmake git meson ninja-build pkg-config rustc cargo default-jdk-headless adb python3 python3-pip python3-venv i2c-tools libgpiod-dev python3-dev libjpeg-dev zlib1g-dev libfreetype-dev libasound2-dev libdbus-1-dev libglib2.0-dev libudev-dev mpv ffmpeg socat cpufrequtils rtkit v4l-utils libbluetooth-dev libsbc-dev libfreeaptx-dev libfdk-aac-dev"
         
         missing = []
         for pkg in packages.split():
@@ -1275,7 +1275,7 @@ def step_adb_and_native_workers():
         if os.path.exists(rust_manifest) and cargo_bin:
             print("  -> Building Rust real-time workers (cargo build --release)...")
             run_cmd(f"PATH=/home/{SUDO_USER}/.cargo/bin:$PATH {cargo_bin} build --release --manifest-path {rust_manifest}", as_user=SUDO_USER)
-            for b_name in ("viz_dsp", "mic_scope_dsp"):
+            for b_name in ("viz_dsp", "mic_scope_dsp", "hw_bench", "cart_wasm4", "cart_libretro", "cart_catalog"):
                 rust_b = os.path.join(repo_dir, "rust_workers", "target", "release", b_name)
                 if os.path.exists(rust_b):
                     b_dst = os.path.join(bin_dir, b_name)
@@ -1284,6 +1284,59 @@ def step_adb_and_native_workers():
         elif os.path.exists(c_src):
             print("  -> Compiling C99 Goertzel DSP worker (src/core/viz_dsp.c -> bin/viz_dsp)...")
             run_cmd(f"gcc -O3 -Wall -Wextra {c_src} -lm -o {viz_out}")
+
+        # 4. Provision FreeJ2ME-Plus libretro core & MIDP runtime JAR for J2ME (.jar / .jad) cartridges
+        lr_dir = os.path.join(bin_dir, "libretro")
+        lr_sys_dir = os.path.join(lr_dir, "system")
+        run_cmd(f"mkdir -p {lr_sys_dir}")
+        j2me_so = os.path.join(lr_dir, "freej2me_plus_libretro.so")
+        j2me_jar = os.path.join(lr_sys_dir, "freej2me_plus-lr.jar")
+        run_cmd("rm -rf /usr/lib/aarch64-linux-gnu/spa-0.2 /usr/lib/aarch64-linux-gnu/pipewire-0.3 /usr/lib/aarch64-linux-gnu/libpipewire-0.3.so* 2>/dev/null || true")
+        local_jdk_bin = os.path.join(bin_dir, "jre", "bin")
+        extra_path = f"PATH={local_jdk_bin}:$PATH " if os.path.isdir(local_jdk_bin) else ""
+        if (not os.path.exists(j2me_so) or not os.path.exists(j2me_jar)) or FORCE_OVERWRITE:
+            if subprocess.run(["bash", "-c", f"{extra_path}command -v javac && command -v jar"], stdout=subprocess.DEVNULL).returncode != 0:
+                print("  -> System javac missing; downloading portable Temurin OpenJDK 21 (aarch64) -> bin/jre...")
+                jdk_dl = (
+                    f"rm -rf /tmp/temurin_jdk21 {os.path.join(bin_dir, 'jre')} && mkdir -p /tmp/temurin_jdk21 && "
+                    "curl -fSL -A 'Mozilla/5.0' 'https://api.adoptium.net/v3/binary/latest/21/ga/linux/aarch64/jdk/hotspot/normal/eclipse?project=jdk' -o /tmp/temurin_jdk21/jdk.tar.gz && "
+                    f"tar -xzf /tmp/temurin_jdk21/jdk.tar.gz -C /tmp/temurin_jdk21 --strip-components=1 && mv /tmp/temurin_jdk21 {os.path.join(bin_dir, 'jre')}"
+                )
+                run_cmd(jdk_dl)
+                if os.path.isdir(local_jdk_bin):
+                    extra_path = f"PATH={local_jdk_bin}:$PATH "
+            if subprocess.run(["bash", "-c", f"{extra_path}command -v javac && command -v jar"], stdout=subprocess.DEVNULL).returncode == 0:
+                # Comment (workaround): FreeJ2ME-Plus build.xml hardcodes source=1.5 and bootclasspath=rt.jar which fail on OpenJDK 21; compile directly with javac --release 8 + jar cfm.
+                print("  -> Building FreeJ2ME-Plus libretro core & MIDP runtime JAR (JDK 21 --release 8)...")
+                j2me_cmd = (
+                    f"{extra_path}bash -c '"
+                    "set -e; rm -rf /tmp/freej2me-plus-build && "
+                    "git clone --depth 1 https://github.com/TASEmulators/freej2me-plus.git /tmp/freej2me-plus-build && "
+                    "cd /tmp/freej2me-plus-build && mkdir -p build/classes build/lr_stage && "
+                    "find src/org/objectweb/asm -name \"*.java\" > build/asm.txt && "
+                    "javac --release 8 -nowarn -encoding utf-8 -d build/classes @build/asm.txt && "
+                    "find src -name \"*.java\" ! -path \"src/org/objectweb/*\" ! -path \"src/libretro/*\" ! -path \"src/win32pad/*\" > build/main.txt && "
+                    "javac --release 8 -nowarn -encoding utf-8 -cp build/classes -d build/classes @build/main.txt && "
+                    "cp -r build/classes/* build/lr_stage/ && "
+                    "rm -rf build/lr_stage/org/recompile/freej2me/gamepad build/lr_stage/org/recompile/freej2me/debug && "
+                    "find build/lr_stage -type f \\( -name \"*FJGUI*.class\" -o -name \"*FreeJ2ME*.class\" -o -name \"*ScreenShot*.class\" \\) -delete && "
+                    "cp -r resources/* build/lr_stage/ && mkdir -p build/lr_stage/META-INF && "
+                    "cp -r META-INF/* build/lr_stage/META-INF/ 2>/dev/null || true && "
+                    "printf \"Manifest-Version: 1.0\\nMain-Class: org.recompile.freej2me.Libretro\\nImplementation-Title: FreeJ2ME-Plus\\n\" > build/MANIFEST_LR.MF && "
+                    "jar cfm build/freej2me_plus-lr.jar build/MANIFEST_LR.MF -C build/lr_stage . && "
+                    "make -C src/libretro -j$(nproc)'"
+                )
+                if run_cmd(j2me_cmd) == 0:
+                    run_cmd(f"cp -f /tmp/freej2me-plus-build/src/libretro/freej2me_plus_libretro.so {j2me_so} && chmod 755 {j2me_so}")
+                    run_cmd(f"cp -f /tmp/freej2me-plus-build/build/freej2me_plus-lr.jar {j2me_jar} && chmod 644 {j2me_jar}")
+                    run_cmd("rm -rf /tmp/freej2me-plus-build")
+                    print("  -> [OK] Installed FreeJ2ME-Plus -> bin/libretro/freej2me_plus_libretro.so & system/freej2me_plus-lr.jar.")
+                else:
+                    print("  -> [WARN] FreeJ2ME-Plus build failed; J2ME cartridges will remain unavailable until rebuilt.")
+            else:
+                print("  -> [WARN] javac/jar missing; run APT step first to compile FreeJ2ME-Plus.")
+        else:
+            print("  -> [SKIP] FreeJ2ME-Plus libretro core & runtime JAR already installed.")
 
         run_cmd(f"chown -R {SUDO_USER}:{SUDO_USER} {bin_dir}")
 

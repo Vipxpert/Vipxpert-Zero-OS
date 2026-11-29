@@ -24,22 +24,45 @@ const RETRO_ENVIRONMENT_GET_CAN_DUPE: u32 = 3;
 const RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY: u32 = 9;
 const RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: u32 = 10;
 const RETRO_ENVIRONMENT_GET_VARIABLE: u32 = 15;
-const RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: u32 = 16;
+const RETRO_ENVIRONMENT_SET_VARIABLES: u32 = 16;
+const RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE: u32 = 17;
+const RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE: u32 = 23;
+const RETRO_ENVIRONMENT_GET_LOG_INTERFACE: u32 = 27;
 const RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY: u32 = 31;
 const RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO: u32 = 32;
 const RETRO_ENVIRONMENT_SET_GEOMETRY: u32 = 37;
+const RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION: u32 = 52;
 
 const RETRO_PIXEL_FORMAT_0RGB1555: u32 = 0;
 const RETRO_PIXEL_FORMAT_XRGB8888: u32 = 1;
 const RETRO_PIXEL_FORMAT_RGB565: u32 = 2;
 
 const RETRO_DEVICE_JOYPAD: u32 = 1;
+const RETRO_DEVICE_ANALOG: u32 = 5;
+const SIGSTOP: i32 = 19;
+const SIGCONT: i32 = 18;
 
 extern "C" {
     fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> i32;
     fn dlerror() -> *const c_char;
+    fn kill(pid: i32, sig: i32) -> i32;
+}
+
+#[repr(C)]
+struct RetroVariable {
+    key: *const c_char,
+    value: *const c_char,
+}
+
+#[repr(C)]
+struct RetroRumbleInterface {
+    set_rumble_state: extern "C" fn(u32, u32, u16) -> bool,
+}
+
+extern "C" fn cb_set_rumble_state(_port: u32, _effect: u32, _strength: u16) -> bool {
+    false
 }
 
 #[repr(C)]
@@ -82,10 +105,44 @@ struct CoreRuntime {
     pan_y: std::sync::atomic::AtomicI32,
     buttons_down: AtomicU32,
     audio_muted: AtomicBool,
+    is_j2me: bool,
+    j2me_res: CString,
+    j2me_sound: CString,
     sys_dir: CString,
     save_dir: CString,
     oled_fb: Mutex<[u8; OLED_W * OLED_H]>,
     audio_buf: Mutex<Vec<u8>>,
+}
+
+fn signal_child_processes(sig: i32) {
+    let my_pid = std::process::id();
+    let task_children = format!("/proc/{}/task/{}/children", my_pid, my_pid);
+    if let Ok(txt) = std::fs::read_to_string(&task_children) {
+        for tok in txt.split_whitespace() {
+            if let Ok(cpid) = tok.parse::<i32>() {
+                if cpid > 1 {
+                    unsafe {
+                        let _ = kill(cpid, sig);
+                    }
+                }
+            }
+        }
+    } else if let Ok(entries) = std::fs::read_dir("/proc") {
+        let ppid_needle = format!("PPid:\t{}", my_pid);
+        for ent in entries.flatten() {
+            if let Ok(cpid) = ent.file_name().to_string_lossy().parse::<i32>() {
+                if cpid > 1 {
+                    if let Ok(st) = std::fs::read_to_string(ent.path().join("status")) {
+                        if st.lines().any(|l| l.trim() == ppid_needle.trim()) {
+                            unsafe {
+                                let _ = kill(cpid, sig);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 static RT: OnceLock<CoreRuntime> = OnceLock::new();
@@ -341,11 +398,55 @@ extern "C" fn cb_input_poll() {}
 // 16-key bitmask (KEY_TO_BIT in cartridge_app.py):
 // 0:0, 1:1(SELECT), 2:2(UP), 3:3(START), 4:4(LEFT), 5:5(A/JUMP), 6:6(RIGHT),
 // 7:7(L), 8:8(DOWN), 9:9(R), 10:A(B), 11:B(B), 12:C(A/JUMP)
-extern "C" fn cb_input_state(port: u32, device: u32, _index: u32, id: u32) -> i16 {
-    if port != 0 || (device & 0xFF) != RETRO_DEVICE_JOYPAD {
+extern "C" fn cb_input_state(port: u32, device: u32, index: u32, id: u32) -> i16 {
+    if port != 0 {
         return 0;
     }
-    let mask = rt().buttons_down.load(Ordering::Relaxed);
+    let state = rt();
+    let mask = state.buttons_down.load(Ordering::Relaxed);
+    let dev = device & 0xFF;
+
+    if state.is_j2me {
+        // Comment (compatibility): FreeJ2ME-Plus maps Num 2/4/6/8 via Left Analog X/Y and phone keys via RetroPad IDs (freej2me_libretro.c:988-1005).
+        if dev == RETRO_DEVICE_ANALOG && index == 0 {
+            if id == 0 {
+                if (mask & (1 << 4)) != 0 { return -30000; } // Key 4 -> Num 4
+                if (mask & (1 << 6)) != 0 { return 30000; }  // Key 6 -> Num 6
+                return 0;
+            }
+            if id == 1 {
+                if (mask & (1 << 2)) != 0 { return -30000; } // Key 2 -> Num 2
+                if (mask & (1 << 8)) != 0 { return 30000; }  // Key 8 -> Num 8
+                return 0;
+            }
+            return 0;
+        }
+        if dev != RETRO_DEVICE_JOYPAD {
+            return 0;
+        }
+        let mut joy: u16 = 0;
+        if (mask & (1 << 7)) != 0 { joy |= 1 << 0; }                 // B (0)      -> Num 7
+        if (mask & ((1 << 12) | (1 << 5))) != 0 { joy |= 1 << 1; }   // Y (1)      -> OK/Fire (C & 5)
+        if (mask & (1 << 10)) != 0 { joy |= 1 << 2; }                // SELECT (2) -> Left Softkey (Key A)
+        if (mask & (1 << 11)) != 0 { joy |= 1 << 3; }                // START (3)  -> Right Softkey (Key B)
+        if (mask & (1 << 2)) != 0 { joy |= 1 << 4; }                 // UP (4)     -> Arrow Up (Key 2)
+        if (mask & (1 << 8)) != 0 { joy |= 1 << 5; }                 // DOWN (5)   -> Arrow Down (Key 8)
+        if (mask & (1 << 4)) != 0 { joy |= 1 << 6; }                 // LEFT (6)   -> Arrow Left (Key 4)
+        if (mask & (1 << 6)) != 0 { joy |= 1 << 7; }                 // RIGHT (7)  -> Arrow Right (Key 6)
+        if (mask & (1 << 9)) != 0 { joy |= 1 << 8; }                 // A (8)      -> Num 9
+        if (mask & (1 << 0)) != 0 { joy |= 1 << 9; }                 // X (9)      -> Num 0
+        if (mask & (1 << 1)) != 0 { joy |= 1 << 10; }                // L (10)     -> Num 1
+        if (mask & (1 << 3)) != 0 { joy |= 1 << 11; }                // R (11)     -> Num 3
+        if (mask & (1 << 5)) != 0 { joy |= 1 << 14; }                // L3 (14)    -> Num 5
+        if id == 256 {
+            return joy as i16;
+        }
+        return if id < 16 && (joy & (1u16 << id)) != 0 { 1 } else { 0 };
+    }
+
+    if dev != RETRO_DEVICE_JOYPAD {
+        return 0;
+    }
     // Comment (compatibility): Support both RETRO_DEVICE_ID_JOYPAD_MASK (256) and per-button id queries for Nestopia/libretro cores.
     let mut joy: u16 = 0;
     if (mask & ((1 << 10) | (1 << 11))) != 0 { joy |= 1 << 0; }  // B <- keys A/B
@@ -395,7 +496,38 @@ unsafe extern "C" fn cb_environment(cmd: u32, data: *mut c_void) -> bool {
             }
             true
         }
-        RETRO_ENVIRONMENT_GET_VARIABLE => false,
+        RETRO_ENVIRONMENT_GET_RUMBLE_INTERFACE => {
+            // Comment (workaround): freej2me_libretro.c:1032 invokes rumble.set_rumble_state() unconditionally without a NULL check; always supply a valid no-op callback.
+            if !data.is_null() {
+                (*(data as *mut RetroRumbleInterface)).set_rumble_state = cb_set_rumble_state;
+            }
+            true
+        }
+        RETRO_ENVIRONMENT_GET_CORE_OPTIONS_VERSION => {
+            if !data.is_null() {
+                *(data as *mut u32) = 0;
+            }
+            true
+        }
+        RETRO_ENVIRONMENT_GET_LOG_INTERFACE => false,
+        RETRO_ENVIRONMENT_GET_VARIABLE => {
+            if data.is_null() {
+                return false;
+            }
+            let var = &mut *(data as *mut RetroVariable);
+            if var.key.is_null() {
+                return false;
+            }
+            let k = CStr::from_ptr(var.key).to_string_lossy();
+            var.value = match k.as_ref() {
+                "freej2me_resolution" => state.j2me_res.as_ptr(),
+                "freej2me_sound" => state.j2me_sound.as_ptr(),
+                _ => std::ptr::null(),
+            };
+            !var.value.is_null()
+        }
+        // Comment (invariant): RETRO_ENVIRONMENT_SET_VARIABLES (16) passes a const retro_variable* in .rodata; never write to *data on cmd 16 (GET_VARIABLE_UPDATE is 17).
+        RETRO_ENVIRONMENT_SET_VARIABLES => true,
         RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE => {
             if !data.is_null() {
                 *(data as *mut bool) = false;
@@ -443,8 +575,39 @@ fn main() {
         }
     };
 
+    let is_j2me = core_path
+        .file_name()
+        .map(|s| s.to_string_lossy().contains("freej2me"))
+        .unwrap_or(false);
+    if is_j2me {
+        if let Some(bin_root) = core_path.parent().and_then(|p| p.parent()) {
+            let jre_bin = bin_root.join("jre").join("bin");
+            if jre_bin.is_dir() {
+                let prev_path = env::var("PATH").unwrap_or_default();
+                env::set_var("PATH", format!("{}:{}", jre_bin.display(), prev_path));
+            }
+        }
+        // Comment (constraint): Force headless AWT so OpenJDK BufferedImage/Graphics2D works under systemd multi-user.target with zero X11 display.
+        let prev_jopts = env::var("JAVA_TOOL_OPTIONS").unwrap_or_default();
+        if !prev_jopts.contains("java.awt.headless") {
+            let next_jopts = if prev_jopts.is_empty() {
+                "-Djava.awt.headless=true -Xmx128m".to_string()
+            } else {
+                format!("{} -Djava.awt.headless=true -Xmx128m", prev_jopts)
+            };
+            env::set_var("JAVA_TOOL_OPTIONS", next_jopts);
+        }
+    }
     let parent_dir = rom_path.parent().unwrap_or_else(|| std::path::Path::new("/tmp"));
-    let dir_c = CString::new(parent_dir.to_string_lossy().as_ref()).unwrap();
+    let save_c = CString::new(parent_dir.to_string_lossy().as_ref()).unwrap();
+    let sys_dir_path = core_path
+        .parent()
+        .map(|p| p.join("system"))
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(|| parent_dir.to_path_buf());
+    let sys_c = CString::new(sys_dir_path.to_string_lossy().as_ref()).unwrap();
+    let j2me_res_str = env::var("VCRT_J2ME_RES").unwrap_or_else(|_| "128x128".to_string());
+    let j2me_snd_str = env::var("VCRT_J2ME_SOUND").unwrap_or_else(|_| "on".to_string());
     let _ = RT.set(CoreRuntime {
         pixel_format: AtomicU32::new(RETRO_PIXEL_FORMAT_0RGB1555),
         scale_mode: AtomicU32::new(0),
@@ -453,8 +616,11 @@ fn main() {
         pan_y: std::sync::atomic::AtomicI32::new(0),
         buttons_down: AtomicU32::new(0),
         audio_muted: AtomicBool::new(false),
-        sys_dir: dir_c.clone(),
-        save_dir: dir_c,
+        is_j2me,
+        j2me_res: CString::new(j2me_res_str).unwrap_or_else(|_| CString::new("128x128").unwrap()),
+        j2me_sound: CString::new(j2me_snd_str).unwrap_or_else(|_| CString::new("on").unwrap()),
+        sys_dir: sys_c,
+        save_dir: save_c,
         oled_fb: Mutex::new([0u8; OLED_W * OLED_H]),
         audio_buf: Mutex::new(Vec::with_capacity(8192)),
     });
@@ -538,6 +704,7 @@ fn main() {
         let sr_str = sample_rate.to_string();
 
         let mut pw_child: Option<Child> = None;
+        let mut children_stopped = false;
         let mut hdr = [0u8; SHM_HEADER_SIZE];
         let mut frame_seq: u32 = 0;
         let period = Duration::from_secs_f64(1.0 / core_fps);
@@ -552,16 +719,24 @@ fn main() {
                 break;
             }
             if (flags & 0x10) != 0 {
-                // Comment (invariant): Freeze core execution and drop PipeWire pw-cat stream while backgrounded so zero game audio leaks and CPU stays ~0%.
+                // Comment (invariant): Freeze core execution, drop PipeWire pw-cat stream, and SIGSTOP any child JVM (FreeJ2ME-Plus) while backgrounded so zero game audio or CPU leaks.
                 if let Some(mut c) = pw_child.take() {
                     let _ = c.kill();
                     let _ = c.wait();
+                }
+                if is_j2me && !children_stopped {
+                    signal_child_processes(SIGSTOP);
+                    children_stopped = true;
                 }
                 rt().audio_buf.lock().unwrap().clear();
                 rt().buttons_down.store(0, Ordering::Relaxed);
                 thread::sleep(Duration::from_millis(25));
                 next_frame = Instant::now();
                 continue;
+            }
+            if children_stopped {
+                signal_child_processes(SIGCONT);
+                children_stopped = false;
             }
             let muted = (flags & 2) != 0;
             let scale_mode = (flags >> 2) & 0x3;
@@ -651,9 +826,15 @@ fn main() {
             }
         }
 
+        if children_stopped {
+            signal_child_processes(SIGCONT);
+        }
         if let Some(mut c) = pw_child.take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        if is_j2me {
+            signal_child_processes(15);
         }
         retro_unload_game();
         retro_deinit();

@@ -28,6 +28,10 @@ path = "src/bin/cart_libretro.rs"
 name = "fr_meas_dsp"
 path = "src/bin/fr_meas_dsp.rs"
 
+[[bin]]
+name = "cart_catalog"
+path = "src/bin/cart_catalog.rs"
+
 [dependencies]
 # Comment (constraint): Disable default wat/wast/memory64 features; WASM-4 cartridges are binary 32-bit .wasm only and dropping wat avoids compiling 15+ parser crates on H618.
 wasmi = { version = "2.0.2", default-features = false, features = ["stable", "std", "validate", "auto-dispatch"] }

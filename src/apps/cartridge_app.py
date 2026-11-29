@@ -45,53 +45,222 @@ EXT_TO_RUNTIME = {
     ".gb": ("libretro:gambatte", "[GB]"),
     ".gbc": ("libretro:gambatte", "[GBC]"),
     ".gba": ("libretro:mgba", "[GBA]"),
+    ".jar": ("libretro:freej2me_plus", "[J2ME]"),
+    ".kjx": ("libretro:freej2me_plus", "[J2ME]"),
 }
 
 
-def discover_cartridges() -> List[Dict]:
-    """Scans /cartridges/ for .wasm, .nes, .gb/.gbc, .gba ROMs and manifest.json cartridge bundles."""
-    cart_dir = _get_cart_dir()
+def _parse_jad_metadata(jad_path: str) -> Dict[str, str]:
+    meta: Dict[str, str] = {}
+    try:
+        with open(jad_path, "r", encoding="utf-8", errors="replace") as f:
+            last_k = None
+            for raw in f:
+                line = raw.rstrip("\r\n")
+                if not line:
+                    continue
+                if line.startswith(" ") and last_k:
+                    meta[last_k] += line[1:]
+                elif ":" in line:
+                    k, v = line.split(":", 1)
+                    last_k = k.strip()
+                    meta[last_k] = v.strip()
+    except Exception:
+        pass
+    return meta
+
+
+def _infer_j2me_res(name_or_meta: str) -> str:
+    import re
+    m = re.search(
+        r"\b(96x65|101x64|101x80|128x128|130x130|120x160|128x160|160x128|132x176|176x208|176x220|208x208|240x320|320x240)\b",
+        name_or_meta,
+        re.IGNORECASE,
+    )
+    return m.group(1).lower() if m else "128x128"
+
+
+def _default_category_for_runtime(rt: str, tag: str) -> str:
+    if rt == "wasm4":
+        return "WASM-4"
+    if rt == "libretro:freej2me_plus":
+        return "Java ME"
+    if rt == "libretro:gambatte":
+        return "Game Boy"
+    return tag.strip("[]") or "Other"
+
+
+def _runtime_icon_kind(rt: str) -> str:
+    if rt == "libretro:freej2me_plus":
+        return "j2me"
+    if rt == "libretro:nestopia":
+        return "nes"
+    if rt == "libretro:gambatte":
+        return "gb"
+    if rt == "libretro:mgba":
+        return "gba"
+    if rt == "wasm4":
+        return "wasm4"
+    return "gamepad"
+
+
+def discover_cartridges(cart_dir_override: Optional[str] = None) -> List[Dict]:
+    """Scans /cartridges/ (and category subfolders) via Rust cart_catalog for .jar/.jad MIDlet icons & ROMs, plus manifest.json bundles."""
+    cart_dir = cart_dir_override or _get_cart_dir()
     os.makedirs(cart_dir, exist_ok=True)
+    cache_dir = os.path.join(cart_dir, ".icon_cache")
     carts: List[Dict] = []
 
-    for entry in sorted(os.listdir(cart_dir)):
-        full = os.path.join(cart_dir, entry)
-        ext = os.path.splitext(entry)[1].lower()
-        if os.path.isfile(full) and ext in EXT_TO_RUNTIME:
-            rt, tag = EXT_TO_RUNTIME[ext]
-            stem = os.path.splitext(entry)[0].replace("_", " ").replace("-", " ").title()
-            carts.append({
-                "name": stem,
-                "runtime": rt,
-                "tag": tag,
-                "entry": full,
-                "fps": 60,
-            })
-        elif os.path.isdir(full):
+    catalog_bin = os.path.join(_get_repo_root(), "bin", "cart_catalog")
+    used_rust = False
+    if os.path.isfile(catalog_bin) and os.access(catalog_bin, os.X_OK):
+        try:
+            res = subprocess.run(
+                [catalog_bin, cart_dir, cache_dir],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=True,
+            )
+            parsed = json.loads(res.stdout or "[]")
+            if isinstance(parsed, list):
+                for row in parsed:
+                    hex_ico = row.pop("icon_gray_hex", "") or ""
+                    if len(hex_ico) == 24 * 18 * 2:
+                        try:
+                            row["icon_gray"] = bytes.fromhex(hex_ico)
+                        except ValueError:
+                            pass
+                    row.setdefault("icon", _runtime_icon_kind(str(row.get("runtime", ""))))
+                    carts.append(row)
+                used_rust = True
+        except Exception as e:
+            print(f"[Cartridges] Rust cart_catalog fallback ({e})", flush=True)
+
+    if used_rust:
+        # Append any manifest.json native/wasm bundle directories alongside Rust-scanned ROMs/JARs
+        for entry in sorted(os.listdir(cart_dir)):
+            if entry.startswith("."):
+                continue
+            full = os.path.join(cart_dir, entry)
             manifest_path = os.path.join(full, "manifest.json")
-            meta: Dict = {}
-            if os.path.isfile(manifest_path):
+            if os.path.isdir(full) and os.path.isfile(manifest_path):
                 try:
                     with open(manifest_path, "r", encoding="utf-8") as mf:
                         meta = json.load(mf)
+                    runtime = str(meta.get("runtime", "wasm4")).lower()
+                    entry_rel = meta.get("entry", "")
+                    entry_path = os.path.join(full, entry_rel) if entry_rel else ""
+                    if entry_path and os.path.isfile(entry_path):
+                        tag = str(meta.get("tag") or ("[J2ME]" if runtime == "libretro:freej2me_plus" else "[APP]"))
+                        carts.append({
+                            "name": str(meta.get("name") or entry.replace("_", " ").title()),
+                            "runtime": runtime,
+                            "tag": tag,
+                            "category": str(meta.get("category") or _default_category_for_runtime(runtime, tag)),
+                            "entry": entry_path,
+                            "j2me_res": str(meta.get("j2me_res") or _infer_j2me_res(os.path.basename(entry_path))),
+                            "fps": int(meta.get("fps", 30 if runtime == "libretro:freej2me_plus" else 60)),
+                            "icon": _runtime_icon_kind(runtime),
+                        })
                 except Exception as e:
                     print(f"[Cartridges] Invalid manifest in {entry}: {e}", flush=True)
-            runtime = str(meta.get("runtime", "")).lower()
-            entry_rel = meta.get("entry")
-            entry_path = os.path.join(full, entry_rel) if entry_rel else ""
-            if not entry_path or not os.path.exists(entry_path):
-                for cand in sorted(os.listdir(full)):
-                    if cand.lower().endswith(".wasm"):
-                        entry_path = os.path.join(full, cand)
-                        runtime = runtime or "wasm4"
-                        break
-            if entry_path and os.path.isfile(entry_path):
-                carts.append({
-                    "name": str(meta.get("name") or entry.replace("_", " ").title()),
-                    "runtime": runtime or "wasm4",
-                    "entry": entry_path,
-                    "fps": int(meta.get("fps", 60)),
-                })
+        return carts
+
+    def _scan_folder(folder_path: str, folder_cat: str):
+        entries = sorted(os.listdir(folder_path))
+        paired_jars = set()
+        jad_map: Dict[str, Dict[str, str]] = {}
+        for e in entries:
+            fp = os.path.join(folder_path, e)
+            if os.path.isfile(fp) and e.lower().endswith(".jad"):
+                meta = _parse_jad_metadata(fp)
+                jar_ref = meta.get("MIDlet-Jar-URL", "").strip()
+                cand_jar = (
+                    os.path.join(folder_path, os.path.basename(jar_ref))
+                    if jar_ref and "://" not in jar_ref
+                    else os.path.join(folder_path, os.path.splitext(e)[0] + ".jar")
+                )
+                if os.path.isfile(cand_jar):
+                    paired_jars.add(os.path.abspath(cand_jar))
+                    jad_map[fp] = {**meta, "_resolved_jar": os.path.abspath(cand_jar)}
+
+        for entry in entries:
+            if entry.startswith("."):
+                continue
+            full = os.path.join(folder_path, entry)
+            ext = os.path.splitext(entry)[1].lower()
+            if os.path.isfile(full):
+                if os.path.abspath(full) in paired_jars:
+                    continue
+                if ext == ".jad" and full in jad_map:
+                    meta = jad_map[full]
+                    stem = os.path.splitext(entry)[0].replace("_", " ").replace("-", " ").title()
+                    mid_name = (meta.get("MIDlet-Name") or stem).strip()
+                    res_hint = _infer_j2me_res(
+                        f"{entry} {meta.get('Nokia-MIDlet-Original-Display-Size', '')} {meta.get('MIDlet-Description', '')}"
+                    )
+                    carts.append({
+                        "name": mid_name,
+                        "runtime": "libretro:freej2me_plus",
+                        "tag": "[J2ME]",
+                        "category": folder_cat or "Java ME",
+                        "entry": meta["_resolved_jar"],
+                        "jad_path": full,
+                        "j2me_res": res_hint,
+                        "fps": 30,
+                    })
+                elif ext in EXT_TO_RUNTIME:
+                    rt, tag = EXT_TO_RUNTIME[ext]
+                    stem = os.path.splitext(entry)[0].replace("_", " ").replace("-", " ").title()
+                    is_j2me = (rt == "libretro:freej2me_plus")
+                    item = {
+                        "name": stem,
+                        "runtime": rt,
+                        "tag": tag,
+                        "category": folder_cat or _default_category_for_runtime(rt, tag),
+                        "entry": full,
+                        "fps": 30 if is_j2me else 60,
+                    }
+                    if is_j2me:
+                        item["j2me_res"] = _infer_j2me_res(entry)
+                    carts.append(item)
+            elif os.path.isdir(full):
+                manifest_path = os.path.join(full, "manifest.json")
+                if os.path.isfile(manifest_path):
+                    meta: Dict = {}
+                    try:
+                        with open(manifest_path, "r", encoding="utf-8") as mf:
+                            meta = json.load(mf)
+                    except Exception as e:
+                        print(f"[Cartridges] Invalid manifest in {entry}: {e}", flush=True)
+                    runtime = str(meta.get("runtime", "")).lower()
+                    entry_rel = meta.get("entry")
+                    entry_path = os.path.join(full, entry_rel) if entry_rel else ""
+                    if not entry_path or not os.path.exists(entry_path):
+                        for cand in sorted(os.listdir(full)):
+                            cext = os.path.splitext(cand)[1].lower()
+                            if cext in EXT_TO_RUNTIME:
+                                entry_path = os.path.join(full, cand)
+                                runtime = runtime or EXT_TO_RUNTIME[cext][0]
+                                break
+                    if entry_path and os.path.isfile(entry_path):
+                        rt_eff = runtime or "wasm4"
+                        tag = str(meta.get("tag") or ("[J2ME]" if rt_eff == "libretro:freej2me_plus" else "[APP]"))
+                        carts.append({
+                            "name": str(meta.get("name") or entry.replace("_", " ").title()),
+                            "runtime": rt_eff,
+                            "tag": tag,
+                            "category": str(meta.get("category") or folder_cat or _default_category_for_runtime(rt_eff, tag)),
+                            "entry": entry_path,
+                            "j2me_res": str(meta.get("j2me_res") or _infer_j2me_res(os.path.basename(entry_path))),
+                            "fps": int(meta.get("fps", 30 if rt_eff == "libretro:freej2me_plus" else 60)),
+                        })
+                else:
+                    # Subfolder without manifest.json acts as a Cartridge Category folder
+                    _scan_folder(full, entry.replace("_", " ").replace("-", " ").title())
+
+    _scan_folder(cart_dir, "")
     return carts
 
 
@@ -250,11 +419,21 @@ class CartridgeHostApp(BaseApp):
 
             def _preexec():
                 try:
+                    os.setsid()
+                except Exception:
+                    pass
+                try:
                     os.sched_setaffinity(0, set(safe_cores))
                 except Exception:
                     pass
 
             proc_env = os.environ.copy()
+            if self.cart_spec.get("runtime") == "libretro:freej2me_plus":
+                proc_env["VCRT_J2ME_RES"] = str(self.cart_spec.get("j2me_res", "128x128"))
+                proc_env["VCRT_J2ME_SOUND"] = "off" if self._audio_muted else "on"
+                jre_bin = os.path.join(_get_repo_root(), "bin", "jre", "bin")
+                if os.path.isdir(jre_bin):
+                    proc_env["PATH"] = f"{jre_bin}:{proc_env.get('PATH', '')}"
             lr_dir = os.path.join(_get_repo_root(), "bin", "libretro")
             if os.path.isdir(lr_dir):
                 prev_ld = proc_env.get("LD_LIBRARY_PATH", "")
@@ -331,11 +510,19 @@ class CartridgeHostApp(BaseApp):
             except Exception:
                 pass
             if proc.poll() is None:
-                proc.terminate()
+                import signal
                 try:
-                    proc.wait(timeout=0.35)
+                    os.killpg(os.getpgid(proc.pid), signal.SIGCONT)
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+                except Exception:
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=0.45)
                 except subprocess.TimeoutExpired:
-                    proc.kill()
+                    try:
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    except Exception:
+                        proc.kill()
                     proc.wait(timeout=0.25)
 
         if self._shm_mm is not None:
@@ -478,7 +665,8 @@ class CartridgeHostApp(BaseApp):
                 self.ui.show_toast("A/B:Zoom 2468:Pan C:OK", duration=1.6)
             return
 
-        if key == '0' and action == 'CLICK':
+        is_j2me = (self.cart_spec.get("runtime") == "libretro:freej2me_plus")
+        if key == '0' and ((not is_j2me and action == 'CLICK') or (is_j2me and action == 'HOLD')):
             self._audio_muted = not self._audio_muted
             self._sync_shm_control()
             if hasattr(self.ui, 'show_toast'):
@@ -516,53 +704,189 @@ class CartridgeHostApp(BaseApp):
             self._sync_shm_control()
 
 
-class CartridgeLauncherApp(ListMenuApp):
-    """Sandboxed App & Cartridge Library listing /cartridges/ bundles and .wasm files."""
-    def __init__(self, display, ui_manager, db):
-        super().__init__(display, ui_manager, title="Cartridges", items=[], parent_app_id='app_selector')
+class CartridgeLauncherApp(BaseApp):
+    """
+    Categorized Cartridge & J2ME Library built on the shared DRY IconDockCarousel:
+    Level 0 ('categories'): All Games + auto-platform/folder categories + Rescan.
+    Level 1 ('games'): Game cards with embedded 24x18 4-shade J2ME MIDlet icons or platform icons.
+    Reversible to Minimal List via '#'.
+    """
+
+    CAT_ICON_MAP = {
+        "Java ME": "j2me",
+        "NES": "nes",
+        "Game Boy": "gb",
+        "GB": "gb",
+        "GBC": "gbc",
+        "GBA": "gba",
+        "WASM-4": "wasm4",
+    }
+
+    def __init__(self, display, ui_manager, db, cart_dir_override: Optional[str] = None):
+        super().__init__(display)
+        self.ui = ui_manager
         self.db = db
+        self._cart_dir_override = cart_dir_override
         self._carts: List[Dict] = []
+        self._categories: List[Dict] = []
+        self._view_level = "categories"
+        self._active_category: str = "All Games"
+        self._cat_cursor_saved: int = 0
+        from src.ui.dock_carousel import IconDockCarousel
+        self.dock = IconDockCarousel(
+            display=display,
+            ui_manager=ui_manager,
+            db=db,
+            title="Carts",
+            entries=[],
+            parent_app_id="app_selector",
+            on_select=self._on_dock_select,
+            on_back=self._on_dock_back,
+        )
+
+    def _reload_list(self, preserve_view: bool = True):
+        self._carts = discover_cartridges(self._cart_dir_override)
+        cat_buckets: Dict[str, List[int]] = {}
+        preferred_order = ["Java ME", "NES", "Game Boy", "GBA", "WASM-4"]
+        for i, c in enumerate(self._carts):
+            cat = str(c.get("category") or "Other")
+            cat_buckets.setdefault(cat, []).append(i)
+
+        ordered_cats = [c for c in preferred_order if c in cat_buckets] + sorted(
+            c for c in cat_buckets if c not in preferred_order
+        )
+        cats: List[Dict] = []
+        if self._carts:
+            cats.append({
+                "kind": "cat",
+                "cat_id": "__all__",
+                "name": "All Games",
+                "minimal_name": f"All Games ({len(self._carts)})",
+                "sub": f"{len(self._carts)}",
+                "show_sub_inline": True,
+                "icon": "all_grid",
+            })
+            for cname in ordered_cats:
+                idxs = cat_buckets[cname]
+                sample_gray = next((self._carts[k].get("icon_gray") for k in idxs if self._carts[k].get("icon_gray")), None)
+                cat_icon = self.CAT_ICON_MAP.get(cname, "folder")
+                entry = {
+                    "kind": "cat",
+                    "cat_id": cname,
+                    "name": cname,
+                    "minimal_name": f"{cname} ({len(idxs)})",
+                    "sub": f"{len(idxs)}",
+                    "show_sub_inline": True,
+                    "icon": cat_icon,
+                }
+                if cat_icon == "folder" and sample_gray:
+                    entry["icon_gray"] = sample_gray
+                cats.append(entry)
+        else:
+            cats.append({
+                "kind": "empty",
+                "name": "Drop .jar/.nes/.wasm",
+                "minimal_name": "Drop .jar/.nes in /cartridges",
+                "suffix": "",
+                "icon": "gamepad",
+            })
+        cats.append({
+            "kind": "rescan",
+            "name": "Rescan",
+            "minimal_name": "Rescan Cartridges",
+            "suffix": "↻",
+            "icon": "rescan",
+        })
+        self._categories = cats
+
+        if preserve_view and self._view_level == "games" and self._carts:
+            self._mount_games_view(self._active_category, preserve_cursor=True)
+        else:
+            self._view_level = "categories"
+            self.dock.set_entries(self._categories, title="Carts", preserve_cursor=preserve_view)
+
+    def _mount_games_view(self, cat_id: str, preserve_cursor: bool = False):
+        self._view_level = "games"
+        self._active_category = cat_id
+        filtered = [
+            (idx, c)
+            for idx, c in enumerate(self._carts)
+            if cat_id == "__all__" or str(c.get("category") or "Other") == cat_id
+        ]
+        if not filtered:
+            self._view_level = "categories"
+            self.dock.set_entries(self._categories, title="Carts", cursor_index=self._cat_cursor_saved)
+            return
+        game_entries: List[Dict] = []
+        for cart_idx, c in filtered:
+            tag = c.get("tag") or "[APP]"
+            rt = str(c.get("runtime") or "")
+            game_entries.append({
+                "kind": "game",
+                "cart_idx": cart_idx,
+                "name": c["name"],
+                "minimal_name": f"{c['name']} {tag}",
+                "icon": c.get("icon") or _runtime_icon_kind(rt),
+                "icon_gray": c.get("icon_gray"),
+            })
+        hdr = "All" if cat_id == "__all__" else cat_id[:9]
+        self.dock.set_entries(game_entries, title=hdr, preserve_cursor=preserve_cursor)
+
+    async def _on_dock_select(self, _idx: int, entry: Dict):
+        kind = entry.get("kind")
+        if kind == "rescan":
+            self._reload_list(preserve_view=False)
+            if hasattr(self.ui, "show_toast"):
+                self.ui.show_toast(f"Found {len(self._carts)} cart(s)", duration=1.0)
+            self.ui.request_render()
+            return
+        if kind == "cat":
+            self._cat_cursor_saved = self.dock.cursor_index
+            self._mount_games_view(entry["cat_id"], preserve_cursor=False)
+            self.ui.request_render()
+            return
+        if kind == "game":
+            cidx = int(entry["cart_idx"])
+            if 0 <= cidx < len(self._carts):
+                spec = self._carts[cidx]
+                existing = getattr(self.ui, "active_apps", {}).get("cartridge_host")
+                if (
+                    isinstance(existing, CartridgeHostApp)
+                    and existing.cart_spec.get("entry") == spec.get("entry")
+                    and existing._proc is not None
+                    and existing._proc.poll() is None
+                ):
+                    await self.ui.switch_app("cartridge_host")
+                else:
+                    host = CartridgeHostApp(self.display, self.ui, spec)
+                    await self.ui.switch_app("cartridge_host", fallback_app=host)
+
+    async def _on_dock_back(self):
+        if self._view_level == "games":
+            self._view_level = "categories"
+            self.dock.set_entries(self._categories, title="Carts", cursor_index=self._cat_cursor_saved)
+            self.ui.request_render()
+        else:
+            await self.ui.switch_app("app_selector")
 
     async def on_start(self):
-        self._reload_list()
-        await super().on_start()
+        self._reload_list(preserve_view=False)
+        self.dock.on_enter()
+        self.ui.request_render()
 
-    def _reload_list(self):
-        self._carts = discover_cartridges()
-        items: List[Dict] = []
-        for idx, c in enumerate(self._carts):
-            tag = c.get("tag") or ("[W4]" if c.get("runtime") == "wasm4" else "[SHM]")
-            items.append({"name": f"{c['name']} {tag}", "id": f"cart:{idx}"})
-        if not items:
-            items.append({"name": "Drop .wasm in /cartridges", "id": "empty"})
-        static_items = [{"name": "Rescan Cartridges", "id": "rescan"}]
-        self.update_items(items, preserve_cursor=True, new_static_items=static_items)
+    async def on_resume(self, previous_app_id=None):
+        self._reload_list(preserve_view=True)
+        self.dock.on_enter()
+        self.ui.request_render()
+
+    async def on_stop(self):
+        pass
+
+    async def update(self):
+        self.ui.request_render()
 
     async def handle_key(self, action: str, key: str):
-        if action == 'CLICK' and key == 'C':
-            if not self.items:
-                return
-            item_id = self.items[self.cursor_index].get("id", "")
-            if item_id == "rescan":
-                self._reload_list()
-                if hasattr(self.ui, 'show_toast'):
-                    self.ui.show_toast(f"Found {len(self._carts)} cart(s)", duration=1.0)
-                self.ui.request_render()
-                return
-            if item_id.startswith("cart:"):
-                idx = int(item_id.split(":", 1)[1])
-                if 0 <= idx < len(self._carts):
-                    spec = self._carts[idx]
-                    existing = getattr(self.ui, "active_apps", {}).get("cartridge_host")
-                    if (
-                        isinstance(existing, CartridgeHostApp)
-                        and existing.cart_spec.get("entry") == spec.get("entry")
-                        and existing._proc is not None
-                        and existing._proc.poll() is None
-                    ):
-                        await self.ui.switch_app('cartridge_host')
-                    else:
-                        host = CartridgeHostApp(self.display, self.ui, spec)
-                        await self.ui.switch_app('cartridge_host', fallback_app=host)
-                return
-        await super().handle_key(action, key)
+        await self.dock.handle_key(action, key)
+
+    def _draw_state(self):
+        self.dock.draw()
