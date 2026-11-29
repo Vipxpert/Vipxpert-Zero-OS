@@ -809,6 +809,8 @@ fn extract_dso_trace120(
     let pk_all = (0.5 * (vmax_s - vmin_s)).max(1.0);
     let pk_dc_fresh = (f_max - dc).abs().max((f_min - dc).abs());
     if pk_fresh < 0.5 && pk_dc_fresh < (pk_all * 0.08).max(2.0) {
+        // Comment (invariant): Settle dc_est toward m_fresh on flat tails so DC steps do not linger against the 2.048s midpoint.
+        *dc_est = *dc_est * 0.70 + m_fresh * 0.30;
         *wave_agc = (*wave_agc * 0.85).max(1.0);
         auto_state[1] *= 0.85;
         dst120.fill(128);
@@ -1014,7 +1016,8 @@ fn extract_dso_trace120(
     let mut sq_sum = 0.0f64;
     let mut pk_abs = 0.5f64;
     for k in 0..120 {
-        let pos = center_pos + (((k as isize) - 60) as f64) * stride;
+        // Comment (invariant): Clamp pos to [0.0, 98302.0] so burst edges near window boundaries never produce negative fr extrapolation.
+        let pos = (center_pos + (((k as isize) - 60) as f64) * stride).clamp(0.0, 98302.0);
         let val = if stride < 2.5 {
             sinc_interp_32(scope_ring, base, dc, pos)
         } else {
