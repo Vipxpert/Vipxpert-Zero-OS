@@ -1665,13 +1665,13 @@ class Display:
         b_lo = g_img.point(luts[3], mode="1")
         # Comment (invariant): Preserve existing _pwm_gray_planes (e.g. from render_wireframe_3d on the same frame) instead of re-snapshotting self.image, so multiple gray primitives on one screen keep all 3 PWM planes intact.
         prev_planes = getattr(self, "_pwm_gray_planes", None)
+        # Comment (invariant): Initialize src_full from self.image.convert("L") before pasting b_ph0 so 1-bit white UI (headers, card borders, footers) outside (x0, y0, w, h) stays 255 in Hybrid dithering fallback instead of blacking out.
+        src_full = prev_planes[3].copy() if (prev_planes and len(prev_planes) >= 4 and prev_planes[3] is not None) else self.image.convert("L")
         self.image.paste(b_ph0, (x0, y0))
         ph1_full = prev_planes[0].copy() if prev_planes else self.image.copy()
         lo_full = prev_planes[1].copy() if prev_planes else self.image.copy()
         ph1_full.paste(b_ph1, (x0, y0))
         lo_full.paste(b_lo, (x0, y0))
-        # Comment (invariant): Keep the full 8-bit source luminance canvas so Display.show() Hybrid fallback dithers true 8-bit luma continuously across all 8 pages instead of double-thresholding 1-bit PWM planes per 8px strip.
-        src_full = prev_planes[3].copy() if (prev_planes and len(prev_planes) >= 4 and prev_planes[3] is not None) else Image.new("L", (128, 64), 0)
         src_full.paste(g_img, (x0, y0))
         prev_sig = prev_planes[2] if prev_planes else None
         self._pwm_gray_planes = (ph1_full, lo_full, (prev_sig, hash(gray_bytes)), src_full)

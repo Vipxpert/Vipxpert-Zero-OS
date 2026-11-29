@@ -135,10 +135,16 @@ class RecentApp(BaseApp):
         else:
             self._anim_pos = float(self.cursor_index)
 
+        # Footer: Active app name + quick controls (drawn before any gray_frame so ph1/lo snapshot it at 100% white)
+        cur_name = ids[self.cursor_index].replace("_", " ").title()[:11]
+        self.display.draw_text(2, 52, cur_name)
+        self.display.draw_text(74, 52, "C:Go 0:X")
+
         # Draw side-peek cards + center 72x36 live screencap card
         snaps = getattr(self.ui, "app_snapshots", {})
         spacing = 82.0
         slots = (-1, 1, 0) if n > 1 else (0,)
+        gray_cards = []
         for s_off in slots:
             idx = (int(round(self._anim_pos)) + s_off) % n
             rel = idx - self._anim_pos
@@ -155,7 +161,10 @@ class RecentApp(BaseApp):
             x1, y1 = x0 + cw - 1, y0 + ch - 1
             aid = ids[idx]
             snap = snaps.get(aid)
-            if snap is not None:
+            if snap is not None and snap.mode == "L" and hasattr(self.display, "draw_gray_frame"):
+                d.rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), fill=0)
+                gray_cards.append((snap, cw - 2, ch - 2, x0 + 1, y0 + 1))
+            elif snap is not None:
                 thumb = snap.resize((cw - 2, ch - 2))
                 self.display.image.paste(thumb, (x0 + 1, y0 + 1))
             else:
@@ -166,10 +175,10 @@ class RecentApp(BaseApp):
             if s_off == 0:
                 d.rectangle((x0 - 1, y0 - 1, x1 + 1, y1 + 1), outline=1)
 
-        # Footer: Active app name + quick controls
-        cur_name = ids[self.cursor_index].replace("_", " ").title()[:11]
-        self.display.draw_text(2, 52, cur_name)
-        self.display.draw_text(74, 52, "C:Go 0:X")
+        # Comment (order): Composite grayscale thumbnails AFTER all 1-bit card borders & footer so draw_gray_frame() snapshots borders/footer at full 3/3 white while preserving true PWM gray inside cards.
+        for snap, tw, th, gx, gy in gray_cards:
+            thumb = snap.resize((tw, th))
+            self.display.draw_gray_frame(gx, gy, tw, th, thumb.tobytes(), scaled_source=True)
 
     async def _mount_root_menu(self):
         items = [

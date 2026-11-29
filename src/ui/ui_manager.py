@@ -1434,7 +1434,17 @@ class UIManager:
             leaving_id = self.current_app_id
             if leaving_id not in ('home', 'recent_tab', 'app_selector', 'task_mgr_root', 'task_mgr_list', 'confirm_modal', 'lock_screen'):
                 try:
-                    self.app_snapshots[leaving_id] = self.display.image.copy()
+                    planes = getattr(self.display, "_pwm_gray_planes", None)
+                    if planes and len(planes) >= 2 and planes[0] is not None and planes[1] is not None:
+                        # Comment (invariant): self.display.image only holds PWM phase-0 (where all gray >= t0 is white); reconstruct true 4-shade L luma from (ph0, ph1, lo) so Recent thumbnails preserve gray instead of turning white.
+                        from PIL import Image
+                        p0 = self.display.image.convert("L").tobytes()
+                        p1 = planes[0].convert("L").tobytes()
+                        p2 = planes[1].convert("L").tobytes()
+                        luma = bytes((a // 3) + (b // 3) + (c // 3) for a, b, c in zip(p0, p1, p2))
+                        self.app_snapshots[leaving_id] = Image.frombytes("L", self.display.image.size, luma)
+                    else:
+                        self.app_snapshots[leaving_id] = self.display.image.copy()
                 except Exception:
                     pass
             self.previous_app_id = leaving_id
