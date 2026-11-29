@@ -16,7 +16,6 @@ use std::time::{Duration, Instant};
 const SHM_HEADER_SIZE: usize = 64;
 const OLED_W: usize = 128;
 const OLED_H: usize = 64;
-const SHM_TOTAL_SIZE: usize = SHM_HEADER_SIZE + OLED_W * OLED_H;
 
 const RTLD_NOW: i32 = 2;
 const RTLD_LOCAL: i32 = 0;
@@ -100,10 +99,6 @@ fn read_u32_le(buf: &[u8], off: usize) -> u32 {
     u32::from_le_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]])
 }
 
-#[inline]
-fn write_u32_le(buf: &mut [u8], off: usize, v: u32) {
-    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
-}
 
 #[inline]
 fn sample_luma(data: *const u8, pitch: usize, fmt: u32, sx: usize, sy: usize) -> u8 {
@@ -555,6 +550,18 @@ fn main() {
             let flags = read_u32_le(&hdr, 12);
             if (flags & 1) != 0 {
                 break;
+            }
+            if (flags & 0x10) != 0 {
+                // Comment (invariant): Freeze core execution and drop PipeWire pw-cat stream while backgrounded so zero game audio leaks and CPU stays ~0%.
+                if let Some(mut c) = pw_child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                rt().audio_buf.lock().unwrap().clear();
+                rt().buttons_down.store(0, Ordering::Relaxed);
+                thread::sleep(Duration::from_millis(25));
+                next_frame = Instant::now();
+                continue;
             }
             let muted = (flags & 2) != 0;
             let scale_mode = (flags >> 2) & 0x3;

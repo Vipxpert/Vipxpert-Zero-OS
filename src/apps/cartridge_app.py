@@ -165,7 +165,13 @@ class CartridgeHostApp(BaseApp):
     def _sync_shm_control(self, quit_req: bool = False):
         if self._shm_mm is None:
             return
-        flags = (1 if quit_req else 0) | (2 if self._audio_muted else 0) | ((self._scale_mode & 0x3) << 2)
+        # Comment (invariant): Bit 4 (0x10) freezes Rust cartridge workers in place and drops PipeWire game audio while backgrounded.
+        flags = (
+            (1 if quit_req else 0)
+            | (2 if self._audio_muted else 0)
+            | ((self._scale_mode & 0x3) << 2)
+            | (0x10 if getattr(self, "is_paused", False) else 0)
+        )
         fps = max(15, min(60, int(self.cart_spec.get("fps", 60))))
         struct.pack_into("<IIII", self._shm_mm, 12, flags, self._buttons_down, self._w4_gamepad1, fps)
         # Comment (invariant): Offset 28 is worker status; pack host zoom/pan at offsets 32, 36, 40.
@@ -270,7 +276,8 @@ class CartridgeHostApp(BaseApp):
                 env=proc_env,
                 preexec_fn=_preexec,
             )
-            self._pump_task = asyncio.create_task(self._frame_pump_loop())
+            self._fg_tasks.clear()
+            self._pump_task = self.bind_foreground_task(self._frame_pump_loop)
             if hasattr(self.ui, 'show_toast'):
                 self.ui.show_toast(self.cart_spec.get("name", "Cartridge")[:18], duration=1.0)
         except Exception as e:
@@ -278,9 +285,21 @@ class CartridgeHostApp(BaseApp):
             await self.on_stop()
         self.ui.request_render()
 
+    async def on_pause(self):
+        self._buttons_down = 0
+        self._w4_gamepad1 = 0
+        self._sync_shm_control(quit_req=False)
+        self._save_cart_view()
+
+    async def on_resume(self, previous_app_id=None):
+        self._buttons_down = 0
+        self._w4_gamepad1 = 0
+        self._sync_shm_control(quit_req=False)
+        self.ui.request_render()
+
     async def _frame_pump_loop(self):
         try:
-            while self._proc is not None and self._shm_mm is not None:
+            while not self.is_paused and self._proc is not None and self._shm_mm is not None:
                 if self._proc.poll() is not None:
                     break
                 seq = struct.unpack_from("<I", self._shm_mm, 8)[0]
@@ -294,12 +313,7 @@ class CartridgeHostApp(BaseApp):
 
     async def on_stop(self):
         self._save_cart_view()
-        if self._pump_task and not self._pump_task.done():
-            self._pump_task.cancel()
-            try:
-                await self._pump_task
-            except asyncio.CancelledError:
-                pass
+        await self._cancel_foreground_tasks()
         self._pump_task = None
 
         if self._shm_mm is not None:
@@ -538,7 +552,17 @@ class CartridgeLauncherApp(ListMenuApp):
             if item_id.startswith("cart:"):
                 idx = int(item_id.split(":", 1)[1])
                 if 0 <= idx < len(self._carts):
-                    host = CartridgeHostApp(self.display, self.ui, self._carts[idx])
-                    await self.ui.switch_app('cartridge_host', fallback_app=host)
+                    spec = self._carts[idx]
+                    existing = getattr(self.ui, "active_apps", {}).get("cartridge_host")
+                    if (
+                        isinstance(existing, CartridgeHostApp)
+                        and existing.cart_spec.get("entry") == spec.get("entry")
+                        and existing._proc is not None
+                        and existing._proc.poll() is None
+                    ):
+                        await self.ui.switch_app('cartridge_host')
+                    else:
+                        host = CartridgeHostApp(self.display, self.ui, spec)
+                        await self.ui.switch_app('cartridge_host', fallback_app=host)
                 return
         await super().handle_key(action, key)

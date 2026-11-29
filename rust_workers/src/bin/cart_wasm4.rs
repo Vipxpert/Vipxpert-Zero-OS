@@ -16,7 +16,6 @@ use wasmi::{Caller, Engine, Linker, Memory, MemoryType, Module, Store};
 const SHM_HEADER_SIZE: usize = 64;
 const OLED_W: usize = 128;
 const OLED_H: usize = 64;
-const SHM_TOTAL_SIZE: usize = SHM_HEADER_SIZE + OLED_W * OLED_H;
 
 const W4_W: i32 = 160;
 const W4_H: i32 = 160;
@@ -193,12 +192,25 @@ struct ApuShared {
     any_triggered: bool,
 }
 
-fn spawn_apu_thread(apu: Arc<Mutex<ApuShared>>, muted: Arc<AtomicBool>, quit: Arc<AtomicBool>) -> thread::JoinHandle<()> {
+fn spawn_apu_thread(
+    apu: Arc<Mutex<ApuShared>>,
+    muted: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    quit: Arc<AtomicBool>,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
         let mut pw_child: Option<Child> = None;
         let mut buf = [0u8; 800 * 4];
         let frame_dur = Duration::from_micros(16_667);
         while !quit.load(Ordering::Relaxed) {
+            if paused.load(Ordering::Relaxed) {
+                if let Some(mut c) = pw_child.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                thread::sleep(Duration::from_millis(25));
+                continue;
+            }
             let t0 = Instant::now();
             let is_muted = muted.load(Ordering::Relaxed);
             let mut active = false;
@@ -585,7 +597,13 @@ fn main() {
         any_triggered: false,
     }));
     let audio_muted = Arc::new(AtomicBool::new(false));
-    let apu_handle = spawn_apu_thread(Arc::clone(&apu_shared), Arc::clone(&audio_muted), Arc::clone(&quit_flag));
+    let worker_paused = Arc::new(AtomicBool::new(false));
+    let apu_handle = spawn_apu_thread(
+        Arc::clone(&apu_shared),
+        Arc::clone(&audio_muted),
+        Arc::clone(&worker_paused),
+        Arc::clone(&quit_flag),
+    );
 
     let engine = Engine::default();
     let module = match Module::new(&engine, &wasm_bytes[..]) {
@@ -754,6 +772,12 @@ fn main() {
         if (flags & 1) != 0 {
             break;
         }
+        if (flags & 0x10) != 0 {
+            worker_paused.store(true, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(25));
+            continue;
+        }
+        worker_paused.store(false, Ordering::Relaxed);
         audio_muted.store((flags & 2) != 0, Ordering::Relaxed);
         let scale_mode = (flags >> 2) & 0x3;
         let gp1 = read_u32_le(&hdr, 20) as u8;
@@ -780,12 +804,14 @@ fn main() {
         }
 
         frame_seq = frame_seq.wrapping_add(1);
-        let mut full = [0u8; SHM_TOTAL_SIZE];
-        full[..SHM_HEADER_SIZE].copy_from_slice(&hdr);
-        write_u32_le(&mut full, 8, frame_seq);
-        write_u32_le(&mut full, 28, 1);
-        full[SHM_HEADER_SIZE..].copy_from_slice(&oled_fb);
-        if shm_file.seek(SeekFrom::Start(0)).is_err() || shm_file.write_all(&full).is_err() {
+        // Comment (invariant): Never overwrite host-owned SHM control bytes (12..28) or mid-frame PAUSED/QUIT flags from UIManager will be clobbered.
+        if shm_file.seek(SeekFrom::Start(SHM_HEADER_SIZE as u64)).is_err()
+            || shm_file.write_all(&oled_fb).is_err()
+            || shm_file.seek(SeekFrom::Start(28)).is_err()
+            || shm_file.write_all(&1u32.to_le_bytes()).is_err()
+            || shm_file.seek(SeekFrom::Start(8)).is_err()
+            || shm_file.write_all(&frame_seq.to_le_bytes()).is_err()
+        {
             break;
         }
 

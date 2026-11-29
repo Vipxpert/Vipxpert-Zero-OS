@@ -1428,20 +1428,33 @@ class UIManager:
         self.needs_render = False
 
     async def suspend_current(self):
-        """Pushes the current app to the background without destroying it and caches its 1-bit screencap."""
+        """Pushes the current app to the background, caches its 1-bit screencap, and freezes its foreground tasks/workers."""
         if self.current_app_id and self.current_app:
-            if self.current_app_id not in ('home', 'recent_tab', 'app_selector', 'task_mgr_root', 'task_mgr_list', 'confirm_modal', 'lock_screen'):
+            app_leaving = self.current_app
+            leaving_id = self.current_app_id
+            if leaving_id not in ('home', 'recent_tab', 'app_selector', 'task_mgr_root', 'task_mgr_list', 'confirm_modal', 'lock_screen'):
                 try:
-                    self.app_snapshots[self.current_app_id] = self.display.image.copy()
+                    self.app_snapshots[leaving_id] = self.display.image.copy()
                 except Exception:
                     pass
-            self.previous_app_id = self.current_app_id
+            self.previous_app_id = leaving_id
             self.current_app = None
+            r_task = getattr(self, '_live_refresh_task', None)
+            if r_task is not None and not r_task.done():
+                r_task.cancel()
+            # Comment (invariant): Freeze every suspended user app at the single router choke point (D-Back, Hold-D Recent, * Lock, Auto-Lock) while keeping lock_screen exempt.
+            if leaving_id != 'lock_screen':
+                if hasattr(app_leaving, 'freeze'):
+                    await app_leaving.freeze()
+                elif hasattr(app_leaving, 'on_pause'):
+                    await app_leaving.on_pause()
 
     async def destroy_app(self, app_id: str):
         """Violently kills an app instance and frees the memory."""
         if app_id in self.active_apps:
             app_to_kill = self.active_apps[app_id]
+            if hasattr(app_to_kill, '_cancel_foreground_tasks'):
+                await app_to_kill._cancel_foreground_tasks()
             if hasattr(app_to_kill, 'on_stop'):
                 await app_to_kill.on_stop()
 
@@ -1512,9 +1525,10 @@ class UIManager:
             if hasattr(self.current_app, 'on_start'):
                 await self.current_app.on_start()
         else:
-            # If pulling from cache, trigger on_resume if it exists, otherwise fallback to update
-            if hasattr(self.current_app, 'on_resume'):
-                # Pass context so apps know where they woke up from
+            # Restore frozen foreground tasks and trigger on_resume
+            if hasattr(self.current_app, 'thaw'):
+                await self.current_app.thaw(previous_app_id=previous_app_id)
+            elif hasattr(self.current_app, 'on_resume'):
                 await self.current_app.on_resume(previous_app_id=previous_app_id)
             elif hasattr(self.current_app, 'update'):
                 await self.current_app.update()
@@ -1535,6 +1549,8 @@ class UIManager:
                             self.power_monitor.notify_screen_wake()
                         if self.current_app is not None:
                             self.current_app._live_refresh_ts = 0.0
+                            if self.current_app_id != 'lock_screen' and getattr(self.current_app, 'is_paused', False) and hasattr(self.current_app, 'thaw'):
+                                await self.current_app.thaw(resume_app=False)
                         if self.current_app and hasattr(self.current_app, 'on_screen_wake'):
                             await self.current_app.on_screen_wake()
                         self.request_render()
@@ -1939,6 +1955,8 @@ class UIManager:
             if t_disp > 0 and elapsed >= t_disp and not getattr(self, 'is_screen_off', False):
                 self.display.sleep()
                 self.is_screen_off = True
+                if self.current_app and self.current_app_id != 'lock_screen' and hasattr(self.current_app, 'freeze'):
+                    await self.current_app.freeze()
                 if self.current_app and hasattr(self.current_app, 'on_screen_sleep'):
                     await self.current_app.on_screen_sleep()
 
