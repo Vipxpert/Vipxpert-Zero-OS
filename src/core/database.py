@@ -1,4 +1,4 @@
-# /home/vipxpert/vipxpert_minimal_os/src/core/database.py
+# /vipxpert_minimal_os/src/core/database.py
 import sqlite3
 import os
 from typing import Optional
@@ -41,10 +41,16 @@ class DatabaseManager:
                     device_id INTEGER NOT NULL,
                     name TEXT NOT NULL,
                     payload TEXT,
+                    slot_index INTEGER,
                     created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                     FOREIGN KEY (device_id) REFERENCES ir_devices (id) ON DELETE CASCADE
                 )
             ''')
+            # Idempotent migration for existing DBs created before 3x3 keypad slot mapping
+            cursor.execute("PRAGMA table_info(ir_commands)")
+            ir_cols = {row[1] for row in cursor.fetchall()}
+            if "slot_index" not in ir_cols:
+                cursor.execute("ALTER TABLE ir_commands ADD COLUMN slot_index INTEGER")
             
             # Bluetooth Anti-Spam Blacklist
             cursor.execute('''
@@ -126,21 +132,86 @@ class DatabaseManager:
             conn.commit()
 
     def get_ir_commands(self, device_id: int) -> list:
-        """Fetches all key slots for a specific device."""
+        """Fetches all key slots for a specific device, ensuring every command has a deterministic slot_index."""
         with self._get_connection() as conn:
             conn.row_factory = sqlite3.Row
             cursor = conn.cursor()
-            cursor.execute("SELECT * FROM ir_commands WHERE device_id = ? ORDER BY id ASC", (device_id,))
-            return [dict(row) for row in cursor.fetchall()]
+            cursor.execute(
+                "SELECT * FROM ir_commands WHERE device_id = ? ORDER BY COALESCE(slot_index, 999999) ASC, id ASC",
+                (device_id,)
+            )
+            rows = [dict(row) for row in cursor.fetchall()]
+            used = {r['slot_index'] for r in rows if r.get('slot_index') is not None}
+            dirty = False
+            next_free = 0
+            for r in rows:
+                if r.get('slot_index') is None:
+                    while next_free in used:
+                        next_free += 1
+                    r['slot_index'] = next_free
+                    used.add(next_free)
+                    cursor.execute("UPDATE ir_commands SET slot_index = ? WHERE id = ?", (next_free, r['id']))
+                    dirty = True
+            if dirty:
+                conn.commit()
+                rows.sort(key=lambda r: (r['slot_index'], r['id']))
+            return rows
 
     def add_ir_command(self, device_id: int, name: str, payload: Optional[str] = None):
-        """Adds a new key slot to a device."""
+        """Adds a new key slot to a device at the lowest unused keypad slot_index."""
         with self._get_connection() as conn:
-            conn.cursor().execute(
-                "INSERT INTO ir_commands (device_id, name, payload) VALUES (?, ?, ?)",
-                (device_id, name, payload)
+            cursor = conn.cursor()
+            cursor.execute("SELECT slot_index FROM ir_commands WHERE device_id = ? AND slot_index IS NOT NULL", (device_id,))
+            used = {row[0] for row in cursor.fetchall()}
+            slot = 0
+            while slot in used:
+                slot += 1
+            cursor.execute(
+                "INSERT INTO ir_commands (device_id, name, payload, slot_index) VALUES (?, ?, ?, ?)",
+                (device_id, name, payload, slot)
             )
             conn.commit()
+
+    def assign_ir_command_slot(self, device_id: int, command_id: int, target_slot: int) -> bool:
+        """Assigns command_id to target_slot; if target_slot is occupied, swaps the two commands instead of overwriting. Returns True if swapped."""
+        if target_slot < 0:
+            return False
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT slot_index FROM ir_commands WHERE id = ? AND device_id = ?",
+                (command_id, device_id)
+            )
+            row = cursor.fetchone()
+            if row is None:
+                return False
+            old_slot = row[0]
+            if old_slot == target_slot:
+                return False
+
+            cursor.execute(
+                "SELECT id FROM ir_commands WHERE device_id = ? AND slot_index = ? AND id != ?",
+                (device_id, target_slot, command_id)
+            )
+            occ = cursor.fetchone()
+            swapped = False
+            if occ is not None:
+                occ_id = occ[0]
+                if old_slot is None:
+                    cursor.execute("SELECT slot_index FROM ir_commands WHERE device_id = ? AND slot_index IS NOT NULL", (device_id,))
+                    used = {r[0] for r in cursor.fetchall()}
+                    used.add(target_slot)
+                    fallback = 0
+                    while fallback in used:
+                        fallback += 1
+                    old_slot = fallback
+                # Comment (invariant): Atomic swap on collision so reassigning an occupied keypad slot never overwrites or orphans an existing IR command.
+                cursor.execute("UPDATE ir_commands SET slot_index = ? WHERE id = ?", (old_slot, occ_id))
+                swapped = True
+
+            cursor.execute("UPDATE ir_commands SET slot_index = ? WHERE id = ?", (target_slot, command_id))
+            conn.commit()
+            return swapped
 
     def update_ir_command(self, command_id: int, name: Optional[str] = None, payload: Optional[str] = None):
         """Updates the name or payload of an existing key slot."""

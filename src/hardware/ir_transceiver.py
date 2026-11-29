@@ -141,30 +141,93 @@ class IRTransceiver:
         tot_us = sum(m + min(s, 10000) for m, s in pairs)
         return f"RAW {len(pairs)}p ({tot_us/1000.0:.1f}ms)"
         
-    def _fuzzy_match_signals(self, sig1: str, sig2: str, tolerance: float = 0.20) -> bool:
-        """Compares two IR strings to see if their pulse counts match and durations are within 20%."""
-        tokens1 = sig1.split()
-        tokens2 = sig2.split()
-        
-        # Absolute requirement: Must have the exact same number of pulses
-        if len(tokens1) != len(tokens2):
+    @staticmethod
+    def _clean_burst(tokens: list) -> list:
+        """Strips leading/trailing spaces and <280us EMI glitches so raw LIRC bursts start and end cleanly on real +pulses."""
+        out = [t for t in tokens if (t.startswith("+") or t.startswith("-")) and t[1:].isdigit()]
+        # Trim leading spaces or short ambient EMI pulses (<280us)
+        while out:
+            if out[0].startswith("-"):
+                out.pop(0)
+            elif int(out[0][1:]) < 280:
+                out.pop(0)
+                if out and out[0].startswith("-"):
+                    out.pop(0)
+            else:
+                break
+        # Trim trailing spaces or short ambient EMI pulses (<280us)
+        while out:
+            if out[-1].startswith("-"):
+                out.pop()
+            elif int(out[-1][1:]) < 280:
+                out.pop()
+                if out and out[-1].startswith("-"):
+                    out.pop()
+            else:
+                break
+        return out
+
+    def _tokens_match(self, tokens1: list, tokens2: list, tolerance: float = 0.25, min_abs_us: int = 200) -> bool:
+        if not tokens1 or len(tokens1) != len(tokens2):
             return False
-            
         for t1, t2 in zip(tokens1, tokens2):
+            if t1[0] != t2[0]:
+                return False
             try:
-                # Strip the +/- symbols and compare the raw microsecond durations
                 val1 = int(t1[1:])
                 val2 = int(t2[1:])
-                
-                # If the difference is greater than 20% of the larger value, they don't match
-                max_val = max(val1, val2)
-                diff = abs(val1 - val2)
-                if diff > (max_val * tolerance):
+                # Comment (invariant): Floor tolerance at 200us so GPIO IR receiver pulse-widening/space-narrowing jitter on 400-600us bits never causes false mismatches.
+                allowed = max(min_abs_us, max(val1, val2) * tolerance)
+                if abs(val1 - val2) > allowed:
                     return False
             except ValueError:
                 return False
-                
         return True
+
+    def _normalize_repeating_burst(self, burst: list, repeat_count: int = 3) -> list:
+        """Detects short-gap (<20ms, >=5.5ms) repeating sub-frames (e.g. 12-bit fan remotes) and canonicalizes them to a fixed repeat count."""
+        # Comment (invariant): Remotes with 5.5ms-19ms inter-frame gaps emit 4-9 repeats per tap (variable token count); normalizing >=2 matching sub-frames makes captures deterministic while preserving non-repeating 2-part A/C frames.
+        subframes = []
+        gaps = []
+        cur = []
+        for t in burst:
+            if t.startswith("-") and int(t[1:]) >= 5500:
+                if cur:
+                    subframes.append(self._clean_burst(cur))
+                    gaps.append(int(t[1:]))
+                    cur = []
+            else:
+                cur.append(t)
+        if cur:
+            subframes.append(self._clean_burst(cur))
+
+        valid_subs = [sf for sf in subframes if sum(1 for x in sf if x.startswith("+")) >= 8]
+        if len(valid_subs) < 2:
+            return burst
+
+        best_cluster = []
+        for cand in valid_subs:
+            cluster = [sf for sf in valid_subs if self._tokens_match(cand, sf)]
+            if len(cluster) > len(best_cluster):
+                best_cluster = cluster
+
+        if len(best_cluster) < 2:
+            return burst
+
+        rep = best_cluster[0]
+        med_gap = sorted(gaps)[len(gaps) // 2] if gaps else 8000
+        out = []
+        for i in range(repeat_count):
+            if i > 0:
+                out.append(f"-{med_gap}")
+            out.extend(rep)
+        return out
+
+    def _fuzzy_match_signals(self, sig1: str, sig2: str, tolerance: float = 0.25, min_abs_us: int = 200) -> bool:
+        """Compares two cleaned IR strings: exact pulse count, matching signs, and within max(200us, 25%) jitter."""
+        tokens1 = self._clean_burst(sig1.split())
+        tokens2 = self._clean_burst(sig2.split())
+        return self._tokens_match(tokens1, tokens2, tolerance=tolerance, min_abs_us=min_abs_us)
 
     async def receive_raw(self, timeout: int = 5, cancel_event: asyncio.Event = None) -> str | None:
         """Records incoming IR pulses by streaming real-time density windows."""
@@ -220,28 +283,31 @@ class IRTransceiver:
                     current_burst = []
                     
                     for token in all_tokens:
+                        if token.startswith("-") and token[1:].isdigit() and int(token[1:]) > 20000:
+                            if current_burst:
+                                bursts.append(current_burst)
+                                current_burst = []
+                            continue
                         current_burst.append(token)
-                        if token.startswith("-"):
-                            try:
-                                if int(token[1:]) > 20000:
-                                    bursts.append(current_burst)
-                                    current_burst = []
-                            except ValueError: pass
                     if current_burst:
                         bursts.append(current_burst)
 
-                    # Scan for a valid remote frame
-                    for burst in bursts:
-                        valid_pulses = sum(1 for t in burst if t.startswith("+") and t[1:].isdigit() and int(t[1:]) >= 200)
-                        
-                        if valid_pulses >= 15:
-                            # Clean up the hardware lock immediately and return the string
+                    # Comment (invariant): Reject <=280us ambient EMI spikes on /dev/lirc1 (measured up to +184us idle) by requiring >=12 pulses >=300us and at least one >=750us mark.
+                    for raw_burst in bursts:
+                        burst = self._clean_burst(raw_burst)
+                        pulses = [int(t[1:]) for t in burst if t.startswith("+")]
+                        valid_pulses = sum(1 for p in pulses if p >= 300)
+                        max_pulse = max(pulses, default=0)
+
+                        if valid_pulses >= 12 and max_pulse >= 750:
                             try:
                                 process.kill()
                                 await process.wait()
                             except Exception: pass
-                            isolated_string = " ".join(burst)
-                            print(f"[IR Engine] Signal isolated successfully! ({len(burst)} tokens).", flush=True)
+                            norm_burst = self._normalize_repeating_burst(burst)
+                            isolated_string = " ".join(norm_burst)
+                            head_preview = " ".join(norm_burst[:6])
+                            print(f"[IR Engine] Signal isolated! ({len(burst)}->{len(norm_burst)} tokens: {head_preview} ...)", flush=True)
                             return isolated_string
                             
                     # Only noise found so far. Clear buffer and keep listening.
