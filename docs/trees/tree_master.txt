@@ -43,4 +43,5 @@
         ├── bug_mv_pwm_freeze_flicker.txt (Status: ACTIVE — Live OS 155.2Hz MV PWM sub-frame slips and 1:55 [Errno 110] I2C0 timeout vs zero-slip standalone tuner)
         ├── bug_bt_audio_stop_distortion.txt (Status: RESOLVED — Bluetooth audio drop & PCM5122 I2C0/I2S distortion during Bad Apple MV playback)
         ├── bug_audio_vis_scene_ui.txt (Status: RESOLVED — Dashboard battery/3s I2C0 stutter fixed in CDR-375, all 16 per-scene settings & Category->Scene->Preview browser completed in CDR-385..387, and 40Hz..20.4kHz Goertzel visualizer verified)
-        └── bug_wave_treble_snappiness.txt (Status: ACTIVE — Isolating 1Hz quadratic/quantization spike, side-edge taper shrinkage, and 20kHz response in repro_wave_invariants.py before production edit)
+        ├── bug_wave_treble_snappiness.txt (Status: ACTIVE — Isolating 1Hz quadratic/quantization spike, side-edge taper shrinkage, and 20kHz response in repro_wave_invariants.py before production edit)
+        └── bug_ahub0_sink_drop.txt (Status: ACTIVE — Mid-session ahub0 PipeWire sink drop on idle-suspend hw:0 EBUSY; mitigated via WirePlumber no-suspend rule and OSKernel._audio_sink_watchdog)

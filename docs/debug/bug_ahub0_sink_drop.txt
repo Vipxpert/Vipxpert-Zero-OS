@@ -1,0 +1,17 @@
+# /vipxpert_minimal_os/docs/debug/bug_ahub0_sink_drop.txt
+# Stage: Symptom & Target Invariant
+Observed: Mid-session audio goes silent while the visualizer keeps moving (streams fall back to `vip_mic_bus` / `auto_null`).
+Target Invariant: `alsa_output.platform-soc_ahub0_mach*` never drops on idle suspend/resume, and if WirePlumber ever destroys the ALSA sink node mid-session, `OSKernel` automatically restores it within ~5s without a service restart.
+
+# Stage: Functionality & Prerequisite Checklist
+- [PASS] `OSKernel._enforce_audio_routing()` self-heals a missing `ahub0` sink via `pactl set-card-profile alsa_card.platform-soc_ahub0_mach off` -> `output:stereo-fallback` (verified at `05:21:40` in `DR-1286`).
+- [FAIL] WirePlumber idle-suspends `alsa_output.platform-soc_ahub0_mach` after 5s; on resume `spa_alsa_open('hw:0')` hits `Device or resource busy` (`suspended -> error`), causing WirePlumber to destroy the PipeWire proxy (`P-1287`).
+- [FAIL] No runtime watchdog monitors for a dropped `ahub0` sink mid-session (`_enforce_audio_routing` only runs on boot, udev hotplug, or audio settings toggles).
+
+# Stage: Eliminated Approaches & Touched Scopes
+- [PR-1240] | /src/apps/cartridge_app.py, /rust_workers/src/bin/cart_libretro.rs | Hypothesis: cartridge engine opens ALSA directly | Observed: 0 ALSA/PipeWire calls found.
+- [CR-1248] | /src/core/os_kernel.py (`OSKernel._enforce_audio_routing`) | Added card-profile self-heal on routing calls | Observed: Heals on restart (`05:21:40`), but does not fire mid-session.
+
+# Stage: Isolation & Telemetry Plan
+1. Add WirePlumber rule `54-ahub0-no-suspend.conf` (`session.suspend-timeout-seconds = 0` on `~alsa_output.platform-soc_ahub0.*`) so PipeWire keeps `hw:0` open instead of closing/reopening on idle.
+2. Add lightweight `OSKernel._audio_sink_watchdog()` task (5s interval) in `/src/core/os_kernel.py` to auto-invoke `_enforce_audio_routing()` if `alsa_output.platform-soc_ahub0` vanishes while I2S is the active output.
