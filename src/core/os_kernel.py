@@ -977,6 +977,7 @@ class OSKernel:
         self.tasks.append(asyncio.create_task(self.media_arbiter.start()))
         self.tasks.append(asyncio.create_task(self._wifi_policy_daemon()))
         self.tasks.append(asyncio.create_task(self.power_monitor.start()))
+        self.tasks.append(asyncio.create_task(self._audio_sink_watchdog()))
         
         try:
             await self._main_loop()
@@ -984,6 +985,32 @@ class OSKernel:
             pass
         finally:
             await self.shutdown()
+
+    async def _audio_sink_watchdog(self):
+        # Comment (invariant): WirePlumber can destroy alsa_output.platform-soc_ahub0_mach mid-session on transient hw:0 EBUSY; poll every 5s when I2S is active and self-heal automatically via _enforce_audio_routing().
+        await asyncio.sleep(8.0)
+        while self.is_running:
+            try:
+                await asyncio.sleep(5.0)
+                if getattr(self.ui_manager, 'i2s_manually_killed', False):
+                    continue
+                preference = self.db.get_setting("active_dac", "usb")
+                usb_present = bool(self.ui_manager.active_hardware_dac)
+                if preference == "usb" and usb_present:
+                    continue
+                proc = await asyncio.create_subprocess_shell(
+                    "sudo -u vipxpert XDG_RUNTIME_DIR=/run/user/1000 pactl list short sinks",
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.DEVNULL
+                )
+                stdout, _ = await proc.communicate()
+                if "alsa_output.platform-soc_ahub0" not in stdout.decode("utf-8", errors="ignore"):
+                    print("[OSKernel] Watchdog: ahub0 PipeWire sink vanished mid-session; triggering self-heal...", flush=True)
+                    await self._enforce_audio_routing()
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                pass
 
     async def shutdown(self):
         self.is_running = False
