@@ -208,15 +208,7 @@ class IRControllerApp(BaseApp):
         devices = self.db.get_ir_devices()
         items = []
 
-        # Inject the hardware tester and Wi-Fi prompt toggle at the top of the hub
-        items.append({
-            "name": "[ Test Receiver ]",
-            "raw": None,
-            "is_pinned_tool": True,
-            "wifi_match": False,
-            "room": "",
-            "action": self._launch_tester
-        })
+        # Inject Room/Wi-Fi hubs, hardware tester, and Wi-Fi prompt toggle at the top of the hub
         items.append({
             "name": "[ Rooms ]",
             "raw": None,
@@ -232,6 +224,14 @@ class IRControllerApp(BaseApp):
             "wifi_match": False,
             "room": "",
             "action": lambda: asyncio.create_task(self._mount_wifi_bulk())
+        })
+        items.append({
+            "name": "[ Test Receiver ]",
+            "raw": None,
+            "is_pinned_tool": True,
+            "wifi_match": False,
+            "room": "",
+            "action": self._launch_tester
         })
         wifi_prompt_on = (self.db.get_setting('ir_wifi_prompt', '1') == '1')
         items.append({
@@ -345,8 +345,40 @@ class IRControllerApp(BaseApp):
         self.ui.active_overlay = modal
         self.ui.request_render()
 
+    async def _mount_filtered_remotes(self, title: str, field_key: str, target_val: str, db_setter, parent_app_id: str, refresh_parent):
+        """Show IR remotes matching a Room or Wi-Fi SSID for direct use, plus [ Assign Remotes ] bulk tagging."""
+        from src.ui.components import ListMenuApp
+        devices = self.db.get_ir_devices()
+        matched = [
+            d for d in devices
+            if any(p.strip().lower() == target_val.lower() for p in str(d.get(field_key) or '').split(','))
+        ]
+        items = []
+        for dev in matched:
+            items.append({
+                "name": dev['name'],
+                "raw": dev,
+                "action": lambda d=dev: asyncio.create_task(self._mount_commands(d))
+            })
+        if not items:
+            items.append({"name": "(No Remotes)", "raw": None, "action": lambda: None})
+
+        async def _after_assign():
+            await refresh_parent()
+            await self._mount_filtered_remotes(title, field_key, target_val, db_setter, parent_app_id, refresh_parent)
+
+        static_items = [{
+            "name": "[ Assign Remotes ]",
+            "raw": None,
+            "action": lambda: asyncio.create_task(
+                self._open_bulk_assign(title, field_key, target_val, db_setter, _after_assign)
+            )
+        }]
+        app = ListMenuApp(self.display, self.ui, title, items, static_items=static_items, parent_app_id=parent_app_id)
+        await self.ui.switch_app('ir_filtered_remotes', fallback_app=app)
+
     async def _mount_rooms_bulk(self):
-        """Room manager: Add/Edit/Delete rooms, or select a room to bulk-tick its IR remotes."""
+        """Room manager: Add/Edit/Delete rooms, or select a room to access its IR remotes directly."""
         from src.ui.components import CrudListApp
         rooms = self.db.get_ir_rooms()
         devices = self.db.get_ir_devices()
@@ -361,7 +393,7 @@ class IRControllerApp(BaseApp):
                 "suffix": f"({cnt})",
                 "raw": r,
                 "action": lambda rn=r: asyncio.create_task(
-                    self._open_bulk_assign(f"Room: {rn}", 'room', rn, self.db.set_ir_room_devices, self._mount_rooms_bulk)
+                    self._mount_filtered_remotes(f"Room: {rn}", 'room', rn, self.db.set_ir_room_devices, 'ir_rooms_bulk', self._mount_rooms_bulk)
                 )
             })
         if not items:
@@ -384,7 +416,7 @@ class IRControllerApp(BaseApp):
             await self.ui.switch_app('ir_rooms_bulk', fallback_app=app)
 
     async def _mount_wifi_bulk(self):
-        """Saved Wi-Fi list: select any saved SSID to bulk-tick which IR remotes pin to the top on it."""
+        """Saved Wi-Fi list: select any saved SSID to access its pinned IR remotes directly."""
         from src.ui.components import ListMenuApp
         ssids = await self._get_saved_wifi_ssids()
         devices = self.db.get_ir_devices()
@@ -400,7 +432,7 @@ class IRControllerApp(BaseApp):
                 "suffix": f"({cnt})",
                 "raw": s,
                 "action": lambda ssid=s: asyncio.create_task(
-                    self._open_bulk_assign(f"Wi-Fi: {ssid}", 'wifi_ssid', ssid, self.db.set_ir_wifi_devices, self._mount_wifi_bulk)
+                    self._mount_filtered_remotes(f"Wi-Fi: {ssid}", 'wifi_ssid', ssid, self.db.set_ir_wifi_devices, 'ir_wifi_bulk', self._mount_wifi_bulk)
                 )
             })
         if not items:
