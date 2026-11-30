@@ -102,6 +102,7 @@ struct CoreRuntime {
     pixel_format: AtomicU32,
     scale_mode: AtomicU32,
     zoom_pct: AtomicU32,
+    rot: AtomicU32,
     pan_x: std::sync::atomic::AtomicI32,
     pan_y: std::sync::atomic::AtomicI32,
     buttons_down: AtomicU32,
@@ -112,6 +113,8 @@ struct CoreRuntime {
     is_j2me: bool,
     j2me_res: Mutex<CString>,
     j2me_sound: CString,
+    j2me_fps: CString,
+    j2me_noalpha: CString,
     sys_dir: CString,
     save_dir: CString,
     oled_fb: Mutex<[u8; OLED_W * OLED_H]>,
@@ -242,22 +245,27 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
             }
         }
         3 => {
-            // Custom Zoom & Pan: zoom_pct (3=Fit Width, 4=Fit Height, else % clamped >= min_fit), pan_x/pan_y (-1000..1000, 0=Center, +/-1000=Edges)
+            // Custom Zoom, Pan, and Rotation (0=0, 1=90CW, 2=180, 3=270CW) with strict 1:1 uniform aspect ratio (never stretched)
             let raw_zoom = state.zoom_pct.load(Ordering::Relaxed);
             let pan_x = state.pan_x.load(Ordering::Relaxed).clamp(-1000, 1000) as f32 / 1000.0;
             let pan_y = state.pan_y.load(Ordering::Relaxed).clamp(-1000, 1000) as f32 / 1000.0;
+            let rot = state.rot.load(Ordering::Relaxed) & 0x3;
+            // Comment (decision): Swap logical display dimensions to 64x128 when rotated 90/270 so Fit/Zoom preserve exact 1:1 aspect ratio on the vertical OLED.
+            let (disp_w, disp_h) = if (rot & 1) != 0 { (OLED_H, OLED_W) } else { (OLED_W, OLED_H) };
             let wf = w as f32;
             let hf = h as f32;
             let fit_w = 100.0f32;
-            let fit_h = 100.0f32 * (wf / hf) / ((OLED_W as f32) / (OLED_H as f32));
+            let fit_h = 100.0f32 * (wf / hf) / ((disp_w as f32) / (disp_h as f32));
             let min_fit = fit_w.min(fit_h);
+            let max_fit = fit_w.max(fit_h);
+            // Comment (invariant): Fit Screen (4) must use min_fit (not fit_h) so rotating to 64x128 vertical never over-zooms/crops games wider than 1:2; Fill (3) uses max_fit to cover both axes.
             let zoom = match raw_zoom {
-                3 => fit_w,
-                4 => fit_h,
+                3 => max_fit,
+                4 => min_fit,
                 z => (z.clamp(15, 400) as f32).max((min_fit * 0.5).max(15.0)),
             };
             let vw = wf * 100.0 / zoom;
-            let vh = vw * (OLED_H as f32) / (OLED_W as f32);
+            let vh = vw * (disp_h as f32) / (disp_w as f32);
             // Comment (decision): Keep pan direction non-inverting whether zoomed in (vw <= wf shifts source crop right/down) or shrunk/pillarboxed (vw > wf shifts game window right/down).
             let sx_shift = if vw <= wf {
                 pan_x * ((wf - vw) * 0.5)
@@ -274,14 +282,25 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
             let x0 = cx - vw * 0.5;
             let y0 = cy - vh * 0.5;
             // Comment (quality): Use exact fractional area-weighted box resampling when downscaling (step > 1.0) so 1px/2px NES checkerboard/dither tiles average into steady gray instead of aliasing into scrolling black/white moire bands; use bilinear only when magnifying.
-            let step_x = vw / OLED_W as f32;
-            let step_y = vh / OLED_H as f32;
+            let step_x = vw / disp_w as f32;
+            let step_y = vh / disp_h as f32;
             let use_area = step_x > 1.0 || step_y > 1.0;
-            for y in 0..OLED_H {
-                let fy0 = y0 + (y as f32) * step_y;
+            let write_px = |fb: &mut [u8; OLED_W * OLED_H], dx: usize, dy: usize, val: u8| {
+                let (ox, oy) = match rot {
+                    1 => (OLED_W - 1 - dy, dx),
+                    2 => (OLED_W - 1 - dx, OLED_H - 1 - dy),
+                    3 => (dy, OLED_H - 1 - dx),
+                    _ => (dx, dy),
+                };
+                fb[oy * OLED_W + ox] = val;
+            };
+            for dy in 0..disp_h {
+                let fy0 = y0 + (dy as f32) * step_y;
                 let fy1 = fy0 + step_y;
                 if fy1 <= 0.0 || fy0 >= hf {
-                    fb[y * OLED_W..(y + 1) * OLED_W].fill(0);
+                    for dx in 0..disp_w {
+                        write_px(&mut fb, dx, dy, 0);
+                    }
                     continue;
                 }
                 if use_area {
@@ -289,11 +308,11 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
                     let cy1 = fy1.min(hf);
                     let iy0 = (cy0.floor() as usize).min(h - 1);
                     let iy1 = (cy1.ceil() as usize).clamp(iy0 + 1, h);
-                    for x in 0..OLED_W {
-                        let fx0 = x0 + (x as f32) * step_x;
+                    for dx in 0..disp_w {
+                        let fx0 = x0 + (dx as f32) * step_x;
                         let fx1 = fx0 + step_x;
                         if fx1 <= 0.0 || fx0 >= wf {
-                            fb[y * OLED_W + x] = 0;
+                            write_px(&mut fb, dx, dy, 0);
                             continue;
                         }
                         let cx0 = fx0.max(0.0);
@@ -314,18 +333,19 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
                                 wsum += wt;
                             }
                         }
-                        fb[y * OLED_W + x] = if wsum > 0.0 { (sum / wsum).round().clamp(0.0, 255.0) as u8 } else { 0 };
+                        let v = if wsum > 0.0 { (sum / wsum).round().clamp(0.0, 255.0) as u8 } else { 0 };
+                        write_px(&mut fb, dx, dy, v);
                     }
                 } else {
                     let yc = (fy0 + 0.5 * step_y - 0.5).clamp(0.0, (h - 1) as f32);
                     let y_a = yc.floor() as usize;
                     let y_b = (y_a + 1).min(h - 1);
                     let ty = yc - y_a as f32;
-                    for x in 0..OLED_W {
-                        let fx0 = x0 + (x as f32) * step_x;
+                    for dx in 0..disp_w {
+                        let fx0 = x0 + (dx as f32) * step_x;
                         let fx1 = fx0 + step_x;
                         if fx1 <= 0.0 || fx0 >= wf {
-                            fb[y * OLED_W + x] = 0;
+                            write_px(&mut fb, dx, dy, 0);
                             continue;
                         }
                         let xc = (fx0 + 0.5 * step_x - 0.5).clamp(0.0, (w - 1) as f32);
@@ -338,7 +358,8 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
                         let p11 = sample_luma(ptr, pitch, fmt, x_b, y_b) as f32;
                         let top = p00 + (p10 - p00) * tx;
                         let bot = p01 + (p11 - p01) * tx;
-                        fb[y * OLED_W + x] = (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8;
+                        let v = (top + (bot - top) * ty).round().clamp(0.0, 255.0) as u8;
+                        write_px(&mut fb, dx, dy, v);
                     }
                 }
             }
@@ -415,12 +436,34 @@ extern "C" fn cb_input_poll() {}
 // 16-key bitmask (KEY_TO_BIT in cartridge_app.py):
 // 0:0, 1:1(SELECT), 2:2(UP), 3:3(START), 4:4(LEFT), 5:5(A/JUMP), 6:6(RIGHT),
 // 7:7(L), 8:8(DOWN), 9:9(R), 10:A(B), 11:B(B), 12:C(A/JUMP)
-extern "C" fn cb_input_state(port: u32, device: u32, index: u32, id: u32) -> i16 {
+extern "C" fn cb_input_state(port: u32, device: u32, _index: u32, id: u32) -> i16 {
     if port != 0 {
         return 0;
     }
     let state = rt();
-    let mask = state.buttons_down.load(Ordering::Relaxed);
+    let raw_mask = state.buttons_down.load(Ordering::Relaxed);
+    let rot = state.rot.load(Ordering::Relaxed) & 0x3;
+    // Comment (decision): Rotate physical 2/4/6/8 D-Pad directions to match vertical (90/270) or 180 OLED orientation so controls stay natural.
+    let mask = if rot == 0 {
+        raw_mask
+    } else {
+        let p_up = (raw_mask & (1 << 2)) != 0;
+        let p_dn = (raw_mask & (1 << 8)) != 0;
+        let p_lt = (raw_mask & (1 << 4)) != 0;
+        let p_rt = (raw_mask & (1 << 6)) != 0;
+        let (g_up, g_dn, g_lt, g_rt) = match rot {
+            1 => (p_rt, p_lt, p_up, p_dn),
+            2 => (p_dn, p_up, p_rt, p_lt),
+            3 => (p_lt, p_rt, p_dn, p_up),
+            _ => (p_up, p_dn, p_lt, p_rt),
+        };
+        let mut m = raw_mask & !((1 << 2) | (1 << 4) | (1 << 6) | (1 << 8));
+        if g_up { m |= 1 << 2; }
+        if g_dn { m |= 1 << 8; }
+        if g_lt { m |= 1 << 4; }
+        if g_rt { m |= 1 << 6; }
+        m
+    };
     let dev = device & 0xFF;
 
     if state.is_j2me {
@@ -441,6 +484,7 @@ extern "C" fn cb_input_state(port: u32, device: u32, index: u32, id: u32) -> i16
         if (mask & (1 << 0)) != 0 { joy |= 1 << 9; }                 // X (9)      -> Num 0
         if (mask & (1 << 1)) != 0 { joy |= 1 << 10; }                // L (10)     -> Num 1
         if (mask & (1 << 3)) != 0 { joy |= 1 << 11; }                // R (11)     -> Num 3
+        if (mask & (1 << 14)) != 0 { joy |= 1 << 12; }               // L2 (12)    -> Star (*)
         if (mask & (1 << 5)) != 0 { joy |= 1 << 14; }                // L3 (14)    -> Num 5
         if id == 256 {
             return joy as i16;
@@ -527,9 +571,12 @@ unsafe extern "C" fn cb_environment(cmd: u32, data: *mut c_void) -> bool {
                 return false;
             }
             let k = CStr::from_ptr(var.key).to_string_lossy();
+            // Comment (performance): Cap FreeJ2ME-Plus at 30 FPS (matching our 30 Hz SHM loop instead of burning 2x CPU at 60 FPS) and enable spdhacknoalpha software fast-path so Java2D + PipeWire audio never starve on Cortex-A53.
             var.value = match k.as_ref() {
                 "freej2me_resolution" => state.j2me_res.lock().unwrap().as_ptr(),
                 "freej2me_sound" => state.j2me_sound.as_ptr(),
+                "freej2me_fps" => state.j2me_fps.as_ptr(),
+                "freej2me_spdhacknoalpha" => state.j2me_noalpha.as_ptr(),
                 _ => std::ptr::null(),
             };
             !var.value.is_null()
@@ -596,13 +643,14 @@ fn main() {
                 env::set_var("PATH", format!("{}:{}", jre_bin.display(), prev_path));
             }
         }
-        // Comment (constraint): Force headless AWT so OpenJDK BufferedImage/Graphics2D works under systemd multi-user.target with zero X11 display.
+        // Comment (constraint): Force headless AWT for systemd multi-user.target and use C1 fast JIT (-XX:TieredStopAtLevel=1) so C2 background compilation never stalls J2ME frames or javax.sound MIDI.
         let prev_jopts = env::var("JAVA_TOOL_OPTIONS").unwrap_or_default();
         if !prev_jopts.contains("java.awt.headless") {
+            let flags = "-Djava.awt.headless=true -Xmx128m -XX:+TieredCompilation -XX:TieredStopAtLevel=1";
             let next_jopts = if prev_jopts.is_empty() {
-                "-Djava.awt.headless=true -Xmx128m".to_string()
+                flags.to_string()
             } else {
-                format!("{} -Djava.awt.headless=true -Xmx128m", prev_jopts)
+                format!("{} {}", prev_jopts, flags)
             };
             env::set_var("JAVA_TOOL_OPTIONS", next_jopts);
         }
@@ -617,10 +665,14 @@ fn main() {
     let sys_c = CString::new(sys_dir_path.to_string_lossy().as_ref()).unwrap();
     let j2me_res_str = env::var("VCRT_J2ME_RES").unwrap_or_else(|_| "128x128".to_string());
     let j2me_snd_str = env::var("VCRT_J2ME_SOUND").unwrap_or_else(|_| "on".to_string());
+    // Comment (audio): Keep freej2me_fps=Auto (limitFPS=0) so FreeJ2ME-Plus does not alter MIDI/WAV pitch or tempo via forced frametime clamping.
+    let j2me_fps_str = env::var("VCRT_J2ME_FPS").unwrap_or_else(|_| "Auto".to_string());
+    let j2me_noalpha_str = env::var("VCRT_J2ME_NOALPHA").unwrap_or_else(|_| "on".to_string());
     let _ = RT.set(CoreRuntime {
         pixel_format: AtomicU32::new(RETRO_PIXEL_FORMAT_0RGB1555),
         scale_mode: AtomicU32::new(0),
         zoom_pct: AtomicU32::new(100),
+        rot: AtomicU32::new(0),
         pan_x: std::sync::atomic::AtomicI32::new(0),
         pan_y: std::sync::atomic::AtomicI32::new(0),
         buttons_down: AtomicU32::new(0),
@@ -631,6 +683,8 @@ fn main() {
         is_j2me,
         j2me_res: Mutex::new(CString::new(j2me_res_str).unwrap_or_else(|_| CString::new("128x64").unwrap())),
         j2me_sound: CString::new(j2me_snd_str).unwrap_or_else(|_| CString::new("on").unwrap()),
+        j2me_fps: CString::new(j2me_fps_str).unwrap_or_else(|_| CString::new("Auto").unwrap()),
+        j2me_noalpha: CString::new(j2me_noalpha_str).unwrap_or_else(|_| CString::new("on").unwrap()),
         sys_dir: sys_c,
         save_dir: save_c,
         oled_fb: Mutex::new([0u8; OLED_W * OLED_H]),
@@ -773,6 +827,7 @@ fn main() {
             }
             let muted = (flags & 2) != 0;
             let scale_mode = (flags >> 2) & 0x3;
+            let rot = (flags >> 5) & 0x3;
             let buttons = read_u32_le(&hdr, 16);
             // Comment (invariant): Offset 28 is worker status (1=running, 2=exited); host zoom/pan lives at offsets 32, 36, 40.
             let zoom_pct = read_u32_le(&hdr, 32);
@@ -782,6 +837,7 @@ fn main() {
             let state = rt();
             state.audio_muted.store(muted, Ordering::Relaxed);
             state.scale_mode.store(scale_mode, Ordering::Relaxed);
+            state.rot.store(rot, Ordering::Relaxed);
             state.zoom_pct.store(if zoom_pct == 0 { 100 } else { zoom_pct }, Ordering::Relaxed);
             state.pan_x.store(pan_x, Ordering::Relaxed);
             state.pan_y.store(pan_y, Ordering::Relaxed);
@@ -876,6 +932,9 @@ fn main() {
         }
         retro_unload_game();
         retro_deinit();
+        if is_j2me {
+            signal_child_processes(9);
+        }
         dlclose(handle);
     }
 

@@ -75,8 +75,8 @@ J2ME_RES_PRESETS = (
     "400x200",
     "320x160",
     "256x128",
-    "192x96",
-    "128x64",
+    "240x480",
+    "160x320",
     "320x240",
     "240x320",
     "176x208",
@@ -96,7 +96,7 @@ def _parse_wh(res_str: str):
 def _infer_j2me_res(name_or_meta: str) -> str:
     import re
     m = re.search(
-        r"\b(480x240|400x200|320x160|256x128|192x96|128x64|96x65|101x64|101x80|128x128|130x130|120x160|128x160|160x128|132x176|176x208|176x220|208x208|240x320|320x240)\b",
+        r"(?<!\d)(480x240|400x200|320x160|256x128|240x480|160x320|192x96|128x64|96x65|101x64|101x80|128x128|130x130|120x160|128x160|160x128|132x176|176x208|176x220|208x208|240x320|320x240)(?!\d)",
         name_or_meta,
         re.IGNORECASE,
     )
@@ -306,9 +306,12 @@ class CartridgeHostApp(BaseApp):
         self._scale_mode: int = 3
         self._zoom_mode: bool = False
         self._zoom_pct: int = 4 if is_j2me else 100
+        self._rot: int = 0
+        self._rot_swapped_res: bool = False
         self._pan_x: int = 0
         self._pan_y: int = 0
         self._j2me_res: str = str(cart_spec.get("j2me_res") or "480x240")
+        self._swap_fallback_res: Optional[str] = None
         self._preset_idx: int = 0
         self._hud_label: str = ""
         self._hud_expire_ts: float = 0.0
@@ -318,10 +321,10 @@ class CartridgeHostApp(BaseApp):
         self._error_msg: Optional[str] = None
 
     def _safe_worker_cores(self) -> List[int]:
-        # Comment (invariant): Never pin sandboxed cartridges onto Core 1 (OLED_Compositor) or Core 3 (PipeWire/I2S DMA); fall back safely on weak 1-2 core boards per N007.
+        # Comment (invariant): Strictly isolate Core 1 (OLED_Compositor); PipeWire/WirePlumber run on [0, 2], so including idle Core 3 ([0, 2, 3]) lets heavy J2ME JVMs run without starving PipeWire audio on [0, 2], falling back safely on 1-2 core boards per N007.
         cpu_n = os.cpu_count() or 1
         if cpu_n >= 4:
-            return [0, 2]
+            return [0, 2, 3]
         return [0]
 
     def _build_command(self, shm_path: str) -> Optional[List[str]]:
@@ -362,12 +365,13 @@ class CartridgeHostApp(BaseApp):
     def _sync_shm_control(self, quit_req: bool = False):
         if self._shm_mm is None:
             return
-        # Comment (invariant): Bit 4 (0x10) freezes Rust cartridge workers in place and drops PipeWire game audio while backgrounded.
+        # Comment (invariant): Bit 4 (0x10) freezes Rust cartridge workers in place and drops PipeWire game audio while backgrounded; bits 5..6 hold rotation (0..3).
         flags = (
             (1 if quit_req else 0)
             | (2 if self._audio_muted else 0)
             | ((self._scale_mode & 0x3) << 2)
             | (0x10 if getattr(self, "is_paused", False) else 0)
+            | ((self._rot & 0x3) << 5)
         )
         fps = max(15, min(60, int(self.cart_spec.get("fps", 60))))
         struct.pack_into("<IIII", self._shm_mm, 12, flags, self._buttons_down, self._w4_gamepad1, fps)
@@ -388,11 +392,12 @@ class CartridgeHostApp(BaseApp):
         return 256, 240
 
     def _effective_zoom_pct(self) -> int:
-        if self._zoom_pct == 3:
-            return 100
-        if self._zoom_pct == 4:
+        if self._zoom_pct in (3, 4):
             sw, sh = self._current_src_wh()
-            return max(20, min(200, int(round(100.0 * (sw / max(1, sh)) / (OLED_W / OLED_H)))))
+            dw, dh = (OLED_H, OLED_W) if (self._rot & 1) else (OLED_W, OLED_H)
+            fit_h = 100.0 * (sw / max(1, sh)) / (dw / dh)
+            eff = max(100.0, fit_h) if self._zoom_pct == 3 else min(100.0, fit_h)
+            return max(20, min(300, int(round(eff))))
         return int(self._zoom_pct)
 
     def _get_db(self):
@@ -420,6 +425,8 @@ class CartridgeHostApp(BaseApp):
                 self._pan_x = max(-1000, min(1000, int(data["pan_x"])))
             if "pan_y" in data:
                 self._pan_y = max(-1000, min(1000, int(data["pan_y"])))
+            if "rot" in data:
+                self._rot = int(data["rot"]) & 0x3
             if data.get("j2me_res"):
                 self._j2me_res = str(data["j2me_res"])
         except Exception as e:
@@ -435,6 +442,7 @@ class CartridgeHostApp(BaseApp):
                 "zoom_pct": int(self._zoom_pct),
                 "pan_x": int(self._pan_x),
                 "pan_y": int(self._pan_y),
+                "rot": int(self._rot) & 0x3,
             }
             if self.cart_spec.get("runtime") == "libretro:freej2me_plus":
                 payload["j2me_res"] = self._j2me_res
@@ -461,6 +469,46 @@ class CartridgeHostApp(BaseApp):
         try:
             fd = os.open(shm_path, os.O_CREAT | os.O_RDWR | os.O_TRUNC, 0o600)
             os.ftruncate(fd, SHM_TOTAL_SIZE)
+            # Comment (audio): FreeJ2ME-Plus outputs MIDI/WAV/tones directly from Java via javax.sound rather than libretro AudioBatch; when vipxpert_os.service runs as root, drop the worker to the PipeWire session owner (e.g. vipxpert uid=1000) and grant SHM + save/log dir ownership so javax.sound opens PipeWire cleanly instead of failing with 'Can not open line'.
+            pw_uid = None
+            pw_gid = None
+            pw_user = None
+            pw_home = None
+            pw_runtime = None
+            for _cand_uid in (1000, 1001):
+                _rt = f"/run/user/{_cand_uid}"
+                if os.path.exists(os.path.join(_rt, "pipewire-0")):
+                    try:
+                        import pwd
+                        _pw = pwd.getpwuid(_cand_uid)
+                        pw_uid, pw_gid, pw_user, pw_home, pw_runtime = _pw.pw_uid, _pw.pw_gid, _pw.pw_name, _pw.pw_dir, _rt
+                        break
+                    except Exception:
+                        pass
+            drop_to_pw_user = (
+                os.geteuid() == 0
+                and pw_uid is not None
+                and self.cart_spec.get("runtime") == "libretro:freej2me_plus"
+            )
+            if drop_to_pw_user:
+                try:
+                    os.fchmod(fd, 0o660)
+                    os.fchown(fd, pw_uid, pw_gid)
+                except Exception:
+                    os.chmod(shm_path, 0o666)
+                for _wdir in (
+                    os.path.join(_get_repo_root(), "cartridges", "freej2me"),
+                    os.path.join(_get_repo_root(), "bin", "libretro", "system", "freej2me_system"),
+                ):
+                    try:
+                        os.makedirs(_wdir, exist_ok=True)
+                        for _root_d, _dirs, _files in os.walk(_wdir):
+                            os.chown(_root_d, pw_uid, pw_gid)
+                            for _fn in _files:
+                                os.chown(os.path.join(_root_d, _fn), pw_uid, pw_gid)
+                    except Exception:
+                        pass
+
             mm = mmap.mmap(fd, SHM_TOTAL_SIZE, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
             mm[:4] = b"VCRT"
             struct.pack_into("<I", mm, 4, 1)
@@ -479,11 +527,47 @@ class CartridgeHostApp(BaseApp):
                     os.sched_setaffinity(0, set(safe_cores))
                 except Exception:
                     pass
+                if drop_to_pw_user:
+                    try:
+                        os.initgroups(pw_user, pw_gid)
+                        os.setgid(pw_gid)
+                        os.setuid(pw_uid)
+                    except Exception:
+                        pass
 
             proc_env = os.environ.copy()
+            if drop_to_pw_user:
+                proc_env["USER"] = pw_user
+                proc_env["LOGNAME"] = pw_user
+                proc_env["HOME"] = pw_home
+                proc_env["XDG_RUNTIME_DIR"] = pw_runtime
+                proc_env["PIPEWIRE_RUNTIME_DIR"] = pw_runtime
+                proc_env["PULSE_RUNTIME_PATH"] = f"{pw_runtime}/pulse"
             if self.cart_spec.get("runtime") == "libretro:freej2me_plus":
                 proc_env["VCRT_J2ME_RES"] = str(self._j2me_res)
                 proc_env["VCRT_J2ME_SOUND"] = "off" if self._audio_muted else "on"
+                proc_env["VCRT_J2ME_FPS"] = "Auto"
+                proc_env["VCRT_J2ME_NOALPHA"] = "on"
+                # Comment (audio): Without pcm.!default -> pulse, OpenJDK javax.sound opens ALSA ahubi2s0 directly and bypasses PipeWire; scope ALSA_CONFIG_PATH to the J2ME worker so MIDI/WAV route cleanly into PipeWire without altering system ALSA.
+                asound_cfg = "/tmp/vipxpert_j2me_asound.conf"
+                try:
+                    if not os.path.isfile(asound_cfg):
+                        with open(asound_cfg, "w", encoding="utf-8") as _af:
+                            _af.write(
+                                "</usr/share/alsa/alsa.conf>\n"
+                                "pcm.!default {\n"
+                                "    type pulse\n"
+                                "    fallback \"sysdefault\"\n"
+                                "}\n"
+                                "ctl.!default {\n"
+                                "    type pulse\n"
+                                "    fallback \"sysdefault\"\n"
+                                "}\n"
+                            )
+                        os.chmod(asound_cfg, 0o644)
+                    proc_env["ALSA_CONFIG_PATH"] = asound_cfg
+                except Exception:
+                    pass
                 jre_bin = os.path.join(_get_repo_root(), "bin", "jre", "bin")
                 if os.path.isdir(jre_bin):
                     proc_env["PATH"] = f"{jre_bin}:{proc_env.get('PATH', '')}"
@@ -491,7 +575,7 @@ class CartridgeHostApp(BaseApp):
             if os.path.isdir(lr_dir):
                 prev_ld = proc_env.get("LD_LIBRARY_PATH", "")
                 proc_env["LD_LIBRARY_PATH"] = f"{lr_dir}:{prev_ld}" if prev_ld else lr_dir
-            # Comment (audio): vipxpert_os.service runs as root while PipeWire runs under user uid (e.g. /run/user/1000); expose XDG_RUNTIME_DIR so pw-cat connects to the live PipeWire daemon.
+            # Comment (audio): vipxpert_os.service runs as root while PipeWire runs under user uid (e.g. /run/user/1000); expose XDG_RUNTIME_DIR so pw-cat and javax.sound connect to the live PipeWire daemon.
             if not proc_env.get("XDG_RUNTIME_DIR") or not os.path.exists(os.path.join(proc_env.get("XDG_RUNTIME_DIR", ""), "pipewire-0")):
                 for _cand in ("/run/user/1000", "/run/user/1001"):
                     if os.path.exists(os.path.join(_cand, "pipewire-0")):
@@ -545,8 +629,25 @@ class CartridgeHostApp(BaseApp):
                 seq = struct.unpack_from("<I", self._shm_mm, 8)[0]
                 if seq != self._last_seq:
                     self._last_seq = seq
-                    self._last_fb = self._shm_mm[SHM_HEADER_SIZE:SHM_TOTAL_SIZE]
+                    fb = self._shm_mm[SHM_HEADER_SIZE:SHM_TOTAL_SIZE]
+                    self._last_fb = fb
                     self.ui.request_render()
+                    # Comment (decision): 100% runtime-adaptive rotation check — once the JVM boots (seq>=95 and lit pixels present), measure the painted content bounding box (bw x bh) in the 128x64 OLED buffer; keep the swapped canvas when a genuine vertical frame is drawn (bw>=44 and bh>=44), or auto-revert to fallback + vertical FILL (zoom_pct=3) if a fixed-screen MIDlet drew a tiny unsupported-screen box.
+                    if self._swap_fallback_res is not None and seq >= 95 and max(fb) > 16:
+                        xs = [x for y in range(OLED_H) for x in range(OLED_W) if fb[y * OLED_W + x] > 16]
+                        ys = [y for y in range(OLED_H) for x in range(OLED_W) if fb[y * OLED_W + x] > 16]
+                        bw = (max(xs) - min(xs) + 1) if xs else 0
+                        bh = (max(ys) - min(ys) + 1) if ys else 0
+                        fallback = self._swap_fallback_res
+                        self._swap_fallback_res = None
+                        if bw < 44 or bh < 44:
+                            self._j2me_res = fallback
+                            self._rot_swapped_res = False
+                            self._zoom_pct = 3
+                            self._save_cart_view()
+                            self._set_hud(f"FILL {fallback}", 1.1)
+                            asyncio.create_task(self._restart_worker_keep_view())
+                            return
                 await asyncio.sleep(1.0 / 60.0)
         except asyncio.CancelledError:
             return
@@ -556,6 +657,11 @@ class CartridgeHostApp(BaseApp):
             if hasattr(self.ui, "show_toast"):
                 self.ui.show_toast("Game Closed", duration=1.0)
             await self.ui.switch_app("cartridges")
+
+    async def _restart_worker_keep_view(self):
+        # Comment (invariant): J2ME MIDlets cache Canvas.getWidth()/getHeight() at startApp(); changing _j2me_res mid-run leaves half-painted buffers or black screens unless the worker JVM restarts cleanly with the saved view.
+        await self.on_stop()
+        await self.on_start()
 
     async def on_stop(self):
         self._save_cart_view()
@@ -571,26 +677,35 @@ class CartridgeHostApp(BaseApp):
         if self._proc is not None:
             proc = self._proc
             self._proc = None
+            # Comment (invariant): setsid() in _preexec makes proc.pid the exact PGID of cart_libretro + its child JVM; always signal -pgid even if cart_libretro already exited after quit_req=True, preventing orphaned java processes from accumulating.
+            pgid = proc.pid
+            import signal
             try:
                 if proc.stdin:
                     proc.stdin.close()
             except Exception:
                 pass
+            try:
+                os.killpg(pgid, signal.SIGCONT)
+                os.killpg(pgid, signal.SIGTERM)
+            except Exception:
+                pass
             if proc.poll() is None:
-                import signal
-                try:
-                    os.killpg(os.getpgid(proc.pid), signal.SIGCONT)
-                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-                except Exception:
-                    proc.terminate()
                 try:
                     proc.wait(timeout=0.45)
                 except subprocess.TimeoutExpired:
                     try:
-                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-                    except Exception:
                         proc.kill()
-                    proc.wait(timeout=0.25)
+                    except Exception:
+                        pass
+                    try:
+                        proc.wait(timeout=0.25)
+                    except Exception:
+                        pass
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except Exception:
+                pass
 
         if self._shm_mm is not None:
             try:
@@ -673,21 +788,72 @@ class CartridgeHostApp(BaseApp):
                 self._zoom_pct = 4 if is_j2me_z else 100
                 self._pan_x = 0
                 self._pan_y = 0
+                res_changed = False
+                if is_j2me_z and self._rot_swapped_res:
+                    rw, rh = _parse_wh(self._j2me_res)
+                    if rh <= 480 and rw <= 854:
+                        self._j2me_res = f"{rh}x{rw}"
+                        res_changed = True
+                self._rot = 0
+                self._rot_swapped_res = False
                 self._sync_shm_control()
                 self._save_cart_view()
+                if res_changed:
+                    await self._restart_worker_keep_view()
                 self._set_hud("FIT" if is_j2me_z else "100%", 0.9)
                 return
-            if is_j2me_z and key in ("1", "3") and action in ("DOWN", "CLICK"):
+            if key == "7" and action in ("DOWN", "CLICK"):
                 if from_recent_down:
                     return
-                cur_idx = J2ME_RES_PRESETS.index(self._j2me_res) if self._j2me_res in J2ME_RES_PRESETS else 2
-                step_r = -1 if key == "1" else 1
-                self._j2me_res = J2ME_RES_PRESETS[(cur_idx + step_r) % len(J2ME_RES_PRESETS)]
+                orientations = (
+                    (0, "ROT 0"),
+                    (1, "VERT 90"),
+                    (3, "VERT 270"),
+                    (2, "ROT 180"),
+                )
+                idx = next((i for i, o in enumerate(orientations) if o[0] == self._rot), 0)
+                prev_vert = bool(self._rot & 1)
+                self._rot, lbl = orientations[(idx + 1) % len(orientations)]
+                now_vert = bool(self._rot & 1)
+                res_changed = False
+                prev_res = self._j2me_res
+                # Comment (decision): Universal runtime-adaptive rotation — swap W<->H on every J2ME orientation change so adaptive MIDlets refill portrait/landscape edge-to-edge, while _frame_pump_loop's painted bounding-box check automatically reverts fixed-screen error popups to native canvas + vertical FILL.
+                if is_j2me_z and prev_vert != now_vert:
+                    rw, rh = _parse_wh(self._j2me_res)
+                    if now_vert and rw > rh and rh <= 480 and rw <= 854:
+                        self._j2me_res = f"{rh}x{rw}"
+                        self._rot_swapped_res = True
+                        res_changed = True
+                    elif (not now_vert) and rw < rh and (self._rot_swapped_res or rh == rw * 2) and rh <= 480:
+                        self._j2me_res = f"{rh}x{rw}"
+                        self._rot_swapped_res = False
+                        res_changed = True
+                self._zoom_pct = 4
                 self._pan_x = 0
                 self._pan_y = 0
                 self._sync_shm_control()
                 self._save_cart_view()
-                self._set_hud(self._j2me_res, 1.1)
+                if res_changed:
+                    self._swap_fallback_res = prev_res
+                    await self._restart_worker_keep_view()
+                    self._zoom_mode = True
+                self._set_hud(f"{lbl} {self._j2me_res if is_j2me_z else str(self._effective_zoom_pct()) + '%'}", 1.1)
+                return
+            if is_j2me_z and key in ("1", "3") and action in ("DOWN", "CLICK"):
+                if from_recent_down:
+                    return
+                cur_idx = J2ME_RES_PRESETS.index(self._j2me_res) if self._j2me_res in J2ME_RES_PRESETS else 0
+                step_r = -1 if key == "1" else 1
+                self._j2me_res = J2ME_RES_PRESETS[(cur_idx + step_r) % len(J2ME_RES_PRESETS)]
+                self._rot_swapped_res = False
+                self._zoom_pct = 4
+                self._pan_x = 0
+                self._pan_y = 0
+                self._sync_shm_control()
+                self._save_cart_view()
+                await self._restart_worker_keep_view()
+                self._zoom_mode = True
+                self._set_hud(f"RES {self._j2me_res}", 1.2)
                 return
             if key == "5" and action in ("DOWN", "CLICK"):
                 if from_recent_down:
@@ -755,6 +921,11 @@ class CartridgeHostApp(BaseApp):
             self._buttons_down = 0
             self._w4_gamepad1 = 0
             self._sync_shm_control()
+            if hasattr(self.ui, "show_toast"):
+                if self.cart_spec.get("runtime") == "libretro:freej2me_plus":
+                    self.ui.show_toast("AB:Zm 7:Rot 13:Res 0:Fit", duration=1.6)
+                else:
+                    self.ui.show_toast("AB:Zm 7:Rot 0:Fit", duration=1.5)
             self._set_hud(f"{self._effective_zoom_pct()}% {self._j2me_res if self.cart_spec.get('runtime') == 'libretro:freej2me_plus' else ''}".strip(), 1.1)
             return
 

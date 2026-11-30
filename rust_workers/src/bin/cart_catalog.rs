@@ -703,7 +703,7 @@ fn infer_res_from_jar_pngs(archive: &[u8], entries: &[ZipEntryMeta]) -> &'static
     if let Some(ex) = best_exact {
         return ex;
     }
-    // Comment (decision): Multi-resolution adaptive J2ME JARs (e.g. Bounce Tales with 422x208 assets) need normal ~240p DPI so UI elements do not collide (480x240 downscaled to 128x64); non-PNG/icon-only packs (e.g. Gameloft .f archives like Diamond Rush) default to 240x320 so UI never draws off-screen at 128x128.
+    // Comment (decision): Multi-DPI widescreen J2ME archives (e.g. Bounce Tales with 422x208 assets and no hardcoded phone splash PNG) use 480x240; icon-only packed archives (e.g. Gameloft .f packs like diamondrus_lybcoaz8.jar) use their native 240x320 portrait canvas so they do not render half-white/left-aligned or bottom-cropped.
     if max_w >= 340 || (max_w >= 240 && max_h >= 200) {
         "480x240"
     } else if max_h >= 240 || (max_w <= 48 && max_h <= 48) {
@@ -799,14 +799,14 @@ fn inspect_jar_and_icon(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let fsize = md.as_ref().map(|m| m.len()).unwrap_or(0);
-    let cache_key = format!("v4|{}|{}|{}", jar_path.display(), fsize, mtime);
+    let cache_key = format!("v7|{}|{}|{}", jar_path.display(), fsize, mtime);
     let cache_meta_path = cache_dir.join(format!("{:016x}.meta", fnv1a_64(&cache_key)));
     let cache_gray_path = cache_dir.join(format!("{:016x}.gray", fnv1a_64(&cache_key)));
 
     if let Ok(cached_txt) = fs::read_to_string(&cache_meta_path) {
         let mut lines = cached_txt.lines();
         let cname = lines.next().unwrap_or("").trim().to_string();
-        let cres = lines.next().unwrap_or("128x128").trim().to_string();
+        let cres = lines.next().unwrap_or("480x240").trim().to_string();
         let icon_opt = if let Ok(gb) = fs::read(&cache_gray_path) {
             if gb.len() == ICON_BYTES {
                 let mut arr = [0u8; ICON_BYTES];
@@ -827,11 +827,11 @@ fn inspect_jar_and_icon(
 
     let archive = match fs::read(jar_path) {
         Ok(b) => b,
-        Err(_) => return (None, "128x128".to_string(), None),
+        Err(_) => return (None, "480x240".to_string(), None),
     };
     let entries = match list_zip_entries(&archive) {
         Some(e) => e,
-        None => return (None, "128x128".to_string(), None),
+        None => return (None, "480x240".to_string(), None),
     };
 
     let mut mf_meta = HashMap::new();

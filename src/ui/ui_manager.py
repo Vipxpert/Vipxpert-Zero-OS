@@ -1590,7 +1590,8 @@ class UIManager:
             # --- GLOBAL OS INTERCEPTS ---
 
             # 1. Global Lifecycle (* key)
-            if char == '*':
+            # Comment (decision): Temporarily pass '*' through to active cartridge_host (e.g. J2ME phone '*' key) instead of locking the screen; pressing 'D' exits to Cartridges where '*' locks normally.
+            if char == '*' and not (self.current_app_id == 'cartridge_host' and not self.active_overlay):
                 if self.current_app_id == 'lock_screen' and getattr(self.current_app, 'standalone_scene', None) is None:
                     if action == 'HOLD':
                         self._wake_key_active = False
