@@ -1,0 +1,22 @@
+# /vipxpert_minimal_os/docs/debug/bug_cart_vert_rot.txt
+# Stage: Symptom & Target Invariant
+1. Pressing '7' (vertical rotation) in '#' mode turns Diamond-Rush-320x240.jar completely black (lit=0) and leaves half of Bounce Tales unpainted white, while aspect ratio should stay strictly 1:1 unstretched across 0/90/270/180 rotations.
+2. J2ME games stopped outputting sound during gameplay.
+
+# Stage: Functionality & Prerequisite Checklist
+- [PASS] Pure framebuffer rotation (rot=1 without live J2ME W<->H swap) renders non-black 1:1 unstretched frames on both Bounce Tales and Diamond-Rush-320x240.jar (proven in DR-1302).
+- [FAIL] Live mid-run SHM offset-48 W<->H swap on '7' rotate blacks out fixed-canvas MIDlets (Diamond-Rush-320x240.jar -> lit=0) and half-paints Bounce Tales (proven in DR-1302).
+- [FAIL] FreeJ2ME-Plus outputs sound directly from Java via javax.sound (0 Audio/AudioBatch calls in C); under vipxpert_os.service (User=root), root's JVM fails with 'Couldn't open Tone Player: Can not open line' because PipeWire/ahub0 is owned by uid=1000 (vipxpert), whereas running as vipxpert opens PipeWire sink-input cleanly (proven in RP-1304).
+- [PASS] Fresh JVM boot of Bounce Tales @ 240x480 (rot=1) fills 128x64 (64x128 vertical) edge-to-edge unstretched (lit=8189, bbox=(0,0,127,63)), while Diamond-Rush-320x240.jar is a fixed 320x240 build that blacks out (lit=0) at 240x320 even on fresh boot and must stay 320x240 on rotate (proven in DR-1305).
+- [PASS] Fixed in CDR-1306/CR-1307: CartridgeHostApp keeps explicit-WxH JARs at native resolution on '7' rotate, restarts JVM cleanly via _restart_worker_keep_view() when adaptive JARs change _j2me_res (verified by user on Bounce Tales), and drops J2ME worker from root to PipeWire session owner (vipxpert uid=1000).
+- [PASS] Proven in R-1311 & fixed in CDR-1312: OpenJDK javax.sound bypassed PipeWire by opening ALSA ahubi2s0 directly; scoping ALSA_CONFIG_PATH=/tmp/vipxpert_j2me_asound.conf (pcm.!default -> pulse) routes J2ME MIDI/WAV into PipeWire sink-input cleanly (user-verified on OLED).
+- [RESOLVED] Both vertical rotation blackout (fixed-WxH preservation + adaptive JVM restart) and J2ME PipeWire sound (uid=1000 privilege drop + per-worker ALSA_CONFIG_PATH -> pulse) are user-verified.
+
+# Stage: Eliminated Approaches & Touched Scopes
+- [CR-1282] | /rust_workers/src/bin/cart_libretro.rs (cb_video_refresh) | Use fit_h for raw_zoom=4 across rotations | Over-zoomed to 150%..267% on VERT 90/270 and included confusing V-FLIP (rot=0, vflip=true).
+- [CDR-1294] | /src/apps/cartridge_app.py (CartridgeHostApp.handle_key) | Live-swap _j2me_res W<->H on '7' rotate via SHM offset 48 | Caused 100% black screen (lit=0) on Diamond-Rush-320x240.jar and half-unpainted 240x480 canvas on Bounce Tales.
+- [CDR-1320] | /src/apps/cartridge_app.py (CartridgeHostApp._frame_pump_loop) | Unconditional JVM restart swap + max(fb)<=16 blank-frame watchdog | Caused ~4s JVM restart freeze on fixed-canvas JARs and missed fallback when MIDlets drew dim 'unsupported screen size' text (max(fb)>16); replaced in CDR-1327 by internal JAR PNG/manifest j2me_adaptive detection in Rust cart_catalog + 30 FPS/spdhacknoalpha/PULSE_LATENCY_MSEC=90/unconditional -pgid JVM reap.
+- [CDR-1327] | /rust_workers/src/bin/cart_catalog.rs (infer_res_from_jar_pngs) & /src/apps/cartridge_app.py | Static PNG-header j2me_adaptive=False + freej2me_fps=30 + PULSE_LATENCY_MSEC=90 | Static j2me_adaptive=False locked diamondrus_lybcoaz8.jar and brainchamp_ff3i3nm6.jar into narrow 240x320 portrait instead of extending horizontally at 480x240 and prevented 240x480 vertical adaptation, while freej2me_fps=30 shifted audio pitch; replaced in CDR-1353 by freej2me_fps=Auto + 480x240 wide default + runtime painted bounding-box (bw>=44 and bh>=44) adaptive W<->H rotation & vertical FILL fallback.
+
+# Stage: Isolation & Telemetry Plan
+Inspect freej2me_libretro.c audio mechanism, game.conf sound keys, PipeWire sinks, and FreeJ2ME.log under VCRT_J2ME_SOUND=on (as root, matching vipxpert_os.service) before patching rotation and audio together.
