@@ -21,6 +21,7 @@ const RTLD_NOW: i32 = 2;
 const RTLD_LOCAL: i32 = 0;
 
 const RETRO_ENVIRONMENT_GET_CAN_DUPE: u32 = 3;
+const RETRO_ENVIRONMENT_SHUTDOWN: u32 = 7;
 const RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY: u32 = 9;
 const RETRO_ENVIRONMENT_SET_PIXEL_FORMAT: u32 = 10;
 const RETRO_ENVIRONMENT_GET_VARIABLE: u32 = 15;
@@ -105,8 +106,11 @@ struct CoreRuntime {
     pan_y: std::sync::atomic::AtomicI32,
     buttons_down: AtomicU32,
     audio_muted: AtomicBool,
+    shutdown_req: AtomicBool,
+    j2me_var_dirty: AtomicBool,
+    src_dims: AtomicU32,
     is_j2me: bool,
-    j2me_res: CString,
+    j2me_res: Mutex<CString>,
     j2me_sound: CString,
     sys_dir: CString,
     save_dir: CString,
@@ -197,6 +201,9 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
     let scale_mode = state.scale_mode.load(Ordering::Relaxed);
     let w = width as usize;
     let h = height as usize;
+    state
+        .src_dims
+        .store(((width & 0xFFFF) << 16) | (height & 0xFFFF), Ordering::Relaxed);
     let ptr = data as *const u8;
 
     let mut fb = state.oled_fb.lock().unwrap();
@@ -247,13 +254,23 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
             let zoom = match raw_zoom {
                 3 => fit_w,
                 4 => fit_h,
-                z => (z.clamp(10, 400) as f32).max(min_fit),
+                z => (z.clamp(15, 400) as f32).max((min_fit * 0.5).max(15.0)),
             };
             let vw = wf * 100.0 / zoom;
             let vh = vw * (OLED_H as f32) / (OLED_W as f32);
-            // Unified edge-snap offset: snaps cleanly to OLED edges for both cropped (vw <= wf) and pillarboxed (vw > wf) frames.
-            let cx = wf * 0.5 + pan_x * ((wf - vw) * 0.5);
-            let cy = hf * 0.5 + pan_y * ((hf - vh) * 0.5);
+            // Comment (decision): Keep pan direction non-inverting whether zoomed in (vw <= wf shifts source crop right/down) or shrunk/pillarboxed (vw > wf shifts game window right/down).
+            let sx_shift = if vw <= wf {
+                pan_x * ((wf - vw) * 0.5)
+            } else {
+                -pan_x * ((vw - wf) * 0.5)
+            };
+            let sy_shift = if vh <= hf {
+                pan_y * ((hf - vh) * 0.5)
+            } else {
+                -pan_y * ((vh - hf) * 0.5)
+            };
+            let cx = wf * 0.5 + sx_shift;
+            let cy = hf * 0.5 + sy_shift;
             let x0 = cx - vw * 0.5;
             let y0 = cy - vh * 0.5;
             // Comment (quality): Use exact fractional area-weighted box resampling when downscaling (step > 1.0) so 1px/2px NES checkerboard/dither tiles average into steady gray instead of aliasing into scrolling black/white moire bands; use bilinear only when magnifying.
@@ -407,32 +424,19 @@ extern "C" fn cb_input_state(port: u32, device: u32, index: u32, id: u32) -> i16
     let dev = device & 0xFF;
 
     if state.is_j2me {
-        // Comment (compatibility): FreeJ2ME-Plus maps Num 2/4/6/8 via Left Analog X/Y and phone keys via RetroPad IDs (freej2me_libretro.c:988-1005).
-        if dev == RETRO_DEVICE_ANALOG && index == 0 {
-            if id == 0 {
-                if (mask & (1 << 4)) != 0 { return -30000; } // Key 4 -> Num 4
-                if (mask & (1 << 6)) != 0 { return 30000; }  // Key 6 -> Num 6
-                return 0;
-            }
-            if id == 1 {
-                if (mask & (1 << 2)) != 0 { return -30000; } // Key 2 -> Num 2
-                if (mask & (1 << 8)) != 0 { return 30000; }  // Key 8 -> Num 8
-                return 0;
-            }
-            return 0;
-        }
         if dev != RETRO_DEVICE_JOYPAD {
             return 0;
         }
         let mut joy: u16 = 0;
         if (mask & (1 << 7)) != 0 { joy |= 1 << 0; }                 // B (0)      -> Num 7
-        if (mask & ((1 << 12) | (1 << 5))) != 0 { joy |= 1 << 1; }   // Y (1)      -> OK/Fire (C & 5)
+        // Comment (constraint): Map C to Fire/OK and 5 to Num 5 separately so D-Pad 2/4/6/8 and 5 never emit duplicate key events.
+        if (mask & (1 << 12)) != 0 { joy |= 1 << 1; }                // Y (1)      -> OK/Fire (Key C)
         if (mask & (1 << 10)) != 0 { joy |= 1 << 2; }                // SELECT (2) -> Left Softkey (Key A)
         if (mask & (1 << 11)) != 0 { joy |= 1 << 3; }                // START (3)  -> Right Softkey (Key B)
-        if (mask & (1 << 2)) != 0 { joy |= 1 << 4; }                 // UP (4)     -> Arrow Up (Key 2)
-        if (mask & (1 << 8)) != 0 { joy |= 1 << 5; }                 // DOWN (5)   -> Arrow Down (Key 8)
-        if (mask & (1 << 4)) != 0 { joy |= 1 << 6; }                 // LEFT (6)   -> Arrow Left (Key 4)
-        if (mask & (1 << 6)) != 0 { joy |= 1 << 7; }                 // RIGHT (7)  -> Arrow Right (Key 6)
+        if (mask & (1 << 2)) != 0 { joy |= 1 << 4; }                 // UP (4)     -> Up (Key 2)
+        if (mask & (1 << 8)) != 0 { joy |= 1 << 5; }                 // DOWN (5)   -> Down (Key 8)
+        if (mask & (1 << 4)) != 0 { joy |= 1 << 6; }                 // LEFT (6)   -> Left (Key 4)
+        if (mask & (1 << 6)) != 0 { joy |= 1 << 7; }                 // RIGHT (7)  -> Right (Key 6)
         if (mask & (1 << 9)) != 0 { joy |= 1 << 8; }                 // A (8)      -> Num 9
         if (mask & (1 << 0)) != 0 { joy |= 1 << 9; }                 // X (9)      -> Num 0
         if (mask & (1 << 1)) != 0 { joy |= 1 << 10; }                // L (10)     -> Num 1
@@ -472,6 +476,10 @@ unsafe extern "C" fn cb_environment(cmd: u32, data: *mut c_void) -> bool {
             if !data.is_null() {
                 *(data as *mut bool) = true;
             }
+            true
+        }
+        RETRO_ENVIRONMENT_SHUTDOWN => {
+            state.shutdown_req.store(true, Ordering::Relaxed);
             true
         }
         RETRO_ENVIRONMENT_SET_PIXEL_FORMAT => {
@@ -520,7 +528,7 @@ unsafe extern "C" fn cb_environment(cmd: u32, data: *mut c_void) -> bool {
             }
             let k = CStr::from_ptr(var.key).to_string_lossy();
             var.value = match k.as_ref() {
-                "freej2me_resolution" => state.j2me_res.as_ptr(),
+                "freej2me_resolution" => state.j2me_res.lock().unwrap().as_ptr(),
                 "freej2me_sound" => state.j2me_sound.as_ptr(),
                 _ => std::ptr::null(),
             };
@@ -529,8 +537,9 @@ unsafe extern "C" fn cb_environment(cmd: u32, data: *mut c_void) -> bool {
         // Comment (invariant): RETRO_ENVIRONMENT_SET_VARIABLES (16) passes a const retro_variable* in .rodata; never write to *data on cmd 16 (GET_VARIABLE_UPDATE is 17).
         RETRO_ENVIRONMENT_SET_VARIABLES => true,
         RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE => {
+            let dirty = state.j2me_var_dirty.swap(false, Ordering::Relaxed);
             if !data.is_null() {
-                *(data as *mut bool) = false;
+                *(data as *mut bool) = dirty;
             }
             true
         }
@@ -616,8 +625,11 @@ fn main() {
         pan_y: std::sync::atomic::AtomicI32::new(0),
         buttons_down: AtomicU32::new(0),
         audio_muted: AtomicBool::new(false),
+        shutdown_req: AtomicBool::new(false),
+        j2me_var_dirty: AtomicBool::new(false),
+        src_dims: AtomicU32::new(0),
         is_j2me,
-        j2me_res: CString::new(j2me_res_str).unwrap_or_else(|_| CString::new("128x128").unwrap()),
+        j2me_res: Mutex::new(CString::new(j2me_res_str).unwrap_or_else(|_| CString::new("128x64").unwrap())),
         j2me_sound: CString::new(j2me_snd_str).unwrap_or_else(|_| CString::new("on").unwrap()),
         sys_dir: sys_c,
         save_dir: save_c,
@@ -707,16 +719,37 @@ fn main() {
         let mut children_stopped = false;
         let mut hdr = [0u8; SHM_HEADER_SIZE];
         let mut frame_seq: u32 = 0;
+        let mut last_req_res: u32 = {
+            let cur = rt().j2me_res.lock().unwrap().to_string_lossy().into_owned();
+            let mut it = cur.split('x');
+            let iw = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            let ih = it.next().and_then(|s| s.parse::<u32>().ok()).unwrap_or(0);
+            if iw > 0 && ih > 0 { ((iw & 0xFFFF) << 16) | (ih & 0xFFFF) } else { 0 }
+        };
         let period = Duration::from_secs_f64(1.0 / core_fps);
         let mut next_frame = Instant::now();
 
-        while !quit_flag.load(Ordering::Relaxed) {
+        while !quit_flag.load(Ordering::Relaxed) && !rt().shutdown_req.load(Ordering::Relaxed) {
             if shm_file.seek(SeekFrom::Start(0)).is_err() || shm_file.read_exact(&mut hdr).is_err() {
                 break;
             }
             let flags = read_u32_le(&hdr, 12);
             if (flags & 1) != 0 {
                 break;
+            }
+            if is_j2me {
+                let req_res = read_u32_le(&hdr, 48);
+                if req_res != 0 && req_res != last_req_res {
+                    let rw = (req_res >> 16) & 0xFFFF;
+                    let rh = req_res & 0xFFFF;
+                    if (64..=480).contains(&rw) && (48..=854).contains(&rh) {
+                        if let Ok(cs) = CString::new(format!("{}x{}", rw, rh)) {
+                            *rt().j2me_res.lock().unwrap() = cs;
+                            rt().j2me_var_dirty.store(true, Ordering::Relaxed);
+                            last_req_res = req_res;
+                        }
+                    }
+                }
             }
             if (flags & 0x10) != 0 {
                 // Comment (invariant): Freeze core execution, drop PipeWire pw-cat stream, and SIGSTOP any child JVM (FreeJ2ME-Plus) while backgrounded so zero game audio or CPU leaks.
@@ -801,14 +834,19 @@ fn main() {
                 }
             }
 
+            if state.shutdown_req.load(Ordering::Relaxed) {
+                break;
+            }
             frame_seq = frame_seq.wrapping_add(1);
-            // Comment (invariant): Never write back host-owned control bytes (12..28, 32..44) or concurrent keypad/zoom updates will be clobbered.
+            let cur_dims = state.src_dims.load(Ordering::Relaxed);
+            // Comment (invariant): Never write back host-owned control bytes (12..28, 32..44, 48..52) or concurrent keypad/zoom/res updates will be clobbered.
             let fb_copy = {
                 let fb = state.oled_fb.lock().unwrap();
                 *fb
             };
             if shm_file.seek(SeekFrom::Start(SHM_HEADER_SIZE as u64)).is_err()
                 || shm_file.write_all(&fb_copy).is_err()
+                || (cur_dims != 0 && (shm_file.seek(SeekFrom::Start(44)).is_err() || shm_file.write_all(&cur_dims.to_le_bytes()).is_err()))
                 || shm_file.seek(SeekFrom::Start(28)).is_err()
                 || shm_file.write_all(&1u32.to_le_bytes()).is_err()
                 || shm_file.seek(SeekFrom::Start(8)).is_err()

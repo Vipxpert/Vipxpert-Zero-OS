@@ -657,18 +657,64 @@ fn parse_manifest_kv(text: &str) -> HashMap<String, String> {
     map
 }
 
-fn infer_j2me_res(text: &str) -> &'static str {
-    const RES_LIST: [&str; 14] = [
+fn infer_j2me_res_explicit(text: &str) -> Option<&'static str> {
+    const RES_LIST: [&str; 20] = [
+        "480x240", "400x200", "320x160", "256x128", "192x96", "128x64",
         "96x65", "101x64", "101x80", "128x128", "130x130", "120x160", "128x160",
         "160x128", "132x176", "176x208", "176x220", "208x208", "240x320", "320x240",
     ];
     let low = text.to_ascii_lowercase();
     for r in RES_LIST {
         if low.contains(r) {
-            return r;
+            return Some(r);
         }
     }
-    "128x128"
+    None
+}
+
+fn infer_res_from_jar_pngs(archive: &[u8], entries: &[ZipEntryMeta]) -> &'static str {
+    let mut best_exact: Option<&'static str> = None;
+    let mut max_w = 0usize;
+    let mut max_h = 0usize;
+    for ent in entries {
+        if !ent.name.to_ascii_lowercase().ends_with(".png") || ent.uncomp_size > 262144 {
+            continue;
+        }
+        if let Some(bytes) = extract_zip_entry(archive, ent, 262144) {
+            if bytes.len() >= 24 && bytes[0..8] == [137, 80, 78, 71, 13, 10, 26, 10] && &bytes[12..16] == b"IHDR" {
+                let w = rd_u32_be(&bytes, 16) as usize;
+                let h = rd_u32_be(&bytes, 20) as usize;
+                match (w, h) {
+                    (320, 240) => best_exact = Some("320x240"),
+                    (240, 320) if best_exact.is_none() => best_exact = Some("240x320"),
+                    (176, 208) if best_exact.is_none() => best_exact = Some("176x208"),
+                    (176, 220) if best_exact.is_none() => best_exact = Some("176x220"),
+                    (128, 160) if best_exact.is_none() => best_exact = Some("128x160"),
+                    (128, 128) if best_exact.is_none() => best_exact = Some("128x128"),
+                    _ => {}
+                }
+                if w <= 480 && h <= 480 && w * h > max_w * max_h {
+                    max_w = w;
+                    max_h = h;
+                }
+            }
+        }
+    }
+    if let Some(ex) = best_exact {
+        return ex;
+    }
+    // Comment (decision): Multi-resolution adaptive J2ME JARs (e.g. Bounce Tales with 422x208 assets) need normal ~240p DPI so UI elements do not collide (480x240 downscaled to 128x64); non-PNG/icon-only packs (e.g. Gameloft .f archives like Diamond Rush) default to 240x320 so UI never draws off-screen at 128x128.
+    if max_w >= 340 || (max_w >= 240 && max_h >= 200) {
+        "480x240"
+    } else if max_h >= 240 || (max_w <= 48 && max_h <= 48) {
+        "240x320"
+    } else if max_h >= 190 {
+        "176x208"
+    } else if max_h >= 145 {
+        "128x160"
+    } else {
+        "128x128"
+    }
 }
 
 fn fnv1a_64(s: &str) -> u64 {
@@ -753,7 +799,7 @@ fn inspect_jar_and_icon(
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let fsize = md.as_ref().map(|m| m.len()).unwrap_or(0);
-    let cache_key = format!("{}|{}|{}", jar_path.display(), fsize, mtime);
+    let cache_key = format!("v4|{}|{}|{}", jar_path.display(), fsize, mtime);
     let cache_meta_path = cache_dir.join(format!("{:016x}.meta", fnv1a_64(&cache_key)));
     let cache_gray_path = cache_dir.join(format!("{:016x}.gray", fnv1a_64(&cache_key)));
 
@@ -818,7 +864,9 @@ fn inspect_jar_and_icon(
         mf_meta.get("Nokia-MIDlet-Original-Display-Size").cloned().unwrap_or_default(),
         mf_meta.get("MIDlet-Description").cloned().unwrap_or_default(),
     );
-    let res_str = infer_j2me_res(&res_probe).to_string();
+    let res_str = infer_j2me_res_explicit(&res_probe)
+        .unwrap_or_else(|| infer_res_from_jar_pngs(&archive, &entries))
+        .to_string();
 
     let wanted_ico = jad_meta
         .and_then(extract_midlet_icon_ref)
@@ -1001,6 +1049,9 @@ fn scan_folder(folder: &Path, folder_cat: &str, cache_dir: &Path, out_json: &mut
                 }
             }
         } else if p.is_dir() {
+            if fname.eq_ignore_ascii_case("freej2me") {
+                continue;
+            }
             let mf = p.join("manifest.json");
             if mf.is_file() {
                 continue;

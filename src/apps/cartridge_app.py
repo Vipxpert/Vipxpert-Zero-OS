@@ -70,14 +70,37 @@ def _parse_jad_metadata(jad_path: str) -> Dict[str, str]:
     return meta
 
 
+J2ME_RES_PRESETS = (
+    "480x240",
+    "400x200",
+    "320x160",
+    "256x128",
+    "192x96",
+    "128x64",
+    "320x240",
+    "240x320",
+    "176x208",
+    "128x160",
+    "128x128",
+)
+
+
+def _parse_wh(res_str: str):
+    try:
+        w_s, h_s = str(res_str).lower().split("x", 1)
+        return max(64, min(480, int(w_s))), max(48, min(854, int(h_s)))
+    except Exception:
+        return 240, 320
+
+
 def _infer_j2me_res(name_or_meta: str) -> str:
     import re
     m = re.search(
-        r"\b(96x65|101x64|101x80|128x128|130x130|120x160|128x160|160x128|132x176|176x208|176x220|208x208|240x320|320x240)\b",
+        r"\b(480x240|400x200|320x160|256x128|192x96|128x64|96x65|101x64|101x80|128x128|130x130|120x160|128x160|160x128|132x176|176x208|176x220|208x208|240x320|320x240)\b",
         name_or_meta,
         re.IGNORECASE,
     )
-    return m.group(1).lower() if m else "128x128"
+    return m.group(1).lower() if m else "480x240"
 
 
 def _default_category_for_runtime(rt: str, tag: str) -> str:
@@ -278,13 +301,18 @@ class CartridgeHostApp(BaseApp):
         self._last_seq: int = 0
         self._buttons_down: int = 0
         self._w4_gamepad1: int = 0
-        # Comment (quality): Default to scale_mode=3 (exact fractional area-weighted box resampling) so cartridges open flicker-free in Hybrid mode without waiting for '#'.
+        is_j2me = (cart_spec.get("runtime") == "libretro:freej2me_plus")
+        # Comment (quality): Default J2ME to zoom_pct=4 (Fit Height, zero vertical crop so HUD + softkey labels are visible on boot) and 2:1 canvases fill 128x64 100%.
         self._scale_mode: int = 3
         self._zoom_mode: bool = False
-        self._zoom_pct: int = 100
+        self._zoom_pct: int = 4 if is_j2me else 100
         self._pan_x: int = 0
         self._pan_y: int = 0
+        self._j2me_res: str = str(cart_spec.get("j2me_res") or "480x240")
         self._preset_idx: int = 0
+        self._hud_label: str = ""
+        self._hud_expire_ts: float = 0.0
+        self._last_down_ts: Dict[str, float] = {}
         self._audio_muted: bool = False
         self._pump_task: Optional[asyncio.Task] = None
         self._error_msg: Optional[str] = None
@@ -343,15 +371,36 @@ class CartridgeHostApp(BaseApp):
         )
         fps = max(15, min(60, int(self.cart_spec.get("fps", 60))))
         struct.pack_into("<IIII", self._shm_mm, 12, flags, self._buttons_down, self._w4_gamepad1, fps)
-        # Comment (invariant): Offset 28 is worker status; pack host zoom/pan at offsets 32, 36, 40.
+        # Comment (invariant): Offset 28 is worker status; pack host zoom/pan at offsets 32..43, worker src_dims at 44..47, and live J2ME canvas WxH at 48..51.
         struct.pack_into("<Iii", self._shm_mm, 32, int(self._zoom_pct), int(self._pan_x), int(self._pan_y))
+        if self.cart_spec.get("runtime") == "libretro:freej2me_plus":
+            rw, rh = _parse_wh(self._j2me_res)
+            struct.pack_into("<I", self._shm_mm, 48, ((rw & 0xFFFF) << 16) | (rh & 0xFFFF))
+
+    def _current_src_wh(self):
+        if self._shm_mm is not None:
+            packed = struct.unpack_from("<I", self._shm_mm, 44)[0]
+            sw, sh = (packed >> 16) & 0xFFFF, packed & 0xFFFF
+            if sw > 0 and sh > 0:
+                return sw, sh
+        if self.cart_spec.get("runtime") == "libretro:freej2me_plus":
+            return _parse_wh(self._j2me_res)
+        return 256, 240
+
+    def _effective_zoom_pct(self) -> int:
+        if self._zoom_pct == 3:
+            return 100
+        if self._zoom_pct == 4:
+            sw, sh = self._current_src_wh()
+            return max(20, min(200, int(round(100.0 * (sw / max(1, sh)) / (OLED_W / OLED_H)))))
+        return int(self._zoom_pct)
 
     def _get_db(self):
         return getattr(self.ui, "db", None) or getattr(getattr(self.ui, "os_kernel", None), "db", None)
 
     def _cart_view_key(self) -> str:
         entry = str(self.cart_spec.get("entry") or self.cart_spec.get("name") or "default")
-        return f"cart_view:{os.path.basename(entry)}"
+        return f"cart_view_v2:{os.path.basename(entry)}"
 
     def _load_cart_view(self):
         db = self._get_db()
@@ -366,11 +415,13 @@ class CartridgeHostApp(BaseApp):
                 self._scale_mode = max(0, min(3, int(data["scale_mode"])))
             if "zoom_pct" in data:
                 zp = int(data["zoom_pct"])
-                self._zoom_pct = zp if zp in (3, 4) else max(10, min(400, zp))
+                self._zoom_pct = zp if zp in (3, 4) else max(20, min(300, zp))
             if "pan_x" in data:
-                self._pan_x = max(-256, min(256, int(data["pan_x"])))
+                self._pan_x = max(-1000, min(1000, int(data["pan_x"])))
             if "pan_y" in data:
-                self._pan_y = max(-256, min(256, int(data["pan_y"])))
+                self._pan_y = max(-1000, min(1000, int(data["pan_y"])))
+            if data.get("j2me_res"):
+                self._j2me_res = str(data["j2me_res"])
         except Exception as e:
             print(f"[Cartridges] Failed to load saved view: {e}", flush=True)
 
@@ -379,13 +430,15 @@ class CartridgeHostApp(BaseApp):
         if not db:
             return
         try:
-            payload = json.dumps({
+            payload = {
                 "scale_mode": int(self._scale_mode),
                 "zoom_pct": int(self._zoom_pct),
                 "pan_x": int(self._pan_x),
                 "pan_y": int(self._pan_y),
-            })
-            db.set_setting(self._cart_view_key(), payload)
+            }
+            if self.cart_spec.get("runtime") == "libretro:freej2me_plus":
+                payload["j2me_res"] = self._j2me_res
+            db.set_setting(self._cart_view_key(), json.dumps(payload))
         except Exception as e:
             print(f"[Cartridges] Failed to save view: {e}", flush=True)
 
@@ -429,7 +482,7 @@ class CartridgeHostApp(BaseApp):
 
             proc_env = os.environ.copy()
             if self.cart_spec.get("runtime") == "libretro:freej2me_plus":
-                proc_env["VCRT_J2ME_RES"] = str(self.cart_spec.get("j2me_res", "128x128"))
+                proc_env["VCRT_J2ME_RES"] = str(self._j2me_res)
                 proc_env["VCRT_J2ME_SOUND"] = "off" if self._audio_muted else "on"
                 jre_bin = os.path.join(_get_repo_root(), "bin", "jre", "bin")
                 if os.path.isdir(jre_bin):
@@ -473,13 +526,21 @@ class CartridgeHostApp(BaseApp):
     async def on_resume(self, previous_app_id=None):
         self._buttons_down = 0
         self._w4_gamepad1 = 0
+        if self._proc is None or self._proc.poll() is not None:
+            await self.on_start()
+            return
         self._sync_shm_control(quit_req=False)
+        if self._pump_task is None or self._pump_task.done():
+            self._pump_task = self.bind_foreground_task(self._frame_pump_loop)
         self.ui.request_render()
 
     async def _frame_pump_loop(self):
+        exited_cleanly = False
         try:
             while not self.is_paused and self._proc is not None and self._shm_mm is not None:
-                if self._proc.poll() is not None:
+                rc = self._proc.poll()
+                if rc is not None:
+                    exited_cleanly = (rc == 0)
                     break
                 seq = struct.unpack_from("<I", self._shm_mm, 8)[0]
                 if seq != self._last_seq:
@@ -488,7 +549,13 @@ class CartridgeHostApp(BaseApp):
                     self.ui.request_render()
                 await asyncio.sleep(1.0 / 60.0)
         except asyncio.CancelledError:
-            pass
+            return
+        if exited_cleanly and not self.is_paused and getattr(self.ui, "current_app", None) is self:
+            await self.on_stop()
+            getattr(self.ui, "active_apps", {}).pop("cartridge_host", None)
+            if hasattr(self.ui, "show_toast"):
+                self.ui.show_toast("Game Closed", duration=1.0)
+            await self.ui.switch_app("cartridges")
 
     async def on_stop(self):
         self._save_cart_view()
@@ -562,127 +629,153 @@ class CartridgeHostApp(BaseApp):
             if len(self._error_msg) > 20:
                 self.display.has_active_marquee = True
             return
+        import time as _t
         self.display.draw_gray_frame(0, 0, OLED_W, OLED_H, self._last_fb, scaled_source=True)
+        # Comment (constraint): Use a tiny auto-fading top corner badge + 2px crop ticks in '#' mode instead of a centered toast box that covers the game frame.
+        if self._zoom_mode and hasattr(self.display, "draw"):
+            d = self.display.draw
+            for cx, cy in ((0, 0), (OLED_W - 3, 0), (0, OLED_H - 3), (OLED_W - 3, OLED_H - 3)):
+                d.rectangle([cx, cy, cx + 2, cy + 2], fill=1)
+            if self._hud_label and _t.monotonic() < self._hud_expire_ts:
+                tw = min(OLED_W - 8, len(self._hud_label) * 6 + 4)
+                d.rectangle([4, 2, 4 + tw, 10], fill=0, outline=1)
+                self.display.draw_text(6, 3, self._hud_label, font=self.display.font_small, color=1)
+
+    def _set_hud(self, text: str, ttl: float = 0.85):
+        import time as _t
+        self._hud_label = str(text)
+        self._hud_expire_ts = _t.monotonic() + ttl
+        self.ui.request_render()
 
     async def handle_key(self, action: str, key: str):
+        import time as _t
+        now = _t.monotonic()
+        # Comment (timing): Hardware keypad emits DOWN -> UP -> CLICK for every tap; track _last_down_ts so CLICK never double-fires after a real DOWN+UP.
+        from_recent_down = (action == "CLICK") and ((now - self._last_down_ts.get(key, 0.0)) < 0.8)
+        if action == "DOWN":
+            self._last_down_ts[key] = now
+        elif action == "CLICK" and from_recent_down:
+            self._last_down_ts.pop(key, None)
+
         if self._zoom_mode:
-            if action not in ('DOWN', 'REPEAT', 'CLICK'):
+            if action not in ("DOWN", "REPEAT", "CLICK"):
                 return
-            if key in ('C', '#') and action == 'CLICK':
+            is_j2me_z = (self.cart_spec.get("runtime") == "libretro:freej2me_plus")
+            if key in ("C", "#") and action == "CLICK":
                 self._zoom_mode = False
-                if hasattr(self.ui, 'show_toast'):
-                    self.ui.show_toast(f"View Locked ({self._zoom_pct}%)", duration=1.1)
+                self._hud_label = ""
+                self._save_cart_view()
+                self.ui.request_render()
                 return
-            if key == 'D' and action == 'CLICK':
+            if key == "D" and action == "CLICK":
                 self._zoom_mode = False
                 self._scale_mode = 3
-                self._zoom_pct = 100
+                self._zoom_pct = 4 if is_j2me_z else 100
                 self._pan_x = 0
                 self._pan_y = 0
                 self._sync_shm_control()
-                if hasattr(self.ui, 'show_toast'):
-                    self.ui.show_toast("View Reset (100%)", duration=1.1)
+                self._save_cart_view()
+                self._set_hud("FIT" if is_j2me_z else "100%", 0.9)
                 return
-            if key == '5' and action == 'CLICK':
+            if is_j2me_z and key in ("1", "3") and action in ("DOWN", "CLICK"):
+                if from_recent_down:
+                    return
+                cur_idx = J2ME_RES_PRESETS.index(self._j2me_res) if self._j2me_res in J2ME_RES_PRESETS else 2
+                step_r = -1 if key == "1" else 1
+                self._j2me_res = J2ME_RES_PRESETS[(cur_idx + step_r) % len(J2ME_RES_PRESETS)]
                 self._pan_x = 0
                 self._pan_y = 0
                 self._sync_shm_control()
-                if hasattr(self.ui, 'show_toast'):
-                    self.ui.show_toast("Snap: Center", duration=0.9)
+                self._save_cart_view()
+                self._set_hud(self._j2me_res, 1.1)
                 return
-            if key == '0' and action == 'CLICK':
-                # Comment (input): '*' is globally reserved for Lock Screen; use '0' inside Zoom & Pan mode to cycle fit and edge-snap presets.
+            if key == "5" and action in ("DOWN", "CLICK"):
+                if from_recent_down:
+                    return
+                self._pan_x = 0
+                self._pan_y = 0
+                self._sync_shm_control()
+                self._set_hud("CENTER", 0.7)
+                return
+            if key == "0" and action in ("DOWN", "CLICK"):
+                if from_recent_down:
+                    return
+                # Comment (input): '*' is globally reserved for Lock Screen; use '0' inside Zoom & Position mode to cycle fit and edge presets.
+                sw, _ = self._current_src_wh()
+                native_z = max(50, min(300, int(round(100.0 * sw / OLED_W))))
                 presets = (
-                    ("Fit Width", 3, 0, 0),
-                    ("Fit Height", 4, 0, 0),
-                    ("1:1 Native", 200, 0, 0),
-                    ("Edge Top", 3, 0, -1000),
-                    ("Edge Bottom", 3, 0, 1000),
-                    ("Edge Left", 4, -1000, 0),
-                    ("Edge Right", 4, 1000, 0),
+                    ("FIT", 4, 0, 0),
+                    ("FILL W", 3, 0, 0),
+                    ("1:1", native_z, 0, 0),
+                    ("TOP", 3, 0, -1000),
+                    ("BOT", 3, 0, 1000),
                 )
                 self._preset_idx = (self._preset_idx + 1) % len(presets)
                 lbl, zp, px, py = presets[self._preset_idx]
                 self._zoom_pct, self._pan_x, self._pan_y = zp, px, py
                 self._sync_shm_control()
-                if hasattr(self.ui, 'show_toast'):
-                    self.ui.show_toast(f"Fit: {lbl}", duration=1.0)
+                self._set_hud(f"{lbl} {self._effective_zoom_pct()}%", 0.95)
                 return
-            if action in ('DOWN', 'REPEAT'):
-                if key in ('A', 'B'):
-                    base_z = 100 if self._zoom_pct == 3 else (53 if self._zoom_pct == 4 else self._zoom_pct)
-                    delta = 10 if key == 'A' else -10
-                    self._zoom_pct = max(50, min(250, base_z + delta))
-                    self._sync_shm_control()
-                    if hasattr(self.ui, 'show_toast'):
-                        self.ui.show_toast(f"Zoom: {self._zoom_pct}%", duration=0.8)
+            if action in ("DOWN", "REPEAT", "CLICK"):
+                if from_recent_down:
                     return
-                if key in ('2', '8', '4', '6'):
+                if key in ("A", "B"):
+                    base_z = self._effective_zoom_pct()
+                    delta = 8 if key == "A" else -8
+                    self._zoom_pct = max(20, min(300, base_z + delta))
+                    self._sync_shm_control()
+                    self._set_hud(f"Z:{self._zoom_pct}%", 0.75)
+                    return
+                if key in ("2", "8", "4", "6"):
                     step = 125
-                    snap_msg = None
-                    if key == '4':
+                    if key == "4":
                         self._pan_x = max(-1000, self._pan_x - step)
-                    elif key == '6':
+                    elif key == "6":
                         self._pan_x = min(1000, self._pan_x + step)
-                    elif key == '2':
+                    elif key == "2":
                         self._pan_y = max(-1000, self._pan_y - step)
-                    elif key == '8':
+                    elif key == "8":
                         self._pan_y = min(1000, self._pan_y + step)
-                    # Magnetic snap to center (0) and edges (-1000 / +1000)
                     if abs(self._pan_x) <= 75:
                         self._pan_x = 0
-                        if key in ('4', '6'):
-                            snap_msg = "Snap: Center X"
-                    elif self._pan_x == -1000 and key == '4':
-                        snap_msg = "Snap: Left Edge"
-                    elif self._pan_x == 1000 and key == '6':
-                        snap_msg = "Snap: Right Edge"
                     if abs(self._pan_y) <= 75:
                         self._pan_y = 0
-                        if key in ('2', '8'):
-                            snap_msg = "Snap: Center Y"
-                    elif self._pan_y == -1000 and key == '2':
-                        snap_msg = "Snap: Top Edge"
-                    elif self._pan_y == 1000 and key == '8':
-                        snap_msg = "Snap: Bottom Edge"
                     self._sync_shm_control()
-                    if hasattr(self.ui, 'show_toast'):
-                        self.ui.show_toast(snap_msg or f"Pan {self._pan_x//10},{self._pan_y//10}", duration=0.8)
+                    self._set_hud(f"P:{self._pan_x//10},{self._pan_y//10}", 0.75)
                     return
             return
 
-        if key == 'D' and action == 'CLICK':
-            await self.ui.switch_app('cartridges')
+        if key == "D" and action == "CLICK":
+            await self.ui.switch_app("cartridges")
             return
 
-        if key == '#' and action == 'CLICK':
+        if key == "#" and action == "CLICK":
             self._zoom_mode = True
             self._scale_mode = 3
             self._buttons_down = 0
             self._w4_gamepad1 = 0
             self._sync_shm_control()
-            if hasattr(self.ui, 'show_toast'):
-                self.ui.show_toast("A/B:Zoom 2468:Pan C:OK", duration=1.6)
+            self._set_hud(f"{self._effective_zoom_pct()}% {self._j2me_res if self.cart_spec.get('runtime') == 'libretro:freej2me_plus' else ''}".strip(), 1.1)
             return
 
         is_j2me = (self.cart_spec.get("runtime") == "libretro:freej2me_plus")
-        if key == '0' and ((not is_j2me and action == 'CLICK') or (is_j2me and action == 'HOLD')):
+        if key == "0" and ((not is_j2me and action == "CLICK") or (is_j2me and action == "HOLD")):
             self._audio_muted = not self._audio_muted
             self._sync_shm_control()
-            if hasattr(self.ui, 'show_toast'):
-                self.ui.show_toast("Audio: MUTED" if self._audio_muted else "Audio: ON", duration=1.0)
+            self._set_hud("MUTE" if self._audio_muted else "AUDIO", 0.8)
             return
 
         bit = KEY_TO_BIT.get(key)
         w4_bit = KEY_TO_W4_BIT.get(key, 0)
-        if action in ('DOWN', 'REPEAT'):
+        if action in ("DOWN", "REPEAT"):
             if bit is not None:
                 self._buttons_down |= (1 << bit)
             if w4_bit:
                 self._w4_gamepad1 |= w4_bit
             self._sync_shm_control()
-        elif action == 'CLICK':
-            # Comment (timing): Pulse brief taps for 80ms so 60Hz SHM workers never miss a DOWN+UP pair occurring between frames.
+        elif action == "CLICK":
+            if from_recent_down:
+                return
             if bit is not None:
                 self._buttons_down |= (1 << bit)
             if w4_bit:
@@ -696,7 +789,7 @@ class CartridgeHostApp(BaseApp):
                     self._w4_gamepad1 &= ~wb
                 self._sync_shm_control()
             asyncio.create_task(_release_later())
-        elif action in ('UP', 'RELEASE'):
+        elif action in ("UP", "RELEASE"):
             if bit is not None:
                 self._buttons_down &= ~(1 << bit)
             if w4_bit:
