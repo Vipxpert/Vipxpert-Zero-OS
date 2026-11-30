@@ -32,15 +32,23 @@ class LocalAudioDaemon:
         except Exception as e:
             print(f"[LocalAudio] WARNING: Could not delete socket: {e}", flush=True)
             
-        # Rebuild environment variables so systemd doesn't blind MPV to the audio server
+        # Comment (invariant): vipxpert_os.service runs as root while PipeWire runs under user vipxpert (/run/user/1000); drop to vipxpert with XDG_RUNTIME_DIR=/run/user/1000 so MPV connects to PipeWire instead of failing silently on /run/user/0.
         env = os.environ.copy()
-        if 'XDG_RUNTIME_DIR' not in env:
-            env['XDG_RUNTIME_DIR'] = f"/run/user/{os.getuid()}"
+        mpv_args = [
+            'mpv', '--idle', '--no-video', '--vo=null', '--ao=pulse',
+            '--loop-playlist=force', f'--input-ipc-server={self.socket_path}'
+        ]
+        if os.geteuid() == 0:
+            cmd = ['runuser', '-u', 'vipxpert', '--', 'env', 'XDG_RUNTIME_DIR=/run/user/1000'] + mpv_args
+        else:
+            if 'XDG_RUNTIME_DIR' not in env:
+                env['XDG_RUNTIME_DIR'] = f"/run/user/{os.getuid()}"
+            cmd = mpv_args
             
         try:
             # Added --loop-playlist=force so the tape naturally rewinds without shutting MPV down
             self.process = await asyncio.create_subprocess_exec(
-                'mpv', '--idle', '--no-video', '--vo=null', '--ao=pulse', '--loop-playlist=force', f'--input-ipc-server={self.socket_path}',
+                *cmd,
                 env=env,
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL

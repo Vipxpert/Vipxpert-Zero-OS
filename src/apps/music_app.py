@@ -16,7 +16,9 @@ class OfflineMusicApp(BaseApp):
         self.music_dir = os.path.join(os.getcwd(), 'music')
         os.makedirs(self.music_dir, exist_ok=True)
         
-        self.mixtapes_dir = os.path.expanduser('~/.local/share/vipxpert_os/mixtapes')
+        # Comment (invariant): vipxpert_os.service runs as root while MPV runs as vipxpert; keep mixtapes under /home/vipxpert (never /root) so MPV can read ghost_tape.m3u.
+        base_home = '/home/vipxpert' if (os.geteuid() == 0 and os.path.isdir('/home/vipxpert')) else os.path.expanduser('~')
+        self.mixtapes_dir = os.path.join(base_home, '.local/share/vipxpert_os/mixtapes')
         os.makedirs(self.mixtapes_dir, exist_ok=True)
         self.ghost_tape_path = os.path.join(self.mixtapes_dir, 'ghost_tape.m3u')
 
@@ -226,13 +228,20 @@ class OfflineMusicApp(BaseApp):
                     
                     with open(self.ghost_tape_path, 'w') as f:
                         f.write("\n".join(valid_paths))
+                    try:
+                        os.chmod(self.ghost_tape_path, 0o644)
+                    except Exception:
+                        pass
                     self.current_tape_path = self.ghost_tape_path
                         
                     asyncio.create_task(self._send_playlist_sequence(self.ghost_tape_path, clicked_index))
                     return
                     
             self.current_tape_path = path
-            self._cmd_task = asyncio.create_task(self.ui.media_arbiter.local_audio.send_command(['loadfile', path]))
+            async def _load_and_play():
+                await self.ui.media_arbiter.local_audio.send_command(['loadfile', path, 'replace'])
+                await self.ui.media_arbiter.local_audio.send_command(['set_property', 'pause', False])
+            self._cmd_task = asyncio.create_task(_load_and_play())
 
     def _play_session(self, session_data):
         """Resumes a specific tape exactly where they left off."""
@@ -259,6 +268,9 @@ class OfflineMusicApp(BaseApp):
         # 3. Seek to the exact timestamp
         if start_pos > 0.0:
             await local_audio.send_command(['set_property', 'time-pos', start_pos])
+
+        # 4. Ensure MPV is unpaused so audio starts immediately
+        await local_audio.send_command(['set_property', 'pause', False])
 
     def _overwrite_session(self, session_data):
         """Takes current Arbiter state and saves it to this Session label."""
