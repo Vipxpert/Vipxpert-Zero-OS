@@ -237,6 +237,7 @@ class OSKernel:
 
             # Smart loop: PipeWire takes 1-2 seconds to mount a newly inserted USB DAC
             sink_name = ""
+            rebuilt_ahub_profile = False
             for attempt in range(8):  # Poll every 0.5s for up to 4 seconds
                 bash_cmd = f"sudo -u vipxpert XDG_RUNTIME_DIR=/run/user/1000 pactl list short sinks | grep '{search_term}' | awk '{{print $2}}' | head -n 1"
                 proc = await asyncio.create_subprocess_shell(
@@ -249,6 +250,23 @@ class OSKernel:
                 
                 if sink_name:
                     break
+                # Comment (invariant): If WirePlumber destroyed the ahub0 ALSA sink after a transient hw:0 busy error, toggling the card profile off -> output:stereo-fallback forces WirePlumber to recreate the sink node.
+                if attempt == 1 and "ahub0" in search_term and not rebuilt_ahub_profile:
+                    rebuilt_ahub_profile = True
+                    print("[OSKernel] ahub0 sink missing in PipeWire; cycling card profile to self-heal...", flush=True)
+                    p_off = await asyncio.create_subprocess_shell(
+                        "sudo -u vipxpert XDG_RUNTIME_DIR=/run/user/1000 pactl set-card-profile alsa_card.platform-soc_ahub0_mach off",
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL
+                    )
+                    await p_off.communicate()
+                    await asyncio.sleep(0.3)
+                    p_on = await asyncio.create_subprocess_shell(
+                        "sudo -u vipxpert XDG_RUNTIME_DIR=/run/user/1000 pactl set-card-profile alsa_card.platform-soc_ahub0_mach output:stereo-fallback",
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL
+                    )
+                    await p_on.communicate()
                 await asyncio.sleep(0.5)
             
             if sink_name:
