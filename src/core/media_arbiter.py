@@ -282,31 +282,43 @@ class MediaArbiter:
 
     async def _set_bt_mute(self, mute: bool):
         """Finds the active Bluetooth sink-input stream and ducks its volume to 0% to prevent suspension."""
+        # Comment (invariant): vipxpert_os.service runs as root while PipeWire runs under user vipxpert (/run/user/1000); invoke pactl as vipxpert so BT crossover duck/unmute actually reaches PipeWire.
         env = os.environ.copy()
-        if 'XDG_RUNTIME_DIR' not in env:
-            env['XDG_RUNTIME_DIR'] = f"/run/user/{os.getuid()}"
+        if os.geteuid() == 0:
+            list_cmd = ['runuser', '-u', 'vipxpert', '--', 'env', 'XDG_RUNTIME_DIR=/run/user/1000', 'pactl', 'list', 'sink-inputs']
+        else:
+            if 'XDG_RUNTIME_DIR' not in env:
+                env['XDG_RUNTIME_DIR'] = f"/run/user/{os.getuid()}"
+            list_cmd = ['pactl', 'list', 'sink-inputs']
             
         try:
-            # Safely extract the exact Sink Input ID (e.g., "607") of the Bluetooth stream
-            bash_cmd = "pactl list sink-inputs | grep -e 'Sink Input #' -e 'bluez_input' | grep -B1 'bluez_input' | head -n 1 | awk '{print $3}' | tr -d '#'"
-            proc = await asyncio.create_subprocess_shell(
-                bash_cmd,
+            proc = await asyncio.create_subprocess_exec(
+                *list_cmd,
                 env=env,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL
             )
             stdout, _ = await proc.communicate()
-            stream_id = stdout.decode().strip()
+            stream_id = ""
+            for blk in stdout.decode(errors="ignore").split("Sink Input #")[1:]:
+                if "bluez_input" in blk:
+                    stream_id = blk.split("\n", 1)[0].strip()
+                    break
             
             if stream_id:
                 # Use set-sink-input-volume to duck the app-level stream!
                 val = "0%" if mute else "100%"
-                await asyncio.create_subprocess_shell(
-                    f"pactl set-sink-input-volume {stream_id} {val}",
+                if os.geteuid() == 0:
+                    vol_cmd = ['runuser', '-u', 'vipxpert', '--', 'env', 'XDG_RUNTIME_DIR=/run/user/1000', 'pactl', 'set-sink-input-volume', stream_id, val]
+                else:
+                    vol_cmd = ['pactl', 'set-sink-input-volume', stream_id, val]
+                p2 = await asyncio.create_subprocess_exec(
+                    *vol_cmd,
                     env=env,
                     stdout=asyncio.subprocess.DEVNULL,
                     stderr=asyncio.subprocess.DEVNULL
                 )
+                await p2.communicate()
         except Exception:
             pass
 
