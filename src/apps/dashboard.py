@@ -18,6 +18,7 @@ class DashboardApp(BaseApp):
         self.ram_usage = "N/A"
         self.ip4_address = "Loading..."
         self.ip6_address = None
+        self.zt_ip_address = None
 
     async def on_start(self):
         self.scroll_offset = 0
@@ -28,9 +29,9 @@ class DashboardApp(BaseApp):
 
     async def on_live_refresh(self):
         """Universal DRY screen-awake network refresh driven by UIManager (immediate on wake, zero work while asleep)."""
-        prev = (self.ip4_address, self.ip6_address)
+        prev = (self.ip4_address, self.ip6_address, getattr(self, 'zt_ip_address', None))
         self._refresh_network()
-        if (self.ip4_address, self.ip6_address) != prev:
+        if (self.ip4_address, self.ip6_address, getattr(self, 'zt_ip_address', None)) != prev:
             self.ui.request_render()
 
     async def on_stop(self):
@@ -85,13 +86,35 @@ class DashboardApp(BaseApp):
             await self.ui.switch_app('app_selector')
 
     def _refresh_network(self):
-        """Native IPv4/IPv6 fetch without spawning kernel subprocesses (0 kernel forks)."""
+        """Native IPv4/IPv6/ZeroTier fetch without spawning kernel subprocesses (0 kernel forks)."""
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 s.connect(("10.255.255.255", 1))
                 self.ip4_address = s.getsockname()[0]
         except Exception:
             self.ip4_address = "Offline"
+
+        # ZeroTier IPv4 via native SIOCGIFCONF ioctl (0 kernel forks, <1ms)
+        self.zt_ip_address = None
+        try:
+            import fcntl
+            import struct
+            import array
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                buf = array.array('B', b'\0' * 4096)
+                out_bytes = struct.unpack('iL', fcntl.ioctl(
+                    s.fileno(),
+                    0x8912,  # SIOCGIFCONF
+                    struct.pack('iL', 4096, buf.buffer_info()[0])
+                ))[0]
+                raw = buf.tobytes()
+                for i in range(0, out_bytes, 40):
+                    ifname = raw[i:i+16].split(b'\0', 1)[0].decode('utf-8', errors='ignore')
+                    if ifname.startswith('zt'):
+                        self.zt_ip_address = socket.inet_ntoa(raw[i+20:i+24])
+                        break
+        except Exception:
+            self.zt_ip_address = None
 
         try:
             self.ip6_address = None
@@ -225,13 +248,17 @@ class DashboardApp(BaseApp):
         if getattr(self, 'ram_usage', 'N/A') != 'N/A':
             full_body.append(("RAM: ", f"{self.ram_usage}", ""))
         
-        # Display IPv4 and IPv6 in two separate scrollable rows
+        # Display IPv4, IPv6, and ZeroTier IP in separate scrollable rows
         display_ip4 = scroll_text(self.ip4_address, max_chars=12)
         full_body.append(("IP4: ", display_ip4, ""))
         
         if getattr(self, 'ip6_address', None):
             display_ip6 = scroll_text(self.ip6_address, max_chars=12)
             full_body.append(("IP6: ", display_ip6, ""))
+
+        if getattr(self, 'zt_ip_address', None):
+            display_zt = scroll_text(self.zt_ip_address, max_chars=12)
+            full_body.append(("ZT: ", display_zt, ""))
             
         if self.ui._is_i2s_effectively_active():
             if getattr(self.ui, 'i2s_manually_killed', False):
