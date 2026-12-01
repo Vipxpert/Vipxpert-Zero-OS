@@ -90,9 +90,15 @@ class LocalAudioDaemon:
                         data = event.get('data')
                         
                         if name == 'idle-active':
+                            prev_st = self.state.get('status')
                             self.state['status'] = 'stopped' if data else 'playing'
+                            if not data and prev_st != 'playing' and hasattr(self.ui, 'trigger_volume_sync'):
+                                self.ui.trigger_volume_sync(delay=0.15, settle_follow_up=True)
                         elif name == 'pause' and self.state['status'] != 'stopped':
+                            prev_st = self.state.get('status')
                             self.state['status'] = 'paused' if data else 'playing'
+                            if not data and prev_st != 'playing' and hasattr(self.ui, 'trigger_volume_sync'):
+                                self.ui.trigger_volume_sync(delay=0.15, settle_follow_up=True)
                         elif name == 'media-title':
                             self.state['title'] = str(data) if data else 'No Media'
                         elif name == 'time-pos':
@@ -105,7 +111,12 @@ class LocalAudioDaemon:
                         elif name == 'playlist-pos':
                             self.state['playlist-pos'] = int(data) if data is not None else 0
                         elif name == 'path':
-                            self.state['path'] = str(data) if data else ''
+                            new_p = str(data) if data else ''
+                            old_p = self.state.get('path', '')
+                            self.state['path'] = new_p
+                            # Comment (invariant): MPV (--ao=pulse) allocates a fresh PipeWire stream node at 100% when track sample-rate/codec changes on Next/Prev; trigger a forced 2-pass volume sync on every new track path.
+                            if new_p and new_p != old_p and hasattr(self.ui, 'trigger_volume_sync'):
+                                self.ui.trigger_volume_sync(delay=0.15, settle_follow_up=True)
                         elif name == 'metadata' and isinstance(data, dict):
                             self.state['artist'] = data.get('artist', data.get('ARTIST', ''))
                 except Exception:
@@ -281,8 +292,13 @@ class MediaArbiter:
                     await self.set_usb_dac_power(wake=False, manual=False)
 
     async def _set_bt_mute(self, mute: bool):
-        """Finds the active Bluetooth sink-input stream and ducks its volume to 0% to prevent suspension."""
-        # Comment (invariant): vipxpert_os.service runs as root while PipeWire runs under user vipxpert (/run/user/1000); invoke pactl as vipxpert so BT crossover duck/unmute actually reaches PipeWire.
+        """Ducks inactive Bluetooth sink-input to 0% without suspension, or restores exact DB exclusive/standard volume via UIManager."""
+        # Comment (invariant): Never unmute bluez_input with a hardcoded '100%' pactl call (clobbers Mode 1 150% exclusive_volume on play/next-song edges); delegate unmuting strictly to UIManager.sync_exclusive_volumes(force=True).
+        if not mute:
+            await self.ui_manager.sync_exclusive_volumes(force=True)
+            return
+
+        # Comment (invariant): vipxpert_os.service runs as root while PipeWire runs under user vipxpert (/run/user/1000); invoke pactl as vipxpert so BT crossover ducking actually reaches PipeWire.
         env = os.environ.copy()
         if os.geteuid() == 0:
             list_cmd = ['runuser', '-u', 'vipxpert', '--', 'env', 'XDG_RUNTIME_DIR=/run/user/1000', 'pactl', 'list', 'sink-inputs']
@@ -306,12 +322,10 @@ class MediaArbiter:
                     break
             
             if stream_id:
-                # Use set-sink-input-volume to duck the app-level stream!
-                val = "0%" if mute else "100%"
                 if os.geteuid() == 0:
-                    vol_cmd = ['runuser', '-u', 'vipxpert', '--', 'env', 'XDG_RUNTIME_DIR=/run/user/1000', 'pactl', 'set-sink-input-volume', stream_id, val]
+                    vol_cmd = ['runuser', '-u', 'vipxpert', '--', 'env', 'XDG_RUNTIME_DIR=/run/user/1000', 'pactl', 'set-sink-input-volume', stream_id, '0%']
                 else:
-                    vol_cmd = ['pactl', 'set-sink-input-volume', stream_id, val]
+                    vol_cmd = ['pactl', 'set-sink-input-volume', stream_id, '0%']
                 p2 = await asyncio.create_subprocess_exec(
                     *vol_cmd,
                     env=env,
@@ -319,6 +333,8 @@ class MediaArbiter:
                     stderr=asyncio.subprocess.DEVNULL
                 )
                 await p2.communicate()
+            if getattr(self.ui_manager, 'bt_stream_id', None):
+                self.ui_manager.last_synced_volumes.pop(self.ui_manager.bt_stream_id, None)
         except Exception:
             pass
 
@@ -329,7 +345,9 @@ class MediaArbiter:
         
     # Stage: USB Audio Source Probe & Loopback Crossover (Routes USB audio input and enforces Last-Active Takeover)
     async def _set_usb_mute(self, mute: bool):
-        val = "0%" if mute else "100%"
+        if not mute:
+            await self.ui_manager.sync_exclusive_volumes(force=True)
+            return
         cmd = (
             "sudo -u vipxpert XDG_RUNTIME_DIR=/run/user/1000 python3 - << 'EOF'\n"
             "import subprocess\n"
@@ -337,10 +355,13 @@ class MediaArbiter:
             "for block in out.split('Sink Input #')[1:]:\n"
             "    if 'vip_usb_out' in block:\n"
             "        si_id = block.splitlines()[0].strip()\n"
-            f"        subprocess.run(['pactl', 'set-sink-input-volume', si_id, '{val}'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+            "        subprocess.run(['pactl', 'set-sink-input-volume', si_id, '0%'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
             "EOF"
         )
-        await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        p = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+        await p.communicate()
+        if getattr(self.ui_manager, 'usb_stream_id', None):
+            self.ui_manager.last_synced_volumes.pop(self.ui_manager.usb_stream_id, None)
 
     async def _discover_usb_capture_node(self) -> str:
         """Finds any PipeWire USB audio capture node (alsa_input.usb-*) attached via the USB-C Host hub."""
@@ -519,18 +540,21 @@ class MediaArbiter:
             await self._set_usb_mute(not usb_always_on)
             await self.local_audio.send_command(['set_property', 'mute', False])
             await self.local_audio.send_command(['set_property', 'pause', False])
+            self.ui_manager.trigger_volume_sync(delay=0.15, settle_follow_up=True)
         elif source == 'BT':
             self._usb_forced_active = False
             self._usb_plug_latched = False
             await self.local_audio.send_command(['set_property', 'pause', True])
             await self._set_usb_mute(not usb_always_on)
-            # Give PipeWire a fraction of a second to build the dynamic node before trying to unmute it!
-            await asyncio.sleep(0.5)
+            # Give PipeWire a fraction of a second to build the dynamic node before syncing its target volume!
+            await asyncio.sleep(0.35)
             await self._set_bt_mute(False)
+            self.ui_manager.trigger_volume_sync(delay=0.35, settle_follow_up=False)
         elif source == 'USB':
             await self.local_audio.send_command(['set_property', 'pause', True])
             await self._set_bt_mute(True)
             await self._set_usb_mute(False)
+            self.ui_manager.trigger_volume_sync(delay=0.20, settle_follow_up=True)
 
     async def _monitor_loop(self):
         """Monitors signals, enforces Last-Active Takeover across BT/LOCAL/USB, and handles physical tape rewinds."""

@@ -161,12 +161,16 @@ class BluetoothDaemon:
     def _parse_media_properties(self, props):
         """Extracts and safely caches BlueZ media dictionary payloads without leaking stale Artist/Position."""
         now_t = time.time()
+        prev_st = self.media_state.get('status')
+        resumed_playing = False
+        track_changed = False
         if 'Status' in props:
             new_st = str(props['Status'].value).lower()
-            if self.media_state.get('status') == 'playing' and new_st != 'playing' and 'Position' not in props:
+            if prev_st == 'playing' and new_st != 'playing' and 'Position' not in props:
                 self.media_state['position'] = float(self.media_state.get('position', 0.0)) + max(0.0, now_t - float(self.media_state.get('updated_at', now_t)))
             self.media_state['status'] = new_st
             self.media_state['updated_at'] = now_t
+            resumed_playing = (new_st == 'playing' and prev_st != 'playing')
 
         if 'Position' in props:
             self.media_state['position'] = float(props['Position'].value) / 1000.0
@@ -181,6 +185,7 @@ class BluetoothDaemon:
                 if new_title:
                     self.media_state['title'] = new_title
                     if new_title != old_title:
+                        track_changed = True
                         # Comment (invariant): Clear previous track's duration when title changes so a missing AVRCP Duration field on the new track never clamps position at the prior shorter song's duration.
                         if 'Duration' not in track_info:
                             self.media_state['duration'] = 0.0
@@ -214,6 +219,9 @@ class BluetoothDaemon:
                 except Exception:
                     self.media_state['duration'] = 0.0
             
+        if (track_changed or resumed_playing) and hasattr(self.ui, 'trigger_volume_sync'):
+            self.ui.trigger_volume_sync(delay=0.20, settle_follow_up=True)
+
         # Fire codec check only on Status/Track changes (or if codec is still uncached),
         # avoiding 10-15s pw-dump subprocess forks on routine AVRCP Position ticks
         if 'Status' in props or 'Track' in props or self.media_state.get('codec') in (None, 'Unknown'):
@@ -283,16 +291,9 @@ class BluetoothDaemon:
                 if 'Volume' in msg.body[1]:
                     self.media_state['transport_path'] = msg.path
                     self.media_state['bt_volume'] = msg.body[1]['Volume'].value
-                    
-                    # Defender: If the phone attempts to change absolute volume, crush it and re-sync
-                    if getattr(self.ui, 'bt_stream_id', None):
-                        # Fire asynchronously with a tiny delay to ensure we run *after* WirePlumber
-                        async def _defend_volume():
-                            import asyncio
-                            await asyncio.sleep(0.5)
-                            await self.ui.sync_exclusive_volumes()
-                        asyncio.create_task(_defend_volume())
-                        
+                    # Defender: Override WirePlumber/AVRCP absolute volume overwrites even if bt_stream_id was not yet cached
+                    if hasattr(self.ui, 'trigger_volume_sync'):
+                        self.ui.trigger_volume_sync(delay=0.25, settle_follow_up=True)
                     self.ui.request_render()
                 if 'State' in msg.body[1]:
                     state_val = msg.body[1]['State'].value
@@ -305,21 +306,17 @@ class BluetoothDaemon:
                             self.media_state['position'] = float(self.media_state.get('position', 0.0)) + max(0.0, now_t - float(self.media_state.get('updated_at', now_t)))
                         self.media_state['status'] = 'playing'
                         self.media_state['updated_at'] = now_t
+                        # Comment (order): WirePlumber creates a fresh bluez_input node and applies restore-stream channelVolumes when MediaTransport1 enters 'active'; wipe stale bt_stream_id and run 2-pass volume sync here (not on pause).
+                        self.ui.bt_stream_id = None
+                        if hasattr(self.ui, 'trigger_volume_sync'):
+                            self.ui.trigger_volume_sync(delay=0.30, settle_follow_up=True)
+                        if getattr(self.ui, 'mic_feed_mode', 'mic') in ('music', 'mix') and hasattr(self.ui, 'trigger_transparency_sync'):
+                            self.ui.trigger_transparency_sync()
                         asyncio.create_task(self._update_pipewire_codec())
                     elif self.media_state.get('status') == 'playing':
                         self.media_state['position'] = float(self.media_state.get('position', 0.0)) + max(0.0, now_t - float(self.media_state.get('updated_at', now_t)))
                         self.media_state['updated_at'] = now_t
                         self.media_state['status'] = 'paused'
-                        
-                        # Give PipeWire 500ms to build the bluez_input/bluez_output nodes, then sync volumes
-                        async def _delayed_sync():
-                            import asyncio
-                            await asyncio.sleep(0.5)
-                            await self.ui.sync_exclusive_volumes()
-                            if getattr(self.ui, 'mic_feed_mode', 'mic') in ('music', 'mix') and hasattr(self.ui, 'trigger_transparency_sync'):
-                                self.ui.trigger_transparency_sync()
-                        asyncio.create_task(_delayed_sync())
-                        
                     self.ui.request_render()
                 
         elif msg.interface == 'org.freedesktop.DBus.ObjectManager' and msg.member == 'InterfacesAdded':
@@ -336,11 +333,9 @@ class BluetoothDaemon:
                     state_val = interfaces['org.bluez.MediaTransport1']['State'].value
                     self.media_state['transport_state'] = state_val
                     if state_val == 'active':
-                        async def _delayed_sync():
-                            import asyncio
-                            await asyncio.sleep(0.5)
-                            await self.ui.sync_exclusive_volumes()
-                        asyncio.create_task(_delayed_sync())
+                        self.ui.bt_stream_id = None
+                        if hasattr(self.ui, 'trigger_volume_sync'):
+                            self.ui.trigger_volume_sync(delay=0.35, settle_follow_up=True)
                 self.ui.request_render()
                 
         elif msg.interface == 'org.freedesktop.DBus.ObjectManager' and msg.member == 'InterfacesRemoved':
@@ -354,6 +349,9 @@ class BluetoothDaemon:
                 self.media_state['transport_path'] = None
                 self.media_state['transport_state'] = None
                 self.media_state['bt_volume'] = None
+                if getattr(self.ui, 'bt_stream_id', None):
+                    self.ui.last_synced_volumes.pop(self.ui.bt_stream_id, None)
+                    self.ui.bt_stream_id = None
                 if self.media_state.get('status') == 'playing':
                     self.media_state['status'] = 'paused'
                     self.media_state['updated_at'] = time.time()
@@ -366,12 +364,11 @@ class BluetoothDaemon:
         """
         import json
         
-        # High-frequency sniper loop: poll every 100ms for up to 1.5s max
         max_attempts = 15
         for attempt in range(max_attempts):
             try:
                 process = await asyncio.create_subprocess_shell(
-                    'XDG_RUNTIME_DIR=/run/user/1000 pw-dump',
+                    'runuser -u vipxpert -- env XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/pw-dump',
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.DEVNULL
                 )
@@ -383,11 +380,10 @@ class BluetoothDaemon:
                             props = node.get('info', {}).get('props', {})
                             if props.get('node.name', '').startswith('bluez_input'):
                                 node_id = str(node['id'])
-                                self.ui.bt_stream_id = node_id  # Cache the ID globally
-                                
+                                self.ui.bt_stream_id = node_id
                                 print(f"[BluetoothDaemon] Caught BlueZ stream {node_id} on attempt {attempt + 1}! Syncing volume baselines...", flush=True)
-                                await self.ui.sync_exclusive_volumes()
-                                return  # Sniped successfully, exit immediately!
+                                await self.ui.sync_exclusive_volumes(force=True)
+                                return
             except Exception as e:
                 print(f"[BluetoothDaemon] WARNING: Polling exception on attempt {attempt + 1}: {e}", flush=True)
                 
@@ -403,8 +399,7 @@ class BluetoothDaemon:
             return
             
         try:
-            # Use pw-dump instead of pw-cli, keeping the systemd environment fix
-            cmd = 'XDG_RUNTIME_DIR=/run/user/1000 pw-dump | grep "api.bluez5.codec" | head -n 1'
+            cmd = 'runuser -u vipxpert -- env XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/pw-dump | grep "api.bluez5.codec" | head -n 1'
             proc = await asyncio.create_subprocess_shell(
                 cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -691,11 +686,8 @@ class BluetoothDaemon:
                             self.media_state['transport_state'] = state_val
                             if state_val == 'active':
                                 asyncio.create_task(self._update_pipewire_codec())
-                                async def _delayed_sync():
-                                    import asyncio
-                                    await asyncio.sleep(0.5)
-                                    await self.ui.sync_exclusive_volumes()
-                                asyncio.create_task(_delayed_sync())
+                                if hasattr(self.ui, 'trigger_volume_sync'):
+                                    self.ui.trigger_volume_sync(delay=0.5, settle_follow_up=True)
             except Exception as e:
                 print(f"[Bluetooth Daemon] Boot-time media poll skipped: {e}")
             

@@ -66,10 +66,12 @@ class UIManager:
         # Stream ID Caches & Exclusive Audio State
         self.mpv_stream_id = None
         self.bt_stream_id = None
+        self.usb_stream_id = None
         self.i2s_sink_id = None
         self.i2s_source_id = None
         self._mic_sync_task = None
         self._dac_vol_sync_task = None
+        self._vol_sync_task = None
         self.last_synced_volumes = {}  # Caches volume to prevent wpctl terminal spam
         self.exclusive_audio = self.db.get_setting("exclusive_audio", "False") == "True"
         self.exclusive_volume_float = float(self.db.get_setting("exclusive_volume", "1.0"))
@@ -107,15 +109,18 @@ class UIManager:
         if self.pending_overlays and not self.active_overlay:
             self.active_overlay = self.pending_overlays.pop(0)
 
-    async def _ensure_stream_ids(self, force_i2s: bool = False):
-        """Lazy-loads PipeWire node IDs directly from the UI thread asynchronously (context-aware to prevent 15s pw-dump hiccups)."""
+    async def _ensure_stream_ids(self, force_i2s: bool = False, force_streams: bool = False):
+        """Lazy-loads PipeWire node IDs asynchronously; refreshes ephemeral MPV/BlueZ/USB stream IDs on track/transport transitions."""
         import json, asyncio, time
         now = time.monotonic()
         have_hw = bool(self.i2s_sink_id and self.i2s_source_id)
-        if not force_i2s and have_hw:
+        if not force_i2s and not force_streams and have_hw:
             bt_active = bool(
                 getattr(self, 'bt_daemon', None)
-                and self.bt_daemon.media_state.get('transport_state') == 'active'
+                and (
+                    self.bt_daemon.media_state.get('transport_state') == 'active'
+                    or self.bt_daemon.media_state.get('status') == 'playing'
+                )
             )
             mpv_active = bool(
                 getattr(self, 'media_arbiter', None)
@@ -140,22 +145,61 @@ class UIManager:
             if not stdout:
                 return
 
+            # Comment (invariant): pipewire-pulse (MPV --ao=pulse) and WirePlumber bluez_input allocate new node IDs across track/codec/format transitions; always select the highest active ID and purge last_synced_volumes when an ID rotates or disappears.
+            best_mpv = -1
+            best_bt = -1
+            best_usb = -1
             nodes = json.loads(stdout.decode('utf-8'))
             for node in nodes:
                 if node.get('type') == 'PipeWire:Interface:Node':
+                    nid = int(node.get('id', -1))
                     props = node.get('info', {}).get('props', {})
                     node_name = props.get('node.name', '')
+                    media_name = props.get('media.name', '')
                     media_class = props.get('media.class', '')
-                    if not self.mpv_stream_id and props.get('application.name') == 'mpv':
-                        self.mpv_stream_id = str(node['id'])
-                        print(f"[UIManager] Discovered MPV stream: {self.mpv_stream_id}")
-                    elif not self.bt_stream_id and node_name.startswith('bluez_input'):
-                        self.bt_stream_id = str(node['id'])
-                        print(f"[UIManager] Discovered BlueZ stream: {self.bt_stream_id}")
+                    app_name = props.get('application.name', '')
+                    app_bin = props.get('application.process.binary', '')
+                    if (
+                        ('mpv' in app_name.lower() or 'mpv' in app_bin.lower() or 'mpv' in node_name.lower() or 'mpv' in media_name.lower())
+                        and 'vip_feed_music' not in node_name.lower()
+                        and 'vip_feed_music' not in media_name.lower()
+                        and nid > best_mpv
+                    ):
+                        best_mpv = nid
+                    elif node_name.startswith('bluez_input') and nid > best_bt:
+                        best_bt = nid
+                    elif (node_name == 'vip_usb_out' or media_name == 'vip_usb_out') and nid > best_usb:
+                        best_usb = nid
                     elif node_name.startswith('alsa_output.platform-soc_ahub0') and media_class == 'Audio/Sink':
-                        self.i2s_sink_id = str(node['id'])
+                        self.i2s_sink_id = str(nid)
                     elif node_name.startswith('alsa_input.platform-soc_ahub0') and media_class == 'Audio/Source':
-                        self.i2s_source_id = str(node['id'])
+                        self.i2s_source_id = str(nid)
+
+            new_mpv = str(best_mpv) if best_mpv >= 0 else None
+            if new_mpv != self.mpv_stream_id:
+                if self.mpv_stream_id:
+                    self.last_synced_volumes.pop(self.mpv_stream_id, None)
+                if new_mpv:
+                    self.last_synced_volumes.pop(new_mpv, None)
+                    print(f"[UIManager] Discovered MPV stream: {new_mpv}", flush=True)
+                self.mpv_stream_id = new_mpv
+
+            new_bt = str(best_bt) if best_bt >= 0 else None
+            if new_bt != self.bt_stream_id:
+                if self.bt_stream_id:
+                    self.last_synced_volumes.pop(self.bt_stream_id, None)
+                if new_bt:
+                    self.last_synced_volumes.pop(new_bt, None)
+                    print(f"[UIManager] Discovered BlueZ stream: {new_bt}", flush=True)
+                self.bt_stream_id = new_bt
+
+            new_usb = str(best_usb) if best_usb >= 0 else None
+            if new_usb != self.usb_stream_id:
+                if self.usb_stream_id:
+                    self.last_synced_volumes.pop(self.usb_stream_id, None)
+                if new_usb:
+                    self.last_synced_volumes.pop(new_usb, None)
+                self.usb_stream_id = new_usb
         except Exception as e:
             print(f"[UIManager] WARNING: Stream ID hunt failed: {e}")
 
@@ -689,15 +733,15 @@ class UIManager:
                 kernel.enforce_ahub0_24bit_i2s()
             await self.sync_exclusive_volumes()
 
-    async def _set_wpctl_volume(self, target_id: str, vol_float: float, limit: str = "3.0"):
-        """Executes wpctl safely, skipping redundant sets, and hunting dead IDs on crash."""
+    async def _set_wpctl_volume(self, target_id: str, vol_float: float, limit: str = "3.0", force: bool = False):
+        """Executes wpctl safely, skipping redundant sets unless force=True, and hunting dead IDs on crash."""
         import asyncio
         if not target_id:
             return
 
-        # Prevent terminal spam and wasted CPU by skipping unchanged volumes
+        # Prevent terminal spam and wasted CPU during rapid slider ticks, while allowing force=True to crush external WirePlumber restore-stream resets
         cache_key = f"{target_id}"
-        if self.last_synced_volumes.get(cache_key) == vol_float:
+        if not force and self.last_synced_volumes.get(cache_key) == vol_float:
             return
 
         cmd = f"sudo -u vipxpert XDG_RUNTIME_DIR=/run/user/1000 wpctl set-volume -l {limit} {target_id} {vol_float}"
@@ -1002,12 +1046,34 @@ class UIManager:
         except Exception:
             return False
 
-    async def sync_exclusive_volumes(self):
+    def trigger_volume_sync(self, delay: float = 0.18, settle_follow_up: bool = True):
+        """Coalesces track-change, transport-active, and crossover bursts into a serialized 2-pass volume sync."""
+        import asyncio
+        if self._vol_sync_task and not self._vol_sync_task.done():
+            self._vol_sync_task.cancel()
+        self._vol_sync_task = asyncio.create_task(self._debounced_vol_sync(delay, settle_follow_up))
+
+    async def _debounced_vol_sync(self, delay: float, settle_follow_up: bool):
+        import asyncio
+        try:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            await self.sync_exclusive_volumes(force=True)
+            # Comment (order): WirePlumber restore-stream, AVRCP absolute-volume, and cold-start MPV pulse stream creation can land 200-1100ms after trigger; run follow-up forced passes to lock saved DB volume deterministically.
+            if settle_follow_up:
+                await asyncio.sleep(0.45)
+                await self.sync_exclusive_volumes(force=True)
+                await asyncio.sleep(0.75)
+                await self.sync_exclusive_volumes(force=True)
+        except asyncio.CancelledError:
+            pass
+
+    async def sync_exclusive_volumes(self, force: bool = False):
         """Applies stream math (Mode 1), sink math (Mode 2), or baseline locks (Mode 0) without waking a manually killed I2S DAC."""
         import asyncio
 
-        # Auto-heal any dead IDs before calculating math
-        await self._ensure_stream_ids()
+        # Auto-heal dead IDs (and refresh rotated track/transport IDs when force=True) before calculating math
+        await self._ensure_stream_ids(force_streams=force)
 
         # Safely read pure state directly from the Database to prevent reboot desyncs
         raw_mode = self.db.get_setting("exclusive_audio", "0")
@@ -1017,44 +1083,47 @@ class UIManager:
 
         MPV_BASE = 1.0
         BT_BASE = 1.0
+        USB_BASE = 1.0
         ui_float = float(self.db.get_setting("exclusive_volume", "1.0"))
 
+        arb = getattr(self, 'media_arbiter', None)
+        arb_src = str(getattr(arb, 'active_source', 'NONE')).upper() if arb else 'NONE'
+        usb_always_on = (self.db.get_setting("usb_audio_mode", "auto") == "on")
+
         if mode == 1:
-            # Mode 1 (Stream Scale): Master locked to 1.0, penalties on individual streams
-            await self._set_wpctl_volume("@DEFAULT_AUDIO_SINK@", 1.0, limit="3.0")
+            # Mode 1 (Stream Scale): Master locked to 1.0, saved scale applied to active playback streams
+            await self._set_wpctl_volume("@DEFAULT_AUDIO_SINK@", 1.0, limit="3.0", force=force)
             mpv_vol = ui_float * MPV_BASE
             bt_vol = ui_float * BT_BASE
+            usb_vol = ui_float * USB_BASE
 
         elif mode == 2:
-            # Mode 2 (Sink Scale): Streams wide open (1.0), calculate penalty on the Master Sink dynamically
+            # Mode 2 (Sink Scale): Streams wide open (1.0), calculate scale on the Master Sink dynamically
             mpv_vol = 1.0
             bt_vol = 1.0
+            usb_vol = 1.0
 
-            # Dynamically determine the active source to scale the Master Sink appropriately
-            active_source = "bluetooth" # Default assumption
+            active_source = "local" if arb_src == "LOCAL" else "bluetooth"
             try:
-                if hasattr(self, 'media_arbiter') and self.media_arbiter:
-                    arb_src = str(getattr(self.media_arbiter, 'active_source', '')).lower()
-                    if arb_src == "local":
+                if active_source != "local" and arb:
+                    now_playing = arb.get_now_playing()
+                    if now_playing and str(now_playing.get('source', '')).lower() == 'local':
                         active_source = "local"
-                    else:
-                        now_playing = self.media_arbiter.get_now_playing()
-                        if now_playing and str(now_playing.get('source', '')).lower() == 'local':
-                            active_source = "local"
             except Exception:
                 pass
 
             sink_target = (ui_float * MPV_BASE) if active_source == "local" else (ui_float * BT_BASE)
-            await self._set_wpctl_volume("@DEFAULT_AUDIO_SINK@", sink_target, limit="3.0")
+            await self._set_wpctl_volume("@DEFAULT_AUDIO_SINK@", sink_target, limit="3.0", force=force)
 
         else:
             # Mode 0 (Standard): Master Sink controlled manually by UI, streams locked to pure baselines
             mpv_vol = MPV_BASE
             bt_vol = BT_BASE
+            usb_vol = USB_BASE
 
             # Restore standard Master Sink volume from DB so we don't get blasted by leftover Mode 2 math
             std_vol = float(self.db.get_setting("standard_volume", "1.0"))
-            await self._set_wpctl_volume("@DEFAULT_AUDIO_SINK@", std_vol, limit="2.0")
+            await self._set_wpctl_volume("@DEFAULT_AUDIO_SINK@", std_vol, limit="2.0", force=force)
 
         # Apply optional Music Ducking when Transparency Mode is active in this session
         if getattr(self, 'transparency_enabled', False):
@@ -1063,12 +1132,21 @@ class UIManager:
             duck_mult = duck_map.get(duck_mode, 1.0)
             mpv_vol = round(mpv_vol * duck_mult, 4)
             bt_vol = round(bt_vol * duck_mult, 4)
+            usb_vol = round(usb_vol * duck_mult, 4)
+
+        # Comment (invariant): Preserve MediaArbiter Last-Active Takeover ducking inside the single volume authority so syncing volumes never unmutes a ducked background BT/USB stream and unmuting never clobbers 150% down to 100%.
+        if arb_src in ("LOCAL", "USB"):
+            bt_vol = 0.0
+        if arb_src != "USB" and not usb_always_on:
+            usb_vol = 0.0
 
         # Apply ceiling math to active streams via cached IDs without decimal truncation
         if self.mpv_stream_id:
-            await self._set_wpctl_volume(self.mpv_stream_id, mpv_vol, limit="3.0")
+            await self._set_wpctl_volume(self.mpv_stream_id, mpv_vol, limit="3.0", force=force)
         if self.bt_stream_id:
-            await self._set_wpctl_volume(self.bt_stream_id, bt_vol, limit="3.0")
+            await self._set_wpctl_volume(self.bt_stream_id, bt_vol, limit="3.0", force=force)
+        if self.usb_stream_id:
+            await self._set_wpctl_volume(self.usb_stream_id, usb_vol, limit="3.0", force=force)
 
     async def adjust_pi_volume(self, delta: int):
         """Tracks volume globally, routing commands to streams or sinks depending on the 3-way Exclusive Mode state."""
@@ -1091,6 +1169,8 @@ class UIManager:
                 # Store the exact binary float mathematically derived from the step
                 exact_float = self.exclusive_volume_step / 128.0
                 self.db.set_setting("exclusive_volume", str(exact_float))
+                await self.sync_exclusive_volumes()
+            else:
                 await self.sync_exclusive_volumes()
 
             # Calculate live float strictly from the grid step for visual accuracy
