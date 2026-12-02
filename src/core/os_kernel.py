@@ -964,9 +964,12 @@ class OSKernel:
                     for te in os.listdir(f"/proc/{p_int}/task"):
                         if te.isdigit() and int(te) != oled_pid:
                             try:
-                                cur_aff = os.sched_getaffinity(int(te))
+                                tid_i = int(te)
+                                cur_aff = os.sched_getaffinity(tid_i)
                                 if 1 in cur_aff and cur_aff != {1}:
-                                    os.sched_setaffinity(int(te), target_cpus)
+                                    os.sched_setaffinity(tid_i, target_cpus)
+                                if p_int == my_pid and os.getpriority(os.PRIO_PROCESS, tid_i) > -10:
+                                    os.setpriority(os.PRIO_PROCESS, tid_i, -10)
                             except Exception:
                                 pass
                 except Exception:
@@ -977,6 +980,11 @@ class OSKernel:
     async def run(self):
         self.is_running = True
         print("VipXpert Minimal OS starting...")
+        try:
+            if os.getpriority(os.PRIO_PROCESS, 0) > -10:
+                os.setpriority(os.PRIO_PROCESS, 0, -10)
+        except Exception:
+            pass
         self.keypad.setup()
         
         # Apply initial OS brightness and display inversion settings to hardware
@@ -1170,7 +1178,7 @@ class OSKernel:
                 except Exception:
                     wlan_up = False
 
-                # Comment (invariant): Never pin sshd/.vscode-server/copilot to Core 3! Core 3 runs PipeWire's SCHED_FIFO 88 data-loop.0 + I2S DMA IRQs, and 80% CPU bursts from VSCode/SSH on Core 3 caused Bluetooth A2DP audio hiccups (P-500). Confine dev/SSH background trees strictly to Core 0, and always shield isolated Core 1 (OLED_Compositor) from late-spawned workers (llama-server, Vosk STT, parec, pw-loopback) onto Cores {0,2} (PR-1631).
+                # Comment (invariant): Never pin sshd/.vscode-server/copilot to Core 3! Core 3 runs PipeWire's SCHED_FIFO 88 data-loop.0 + I2S DMA IRQs, and 80% CPU bursts from VSCode/SSH on Core 3 caused Bluetooth A2DP audio hiccups (P-500). Confine dev/SSH background trees strictly to Core 0, and always shield isolated Core 1 (OLED_Compositor) from late-spawned workers (llama-server, Vosk STT, parec, pw-loopback) onto Cores {0,2} (PR-1631), keeping MainThread + viz_dsp on parallel {0,2} at nice -10 above nice +10 background AI/STT workers (never cram >100% combined load onto single Core {2}, CR-1670).
                 import os as _os
                 if (_os.cpu_count() or 1) >= 4:
                     _my_pid_s = str(_os.getpid())
@@ -1182,20 +1190,44 @@ class OSKernel:
                         try:
                             if _pid_s == _my_pid_s:
                                 for _tid_s in _os.listdir(f"/proc/{_pid_s}/task"):
-                                    if _tid_s.isdigit() and _os.sched_getaffinity(int(_tid_s)) != {0, 2}:
-                                        _os.sched_setaffinity(int(_tid_s), {0, 2})
+                                    if _tid_s.isdigit():
+                                        _tid = int(_tid_s)
+                                        if _os.sched_getaffinity(_tid) != {0, 2}:
+                                            _os.sched_setaffinity(_tid, {0, 2})
+                                        try:
+                                            if os.getpriority(os.PRIO_PROCESS, _tid) > -10:
+                                                os.setpriority(os.PRIO_PROCESS, _tid, -10)
+                                        except Exception:
+                                            pass
                                 continue
                             with open(f"/proc/{_pid_s}/cmdline", "rb") as _cf:
                                 _cmd = _cf.read().decode("utf-8", errors="ignore")
                             if not _cmd:
                                 continue
-                            if any(_k in _cmd for _k in ("llama-server", "vosk", "parec", "pw-loopback", "piper")):
+                            if "viz_dsp" in _cmd or ("parec" in _cmd and "48000" in _cmd):
+                                _tdir = f"/proc/{_pid_s}/task"
+                                for _tid_s in (_os.listdir(_tdir) if _os.path.isdir(_tdir) else (_pid_s,)):
+                                    if _tid_s.isdigit():
+                                        _tid = int(_tid_s)
+                                        if _os.sched_getaffinity(_tid) != {0, 2}:
+                                            _os.sched_setaffinity(_tid, {0, 2})
+                                        try:
+                                            if os.getpriority(os.PRIO_PROCESS, _tid) > -10:
+                                                os.setpriority(os.PRIO_PROCESS, _tid, -10)
+                                        except Exception:
+                                            pass
+                            elif any(_k in _cmd for _k in ("llama-server", "vosk", "parec", "pw-loopback", "piper")):
                                 _tdir = f"/proc/{_pid_s}/task"
                                 for _tid_s in (_os.listdir(_tdir) if _os.path.isdir(_tdir) else (_pid_s,)):
                                     if _tid_s.isdigit():
                                         _tid = int(_tid_s)
                                         if 1 in _os.sched_getaffinity(_tid):
                                             _os.sched_setaffinity(_tid, {0, 2})
+                                        try:
+                                            if os.getpriority(os.PRIO_PROCESS, _tid) < 10:
+                                                os.setpriority(os.PRIO_PROCESS, _tid, 10)
+                                        except Exception:
+                                            pass
                         except Exception:
                             pass
 

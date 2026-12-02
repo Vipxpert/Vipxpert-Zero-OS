@@ -229,24 +229,25 @@ class LockScreenApp(BaseApp):
         # Active Scene Resolver (Evaluates standalone preview, conditional plugin overrides, and slot DB mappings)
         if self.standalone_scene:
             return self.standalone_scene
-        if not self.manual_override and self.active_slot in ("music", "amb_music"):
-            auto_sc = SceneManager.resolve_auto_scene(self)
-            if auto_sc:
-                return auto_sc
         now_s = time.monotonic()
-        if now_s - getattr(self, "_sc_id_ts", 0.0) < 0.25 and getattr(self, "_sc_id_slot", None) == self.active_slot:
+        sc_key = (self.active_slot, self.manual_override, getattr(self, "_mv_suppressed", False))
+        if now_s - getattr(self, "_sc_id_ts", 0.0) < 0.25 and getattr(self, "_sc_id_slot", None) == sc_key:
             return self._sc_id_val
-        slot_defaults = {
-            "clock":       ("lock_slot_clock_scene",     "clock_digital"),
-            "music":       ("lock_slot_music_scene",     "music_split"),
-            "ambient":     ("lock_slot_ambient_scene",   "ambient_hud"),
-            "amb_music":   ("lock_slot_amb_music_scene", "amb_music_hybrid"),
-            "screensaver": ("lock_slot_saver_scene",     "ambient_cube3d"),
-        }
-        key, dflt = slot_defaults.get(self.active_slot, ("lock_slot_clock_scene", "clock_digital"))
-        val = self.ui.db.get_setting(key, dflt)
+        val = None
+        if not self.manual_override and self.active_slot in ("music", "amb_music"):
+            val = SceneManager.resolve_auto_scene(self)
+        if not val:
+            slot_defaults = {
+                "clock":       ("lock_slot_clock_scene",     "clock_digital"),
+                "music":       ("lock_slot_music_scene",     "music_split"),
+                "ambient":     ("lock_slot_ambient_scene",   "ambient_hud"),
+                "amb_music":   ("lock_slot_amb_music_scene", "amb_music_hybrid"),
+                "screensaver": ("lock_slot_saver_scene",     "ambient_cube3d"),
+            }
+            key, dflt = slot_defaults.get(self.active_slot, ("lock_slot_clock_scene", "clock_digital"))
+            val = self.ui.db.get_setting(key, dflt)
         self._sc_id_ts = now_s
-        self._sc_id_slot = self.active_slot
+        self._sc_id_slot = sc_key
         self._sc_id_val = val
         return val
 
@@ -977,6 +978,7 @@ finally:
         use_ext344 = os.path.isfile(native_bin) and os.access(native_bin, os.X_OK)
         if use_ext344:
             cmd = [
+                "nice", "-n", "-10",
                 "taskset", "-c", dsp_cores,
                 "runuser", "-u", "vipxpert", "--", "env", "XDG_RUNTIME_DIR=/run/user/1000",
                 native_bin, viz_mode, curve_mode, amb_on, stream_idx, "ext344", tb_mode
@@ -1902,8 +1904,17 @@ finally:
         """Draws crisp right-aligned small text ending cleanly at right_x so right-column HUD items align vertically."""
         if not text_s:
             return
-        font = self.display.font_small
-        tw = int(round(font.getlength(text_s))) if hasattr(font, "getlength") else len(text_s) * 6
+        w_cache = getattr(self.display, "_text_w_cache", None)
+        if w_cache is None:
+            w_cache = {}
+            self.display._text_w_cache = w_cache
+        tw = w_cache.get(text_s)
+        if tw is None:
+            font = self.display.font_small
+            tw = int(round(font.getlength(text_s))) if hasattr(font, "getlength") else len(text_s) * 6
+            if len(w_cache) > 128:
+                w_cache.clear()
+            w_cache[text_s] = tw
         tx = max(0, right_x - tw)
         self.display.draw_text(tx, y, text_s)
 
@@ -1991,14 +2002,6 @@ finally:
         """
         sc_id = self._get_active_scene_id()
         show_live = (active or sc_id in ("ambient_hud", "amb_music_hybrid")) and self._viz_running
-        ph, _ = self.advance_scene_phase(f"viz_sine_wave_{phase_tag}", ref_fps=30.0)
-        bins20 = list(bins_src if bins_src is not None else getattr(self, "viz_fast_m", self.viz_bins))
-        if len(bins20) < 20:
-            bins20 = [0.0] * 20
-        w_raw = list(wave_src if wave_src is not None else getattr(self, "viz_wave", [0.0] * 120))
-        pts120 = [(float(p[1]) if isinstance(p, tuple) else float(p)) for p in w_raw]
-        if len(pts120) < 120:
-            pts120 = [0.0] * 120
         bar_style = self._get_effective_bar_style(sc_id)
         scope_algo = self.ui.db.get_setting("lock_viz_scope_algo", "triggered_pcm")
 
@@ -2006,70 +2009,107 @@ finally:
         mid_y = (y_top + y_bot) * 0.5
         half_h = max(3.0, (y_bot - y_top) * 0.48)
         w_cols = max(12, int(x2) - int(x1))
-        pk_all = max(bins20) if show_live else 0.0
-        w_span = (max(pts120) - min(pts120)) if show_live else 0.0
-        if show_live or pk_all > 0.02 or w_span > 0.04:
-            self.display.has_active_marquee = True
 
         if scope_algo == "triggered_pcm":
-            mid_yi = int(round(mid_y))
+            w_raw = wave_src if wave_src is not None else getattr(self, "viz_wave", None)
+            if w_raw and len(w_raw) >= 120:
+                pts120 = [float(p[1]) for p in w_raw] if isinstance(w_raw[0], tuple) else w_raw
+            else:
+                pts120 = [0.0] * 120
+            w_span = (max(pts120) - min(pts120)) if show_live else 0.0
+            if show_live or w_span > 0.04:
+                self.display.has_active_marquee = True
+            mid_yi = int(mid_y + 0.5)
             if not hasattr(self, "_wave_disp_state"):
                 self._wave_disp_state = {}
                 self._wave_disp_ts = {}
             if not show_live or w_span <= 0.02:
                 self._wave_disp_state[phase_tag] = [0.0] * 120
                 if bar_style == "led":
-                    for col_i in range(0, w_cols + 1, 2):
-                        self.display.draw.point((x1 + col_i, mid_yi), fill=1)
+                    self.display.draw.point([(x1 + col_i, mid_yi) for col_i in range(0, w_cols + 1, 2)], fill=1)
                 else:
                     self.display.draw.line((x1, mid_yi, x2, mid_yi), fill=1)
                 return
             # Asymmetric Analog Phosphor Interpolation: tau_attack = 3.2ms (~99% instant punch on outward crests -> ZERO
             # transient damping!) + tau_release = 8.5ms (silky 60..120FPS sub-frame glide between 46.9Hz DSP packets!):
-            now_w = time.monotonic()
-            dt_w = max(0.002, min(0.05, now_w - self._wave_disp_ts.get(phase_tag, now_w - 0.016)))
+            now_w = getattr(self.display, "_frame_now", None) or time.monotonic()
+            dt_w = now_w - self._wave_disp_ts.get(phase_tag, now_w - 0.016)
+            if dt_w < 0.002:
+                dt_w = 0.002
+            elif dt_w > 0.05:
+                dt_w = 0.05
             self._wave_disp_ts[phase_tag] = now_w
             a_atk = 1.0 - math.exp(-dt_w / 0.0032)
             a_rel = 1.0 - math.exp(-dt_w / 0.0085)
-            prev_disp = self._wave_disp_state.get(phase_tag)
-            if prev_disp is None or len(prev_disp) != 120:
-                disp120 = list(pts120)
-            else:
-                disp120 = [
-                    prev_disp[i] + (pts120[i] - prev_disp[i]) * (a_atk if abs(pts120[i]) > abs(prev_disp[i]) else a_rel)
-                    for i in range(120)
-                ]
-            self._wave_disp_state[phase_tag] = disp120
 
-            span_pts = float(min(119, w_cols))
+            span_pts = float(119 if w_cols >= 119 else w_cols)
             start_pt = (119.0 - span_pts) * 0.5
+            i_lo = max(0, int(start_pt))
+            i_hi = min(120, int(start_pt + span_pts) + 2)
+
+            disp120 = self._wave_disp_state.get(phase_tag)
+            if disp120 is None or len(disp120) != 120:
+                disp120 = list(pts120)
+                self._wave_disp_state[phase_tag] = disp120
+            else:
+                for i in range(i_lo, i_hi):
+                    pv = pts120[i]
+                    dv = disp120[i]
+                    ap = pv if pv >= 0.0 else -pv
+                    ad = dv if dv >= 0.0 else -dv
+                    disp120[i] = dv + (pv - dv) * (a_atk if ap > ad else a_rel)
+
+            inv_w = span_pts / float(w_cols)
+            draw_obj = self.display.draw
+            is_shaded = (bar_style == "shaded")
+            is_led = (bar_style == "led")
+            poly_pts = []
             prev_y = None
             for col_i in range(w_cols + 1):
-                pos = start_pt + (col_i / float(w_cols)) * span_pts
-                idx = min(118, max(0, int(pos)))
+                pos = start_pt + col_i * inv_w
+                idx = int(pos)
+                if idx < 0:
+                    idx = 0
+                elif idx > 118:
+                    idx = 118
                 frac = pos - idx
-                sig = disp120[idx] * (1.0 - frac) + disp120[idx + 1] * frac
+                d0 = disp120[idx]
+                sig = d0 + (disp120[idx + 1] - d0) * frac
                 px = x1 + col_i
-                y_cur = int(round(max(y_top, min(y_bot, mid_y - sig * half_h))))
-                if bar_style == "shaded" and (col_i & 1) == 0:
+                y_f = mid_y - sig * half_h
+                y_cur = y_top if y_f <= y_top else (y_bot if y_f >= y_bot else int(y_f + 0.5))
+                if is_shaded and (col_i & 1) == 0:
                     ya, yb = (y_cur, mid_yi) if y_cur <= mid_yi else (mid_yi, y_cur)
                     if yb - ya >= 2:
                         self.display.draw_shaded_rect(px, ya, min(x2, px + 1), yb, shade=0.50, phase_id=col_i)
-                if bar_style == "led":
+                if is_led:
                     if (col_i & 1) == 0:
-                        self.display.draw.point((px, y_cur), fill=1)
+                        poly_pts.append((px, y_cur))
                 else:
                     if prev_y is not None:
-                        if abs(y_cur - prev_y) <= 6:
-                            self.display.draw.line((px - 1, prev_y, px, y_cur), fill=1)
-                        else:
-                            ym = (prev_y + y_cur) // 2
-                            self.display.draw.line((px - 1, prev_y, px - 1, ym), fill=1)
-                            self.display.draw.line((px, ym, px, y_cur), fill=1)
-                    else:
-                        self.display.draw.point((px, y_cur), fill=1)
+                        dy = y_cur - prev_y
+                        if dy > 6 or dy < -6:
+                            ym = (prev_y + y_cur) >> 1
+                            poly_pts.append((px - 1, ym))
+                            poly_pts.append((px, ym))
+                    poly_pts.append((px, y_cur))
                 prev_y = y_cur
+            if is_led:
+                if poly_pts:
+                    draw_obj.point(poly_pts, fill=1)
+            elif len(poly_pts) >= 2:
+                draw_obj.line(poly_pts, fill=1)
+            elif poly_pts:
+                draw_obj.point(poly_pts[0], fill=1)
             return
+
+        ph, _ = self.advance_scene_phase(f"viz_sine_wave_{phase_tag}", ref_fps=30.0)
+        bins20 = bins_src if (bins_src is not None and len(bins_src) >= 20) else getattr(self, "viz_fast_m", self.viz_bins)
+        if not bins20 or len(bins20) < 20:
+            bins20 = [0.0] * 20
+        pk_all = max(bins20) if show_live else 0.0
+        if show_live or pk_all > 0.02:
+            self.display.has_active_marquee = True
 
         raw_vals = []
         scale = 1.0

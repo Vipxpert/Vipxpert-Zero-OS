@@ -97,46 +97,64 @@ class MusicVideoScene(ScenePlugin):
         return False
 
     def _find_matching_video(self, title: str, artist: str) -> Optional[str]:
-        # Searches bundle folder and /music for video matching song via rules or smart substring stem match
+        # Comment (optimization): _get_active_scene_id() runs on every visualizer frame; caching video lookup by (title, artist, match_mode) and the os.walk() index eliminates 48 SD-card directory walks/frame (~9.3ms/frame + 45-72ms ext4 stalls, PR-1682).
+        match_mode = self.ui.db.get_setting("mv_match_mode", "smart")
+        now_t = time.monotonic()
+        q_key = (title, artist, match_mode)
+        if getattr(self, "_mv_match_key", None) == q_key and (now_t - getattr(self, "_mv_match_ts", 0.0)) < 5.0:
+            return getattr(self, "_mv_match_val", None)
+
         exts = (".mp4", ".mkv", ".webm", ".avi", ".mov")
-        parent_dir = os.path.dirname(self.bundle_dir)
-        search_dirs = [self.bundle_dir, parent_dir, "/music", "/home/vipxpert/music", "/home/vipxpert/vipxpert_minimal_os/music"]
-        
+        all_videos = getattr(self, "_mv_all_videos_cache", None)
+        if all_videos is None or (now_t - getattr(self, "_mv_scan_ts", 0.0)) >= 10.0:
+            parent_dir = os.path.dirname(self.bundle_dir)
+            search_dirs = [self.bundle_dir, parent_dir, "/music", "/home/vipxpert/music", "/home/vipxpert/vipxpert_minimal_os/music"]
+            all_videos = []
+            for d in search_dirs:
+                if not os.path.isdir(d):
+                    continue
+                for root, _, files in os.walk(d):
+                    for f in files:
+                        if f.lower().endswith(exts):
+                            all_videos.append((f.lower(), os.path.join(root, f)))
+            self._mv_all_videos_cache = all_videos
+            self._mv_scan_ts = now_t
+
         norm_title = re.sub(r'[\(\[].*?[\)\]]', '', title).lower().strip()
         norm_artist = re.sub(r'[\(\[].*?[\)\]]', '', artist).lower().strip()
         full_query = f"{norm_artist} {norm_title}" if norm_artist else norm_title
 
         rules = self._get_rules().get("rules", [])
-        all_videos = []
-        for d in search_dirs:
-            if not os.path.isdir(d):
-                continue
-            for root, _, files in os.walk(d):
-                for f in files:
-                    if f.lower().endswith(exts):
-                        all_videos.append((f.lower(), os.path.join(root, f)))
-
+        matched = None
         # 1. Check custom JSON rules first
-        match_mode = self.ui.db.get_setting("mv_match_mode", "smart")
         for r in rules:
             pat = r.get("pattern", "")
             vname = r.get("video", "").lower()
             if pat and re.search(pat, full_query, re.IGNORECASE):
                 for fname, fpath in all_videos:
                     if vname in fname:
-                        return fpath
+                        matched = fpath
+                        break
+                if matched:
+                    break
 
         # 2. Smart Substring / Exact match against video filename stems
-        for fname, fpath in all_videos:
-            stem = os.path.splitext(fname)[0].replace("_", " ").replace("-", " ").strip()
-            if match_mode == "exact":
-                if stem == norm_title:
-                    return fpath
-            else:
-                # Smart substring match (e.g. video stem inside song title or vice versa)
-                if stem in norm_title or norm_title in stem or stem in full_query:
-                    return fpath
-        return None
+        if matched is None:
+            for fname, fpath in all_videos:
+                stem = os.path.splitext(fname)[0].replace("_", " ").replace("-", " ").strip()
+                if match_mode == "exact":
+                    if stem == norm_title:
+                        matched = fpath
+                        break
+                else:
+                    if stem in norm_title or norm_title in stem or stem in full_query:
+                        matched = fpath
+                        break
+
+        self._mv_match_key = q_key
+        self._mv_match_val = matched
+        self._mv_match_ts = now_t
+        return matched
 
     def handle_key(self, action: str, key: str) -> bool:
         # Key '0' manually clears cache and forces re-transcode

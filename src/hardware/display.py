@@ -512,17 +512,15 @@ class Display:
                         x0, x1 = m.start(), m.end() - 1
                         col = col_base + x0
                         ph2_bytes += (x1 - x0 + 1)
-                        if bus is not None and i2c_m is not None:
-                            tx_msgs.append(i2c_m(addr, bytes((0x00, 0xB0 + p, col & 0x0F, 0x10 | ((col >> 4) & 0x0F)))))
-                            tx_msgs.append(i2c_m(addr, b"\x40" + page_buf[x0 : x1 + 1]))
+                        if bus is not None:
+                            tx_msgs.append((bytes((0x00, 0xB0 + p, col & 0x0F, 0x10 | ((col >> 4) & 0x0F))), page_buf[x0 : x1 + 1]))
                         else:
                             self.device.command(0xB0 + p, col & 0x0F, 0x10 | ((col >> 4) & 0x0F))
                             self.device.data(list(page_buf[x0 : x1 + 1]))
                 else:
                     ph2_bytes += 128
-                    if bus is not None and i2c_m is not None:
-                        tx_msgs.append(i2c_m(addr, bytes((0x00, 0xB0 + p, col_base & 0x0F, 0x10))))
-                        tx_msgs.append(i2c_m(addr, b"\x40" + page_buf))
+                    if bus is not None:
+                        tx_msgs.append((bytes((0x00, 0xB0 + p, col_base & 0x0F, 0x10)), page_buf))
                     else:
                         self.device.command(0xB0 + p, col_base & 0x0F, 0x10)
                         self.device.data(list(page_buf))
@@ -552,62 +550,52 @@ class Display:
             self._last_ioctl0_t = t_ioctl0
             ccr_b = self._twi_mmap[0x14] if getattr(self, "_twi_mmap", None) is not None else -1
             if tx_msgs and bus is not None:
-                if is_fs_pwm:
-                    rdwr_pool = getattr(self, "_rdwr_pool", None)
-                    if rdwr_pool is None:
-                        import ctypes as _ct, fcntl as _fc
-                        from smbus2 import i2c_msg as _im
-                        from smbus2.smbus2 import i2c_rdwr_ioctl_data as _ird
-                        _msgs = (_im * 8)()
-                        _bufs = [_ct.create_string_buffer(130) for _ in range(8)]
-                        for _i in range(8):
-                            _msgs[_i].addr = addr
-                            _msgs[_i].flags = 0
-                            _msgs[_i].buf = _ct.cast(_bufs[_i], _ct.POINTER(_ct.c_char))
-                        _data = _ird(msgs=_msgs, nmsgs=0)
-                        rdwr_pool = (_fc.ioctl, _msgs, _bufs, _data)
-                        self._rdwr_pool = rdwr_pool
-                    _ioctl, _msgs, _bufs, _data = rdwr_pool
-                    _bfd = bus.fd
-                    for m_idx in range(0, len(tx_msgs), 4):
-                        chunk = tx_msgs[m_idx : m_idx + 4]
-                        _k = 0
-                        for _cb, _db in chunk:
-                            _bufs[_k][0:4] = _cb
-                            _msgs[_k].len = 4
-                            _dl = len(_db) + 1
-                            _bufs[_k + 1][0] = 0x40
-                            _bufs[_k + 1][1:_dl] = _db
-                            _msgs[_k + 1].len = _dl
-                            _k += 2
-                        _data.nmsgs = _k
-                        try:
-                            _ioctl(_bfd, 0x0707, _data)
-                        except OSError:
-                            if getattr(self, "_twi_mmap", None) is not None:
-                                self._twi_mmap[0x1C:0x20] = struct.pack("<I", 0x01)
-                                time.sleep(0.0005)
-                            self._write_twi0_ccr(0x28)
-                            time.sleep(0.0003)
-                            _ioctl(_bfd, 0x0707, _data)
-                            self._write_twi0_ccr(target_ccr)
-                else:
-                    for m_idx in range(0, len(tx_msgs), 4):
-                        chunk = tx_msgs[m_idx : m_idx + 4]
-                        try:
-                            bus.i2c_rdwr(*chunk)
-                        except OSError as io_err:
-                            if getattr(io_err, "errno", 0) in (6, 11, 121):
-                                time.sleep(0.0004)
-                                bus.i2c_rdwr(*chunk)
-                            else:
-                                raise
+                # Comment (optimization): Reuse pre-allocated 8-msg ctypes _rdwr_pool for both MV (4 pairs = 8 msgs) and UI/Viz (2 pairs = 4 msgs, N001) to eliminate per-frame smbus2.i2c_msg allocations at 117+ FPS on Core 1.
+                rdwr_pool = getattr(self, "_rdwr_pool", None)
+                if rdwr_pool is None:
+                    import ctypes as _ct, fcntl as _fc
+                    from smbus2 import i2c_msg as _im
+                    from smbus2.smbus2 import i2c_rdwr_ioctl_data as _ird
+                    _msgs = (_im * 8)()
+                    _bufs = [_ct.create_string_buffer(130) for _ in range(8)]
+                    for _i in range(8):
+                        _msgs[_i].addr = addr
+                        _msgs[_i].flags = 0
+                        _msgs[_i].buf = _ct.cast(_bufs[_i], _ct.POINTER(_ct.c_char))
+                    _data = _ird(msgs=_msgs, nmsgs=0)
+                    rdwr_pool = (_fc.ioctl, _msgs, _bufs, _data)
+                    self._rdwr_pool = rdwr_pool
+                _ioctl, _msgs, _bufs, _data = rdwr_pool
+                _bfd = bus.fd
+                _pair_step = 4 if is_fs_pwm else 2
+                for m_idx in range(0, len(tx_msgs), _pair_step):
+                    chunk = tx_msgs[m_idx : m_idx + _pair_step]
+                    _k = 0
+                    for _cb, _db in chunk:
+                        _bufs[_k][0:4] = _cb
+                        _msgs[_k].len = 4
+                        _dl = len(_db) + 1
+                        _bufs[_k + 1][0] = 0x40
+                        _bufs[_k + 1][1:_dl] = _db
+                        _msgs[_k + 1].len = _dl
+                        _k += 2
+                    _data.nmsgs = _k
+                    try:
+                        _ioctl(_bfd, 0x0707, _data)
+                    except OSError:
+                        if getattr(self, "_twi_mmap", None) is not None:
+                            self._twi_mmap[0x1C:0x20] = struct.pack("<I", 0x01)
+                            time.sleep(0.0005)
+                        self._write_twi0_ccr(0x28)
+                        time.sleep(0.0003)
+                        _ioctl(_bfd, 0x0707, _data)
+                        self._write_twi0_ccr(target_ccr)
             t_ioctl1 = time.monotonic()
         self._last_viz_done_t = t_ioctl1
         prep_ms = round((t_prep - t_f0) * 1000.0, 2)
         late_ms = round((t_wake - dl) * 1000.0, 2) if dl > 0.0 else 0.0
         lock_ms = round((t_ioctl0 - t_wake) * 1000.0, 2)
-        self._last_flush_meta = (len(tx_msgs) * 2 if is_fs_pwm else len(tx_msgs), round((t_ioctl1 - t_ioctl0) * 1000.0, 3), int(ccr_b), int(flushed_mask), int(cache_hit), prep_ms, late_ms, lock_ms, int(cur_ph))
+        self._last_flush_meta = (len(tx_msgs) * 2, round((t_ioctl1 - t_ioctl0) * 1000.0, 3), int(ccr_b), int(flushed_mask), int(cache_hit), prep_ms, late_ms, lock_ms, int(cur_ph))
         self._prev_pages = target_pages if is_fs_pwm else new_prev
         return d_pages, ph2_bytes
 

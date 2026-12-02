@@ -377,6 +377,9 @@ class DashboardApp(BaseApp):
             self.display.image.paste(cached_img, (0, 0))
             if cached_has_mq:
                 self.display.has_active_marquee = True
+                # Comment (invariant): Display.clear() evicts _marquee_slots entries with (now - last_seen) > 0.6s; refreshing last_seen here prevents 1.2s read-pauses from resetting to px_shift=0 forever (P-1691).
+                for sl in (getattr(self.display, "_marquee_slots", None) or {}).values():
+                    sl["last_seen"] = now_t
             return
 
         self._build_layout()
