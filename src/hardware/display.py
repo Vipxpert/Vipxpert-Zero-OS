@@ -90,6 +90,7 @@ class Display:
         # State-driven offscreen rendering buffer + Isolated 125Hz Dual-Plane Hardware PWM Gray masks
         self.image = Image.new("1", (width, height))
         self.draw = ImageDraw.Draw(self.image)
+        self._canvas_is_black = True
         self.pwm_mask_dim = Image.new("1", (width, height), 0)   # ~50% duty (1 ON, 1 OFF at 125Hz = 62.5Hz carrier)
         self.pwm_draw_dim = ImageDraw.Draw(self.pwm_mask_dim)
         self.pwm_mask_mid = Image.new("1", (width, height), 0)   # ~67% duty (2 ON, 1 OFF at 125Hz)
@@ -1026,7 +1027,10 @@ class Display:
             stale = [k for k, v in self._marquee_slots.items() if now - v["last_seen"] > 0.6]
             for k in stale:
                 del self._marquee_slots[k]
-        self.draw.rectangle((0, 0, self.image.width, self.image.height), fill="black")
+        # Comment (invariant): Track clean all-black 1-bit canvas via C-level getbbox() so fullscreen grayscale frames skip 60Hz PIL rectangle wipes and 1KB tobytes()/zero-compare allocations while still catching any direct image.paste()/load() overlay draw.
+        if not getattr(self, "_canvas_is_black", False) or self.image.getbbox() is not None:
+            self.draw.rectangle((0, 0, self.image.width, self.image.height), fill="black")
+        self._canvas_is_black = True
 
     def _flush_dirty_pages(self, frame):
         """Flushes only modified 8px pages AND trims unchanged leading/trailing columns [x0:x1+1] to maximize I2C0 Hz."""
@@ -1242,7 +1246,8 @@ class Display:
             rlib = self._get_rust_oled_lib()
             if rlib is not None and hasattr(rlib, "compile_gray_fullscreen"):
                 _, g_bytes, gm, sc_src = fast_gray
-                ov_bytes = self.image.tobytes()
+                has_ov = not (getattr(self, "_canvas_is_black", False) and self.image.getbbox() is None)
+                ov_bytes = self.image.tobytes() if has_ov else None
                 t0 = max(1, min(250, int(getattr(self, "pwm_t0", 48))))
                 t1 = max(t0 + 1, min(252, int(getattr(self, "pwm_t1", 128))))
                 t2 = max(t1 + 1, min(254, int(getattr(self, "pwm_t2", 208))))
@@ -1275,11 +1280,14 @@ class Display:
 
                 algo_id, d_lut_b, tile_b = self._get_rust_dither_params(sc_src)
                 mode_id = {"off": 0, "dithering": 1, "pwm": 2, "hybrid": 3}.get(gm, 3)
-                z1024 = getattr(self, "_zero_1024", None)
-                if z1024 is None:
-                    z1024 = bytes(1024)
-                    self._zero_1024 = z1024
-                ov_arg = ov_bytes if ov_bytes != z1024 else None
+                if ov_bytes is not None:
+                    z1024 = getattr(self, "_zero_1024", None)
+                    if z1024 is None:
+                        z1024 = bytes(1024)
+                        self._zero_1024 = z1024
+                    ov_arg = ov_bytes if ov_bytes != z1024 else None
+                else:
+                    ov_arg = None
                 res_flag = rlib.compile_gray_fullscreen(
                     g_bytes, ov_arg, t0, t1, t2,
                     1 if self.invert_mode else 0,
