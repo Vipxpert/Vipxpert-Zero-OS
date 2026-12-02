@@ -196,8 +196,8 @@ class OSKernel:
                 import struct as _stm
                 shm_m = getattr(self.display, '_shm', None)
                 pwm_m = _stm.unpack("<I", shm_m[8:12])[0] if shm_m is not None else 0
-                if pwm_m == 1 and shm_m is not None:
-                    # Comment (invariant): When 3-phase UI PWM is active (pwm_m==1), Core-1 latches shm_ver strictly on pwm_phase==2 (incrementing shm[20:24] every 19.33ms); triggering composite_frame (~5.3ms) immediately after shm[20:24] increments guarantees shm_ver lands ~13ms BEFORE the next 19.33ms latch, eliminating the 8.33ms free-running timer race that missed pwm_phase==2 and caused 38.7ms double-frame holds (DHP-513).
+                if pwm_m in (1, 2) and shm_m is not None:
+                    # Comment (invariant): When 3-phase PWM is active (pwm_m in (1, 2)), Core-1 latches shm_ver strictly on pwm_phase==2 (incrementing shm[20:24] every 19.33ms); triggering composite_frame immediately after shm[20:24] increments guarantees shm_ver lands ~13ms BEFORE the next 19.33ms latch instead of falling back to the 20Hz frame_interval timer.
                     hw_tk = _stm.unpack("<I", shm_m[20:24])[0]
                     last_tk = getattr(self, '_last_vsync_hw_tk', -1)
                     if hw_tk != last_tk or (current_time - self.ui_manager.last_render_time) >= 0.025:

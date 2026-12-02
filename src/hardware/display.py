@@ -995,14 +995,14 @@ class Display:
         seq = getattr(self, "_frame_seq", 0) + 1
         self._frame_seq = seq
         self._frame_now = now
-        # Stage: Zero-Judder Integer V-Sync Marquee Stepper (Strictly 1px per 51.73Hz hardware PWM latch; phase-locked 19.33ms PLL grid when shm_pwm!=1)
-        # Comment (invariant): Never use fractional 1-1-1-2 pulldown patterns on 1-bit OLED text (causes visible 13Hz telecine judder, P-487), and when shm_pwm != 1 (where shm[20:24] ticks at 120Hz UI FPS instead of 51.73Hz), step strictly 1px per 19.331ms PLL grid period so text scrolls with zero pulldown jitter at a rock-steady 51.73 px/s across both PWM and 1-bit screens.
+        # Stage: Zero-Judder Integer V-Sync Marquee Stepper (Strictly 1px per 51.73Hz hardware PWM latch; phase-locked 19.33ms PLL grid when shm_pwm==0)
+        # Comment (invariant): Never use fractional 1-1-1-2 pulldown patterns on 1-bit OLED text (causes visible 13Hz telecine judder, P-487), and when shm_pwm == 0 (where shm[20:24] ticks at 120Hz UI FPS instead of 51.73Hz), step strictly 1px per 19.331ms PLL grid period so text scrolls with zero pulldown jitter at a rock-steady 51.73 px/s across both PWM and 1-bit screens.
         spd = max(0.5, float(getattr(ui_components, "DEFAULT_MARQUEE_SPEED", 3.0)))
         shm = getattr(self, "_shm", None)
         shm_pwm_mode = struct.unpack("<I", shm[8:12])[0] if shm is not None else 0
         hw_seq = struct.unpack("<I", shm[20:24])[0] if shm is not None else seq
         unit_px = 2 if spd >= 4.5 else 1
-        if shm_pwm_mode == 1 and shm is not None:
+        if shm_pwm_mode in (1, 2) and shm is not None:
             self._marq_grid_t = now
             last_hw_seq = getattr(self, "_last_marq_hw_seq", -1)
             if hw_seq != last_hw_seq:

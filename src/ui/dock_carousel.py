@@ -3,7 +3,7 @@ import asyncio
 import time
 from typing import Callable, Dict, List, Optional
 from PIL import Image
-from src.ui.components import ListMenuApp
+from src.ui.components import ListMenuApp, scroll_text
 
 ICON_W = 24
 ICON_H = 18
@@ -131,6 +131,9 @@ class IconDockCarousel:
         self._last_t = time.monotonic()
         self._marquee_t0 = time.monotonic()
         self._side_icon_cache: Dict[int, bytes] = {}
+        self._title_w_cache: Dict[str, int] = {}
+        self._gray_canvas = bytearray(8192)
+        self._zero_8192 = bytes(8192)
         self._minimal_menu = ListMenuApp(
             display,
             ui_manager,
@@ -351,8 +354,13 @@ class IconDockCarousel:
 
         spacing = 42.0
         gray_patches = []
+        side_boxes = []
         slots = (-2, -1, 1, 2, 0) if n >= 3 else tuple(range(n))
         drawn_indices = set()
+        any_gray = any(
+            isinstance(e.get("icon_gray"), (bytes, bytearray)) and len(e.get("icon_gray")) == ICON_W * ICON_H
+            for e in self.entries
+        )
 
         for slot in slots:
             if n >= 3:
@@ -388,30 +396,60 @@ class IconDockCarousel:
             else:
                 x0, y0, x1, y1 = max(0, cx - 13), cy - 9, min(127, cx + 13), cy + 8
                 if x1 - x0 >= 6:
-                    self.display.draw_shaded_rect(x0, y0, x1, y1, shade=0.35, phase_id=idx)
-                    d.rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), fill=0)
+                    side_boxes.append((x0, y0, x1, y1, idx))
+                    # Comment (order): In vector-icon docks (not any_gray), draw the shaded card outline and clear its inner box BEFORE draw_dock_vector_icon so the side app icon renders inside the gray shadow frame instead of being wiped by fill=0.
+                    if not any_gray:
+                        self.display.draw_shaded_rect(x0, y0, x1, y1, shade=0.35, phase_id=idx)
+                        d.rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), fill=0)
                     if has_gray:
                         gray_patches.append((cx - 8, cy - 6, 16, 12, self._get_side_icon_bytes(idx, bytes(icon_gray))))
                     else:
                         draw_dock_vector_icon(d, cx, cy, entry.get("icon", "gear"))
 
+        # Comment (optimization): When grayscale icons are visible, composite side-card borders (gray=89 -> 1/3 PWM duty) and icon patches into a single 8192B fullscreen buffer without _pwm_rects so Display.draw_gray_frame() hits the zero-PIL Rust compile_gray_fullscreen fast path instead of 3-plane PIL copies every marquee frame.
+        if gray_patches:
+            gbuf = self._gray_canvas
+            gbuf[:] = self._zero_8192
+            for x0, y0, x1, y1, _idx in side_boxes:
+                span = x1 - x0 + 1
+                row_gray = b"\x59" * span
+                gbuf[y0 * 128 + x0 : y0 * 128 + x1 + 1] = row_gray
+                gbuf[y1 * 128 + x0 : y1 * 128 + x1 + 1] = row_gray
+                for ry in range(y0 + 1, y1):
+                    r_off = ry * 128
+                    gbuf[r_off + x0] = 89
+                    gbuf[r_off + x1] = 89
+            for gx, gy, gw, gh, gbytes in gray_patches:
+                cx0 = max(0, gx)
+                cy0 = max(0, gy)
+                cx1 = min(128, gx + gw)
+                cy1 = min(64, gy + gh)
+                cw = cx1 - cx0
+                if cw > 0 and cy1 > cy0:
+                    sx0 = cx0 - gx
+                    for ry in range(cy0, cy1):
+                        s_off = (ry - gy) * gw + sx0
+                        d_off = ry * 128 + cx0
+                        gbuf[d_off : d_off + cw] = gbytes[s_off : s_off + cw]
+            self.display.draw_gray_frame(0, 0, 128, 64, bytes(gbuf))
+
         cur_entry = self.entries[self.cursor_index]
         sub = cur_entry.get("sub", "")
         title = f"{cur_entry['name']} ({sub})" if sub and cur_entry.get("show_sub_inline") else cur_entry["name"]
-        font = self.display.font_small
-        tw = int(round(font.getlength(title))) if hasattr(font, "getlength") else len(title) * 6
-        if tw <= 124:
+        tw = self._title_w_cache.get(title)
+        if tw is None:
+            if len(self._title_w_cache) > 256:
+                self._title_w_cache.clear()
+            font = self.display.font_small
+            tw = int(round(font.getlength(title))) if hasattr(font, "getlength") else len(title) * 6
+            self._title_w_cache[title] = tw
+        if tw <= 120:
             tx = max(2, (128 - tw) // 2)
             self.display.draw_text(tx, 41, title)
         else:
-            # Smooth horizontal marquee for long game / MIDlet titles
-            overflow = tw - 120
-            elapsed = max(0.0, now_t - self._marquee_t0 - 0.6)
-            cycle = (overflow / 24.0) + 1.2
-            pos_t = elapsed % cycle
-            px_off = int(min(overflow, pos_t * 24.0))
-            self.display.draw_text(4 - px_off, 41, title)
-            self.display.has_active_marquee = True
+            # Comment (invariant): Delegate long titles to Display.draw_text()'s V-Sync Slot Marquee Engine via scroll_text() so scrolling steps on exact 51.73Hz _frame_px_step ticks with a cached 1-bit sprite strip instead of wall-clock jitter.
+            max_ch = min(17, max(8, len(title) - 1))
+            self.display.draw_text(4, 41, scroll_text(title, max_chars=max_ch, pause_beats=2))
 
         # Windowed pagination dots (never collides with A/B or C:Open even with 50+ ROMs)
         max_dots = min(n, 11)
@@ -427,7 +465,3 @@ class IconDockCarousel:
                 d.point((px + 1, 58), fill=1)
         self.display.draw_text(2, 53, "A/B")
         self.display.draw_text(100, 53, "C:Open")
-
-        # Comment (order): Blit 8-bit gray icon patches AFTER all 1-bit borders/text/dots so Display.draw_gray_frame() snapshots solid 1-bit chrome onto all 3 PWM planes.
-        for gx, gy, gw, gh, gbytes in gray_patches:
-            self._blit_clipped_gray(gx, gy, gw, gh, gbytes)
