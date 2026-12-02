@@ -48,6 +48,9 @@ Thumbs.db
 /music/*
 !/music/.gitkeep
 /sounds/*.wav
+/models/
+/cartridges/
+/freej2me_system/
 mv_cache/
 cache/
 *.mp3
@@ -85,6 +88,7 @@ cache/
 /tests/
 /docs/ye.txt
 /docs/ye copy.txt
+/docs/ye copy 2.txt
 /0
 /0x00
 /0x20
