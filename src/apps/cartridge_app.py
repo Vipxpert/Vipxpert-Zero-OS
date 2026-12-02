@@ -543,6 +543,8 @@ class CartridgeHostApp(BaseApp):
                 proc_env["XDG_RUNTIME_DIR"] = pw_runtime
                 proc_env["PIPEWIRE_RUNTIME_DIR"] = pw_runtime
                 proc_env["PULSE_RUNTIME_PATH"] = f"{pw_runtime}/pulse"
+            # Comment (audio): Provide a 60ms PulseAudio ring buffer for ALSA/Pulse game streams so JVM class-load/JIT init and Core {0,2} load bursts never trigger audio underruns.
+            proc_env.setdefault("PULSE_LATENCY_MSEC", "60")
             if self.cart_spec.get("runtime") == "libretro:freej2me_plus":
                 proc_env["VCRT_J2ME_RES"] = str(self._j2me_res)
                 proc_env["VCRT_J2ME_SOUND"] = "off" if self._audio_muted else "on"
@@ -568,6 +570,10 @@ class CartridgeHostApp(BaseApp):
                     proc_env["ALSA_CONFIG_PATH"] = asound_cfg
                 except Exception:
                     pass
+                # Comment (audio): Cap OpenJDK at C1-only compilation (-XX:TieredStopAtLevel=1 -XX:CICompilerCount=2, the minimum valid count) so heavy C2 JIT compilation never spikes Cores {0,2} during game init.
+                if "-XX:CICompilerCount=" not in proc_env.get("JAVA_TOOL_OPTIONS", ""):
+                    prev_jto = proc_env.get("JAVA_TOOL_OPTIONS", "").strip()
+                    proc_env["JAVA_TOOL_OPTIONS"] = f"{prev_jto} -XX:TieredStopAtLevel=1 -XX:CICompilerCount=2".strip()
                 jre_bin = os.path.join(_get_repo_root(), "bin", "jre", "bin")
                 if os.path.isdir(jre_bin):
                     proc_env["PATH"] = f"{jre_bin}:{proc_env.get('PATH', '')}"
@@ -592,6 +598,7 @@ class CartridgeHostApp(BaseApp):
                 env=proc_env,
                 preexec_fn=_preexec,
             )
+            self._boosted_audio_tids = set()
             self._fg_tasks.clear()
             self._pump_task = self.bind_foreground_task(self._frame_pump_loop)
             if hasattr(self.ui, 'show_toast'):
@@ -600,6 +607,44 @@ class CartridgeHostApp(BaseApp):
             self._error_msg = f"Launch failed: {e}"
             await self.on_stop()
         self.ui.request_render()
+
+    def _boost_worker_audio_threads(self):
+        # Comment (audio): Elevate OpenJDK AudioPusher/JitterCorrector/threaded-ml/Java Sound threads inside the worker PGID to nice -15 (~28x CFS weight over nice 0 JIT/GC and SSH tasks on Cores {0,2}).
+        if self._proc is None:
+            return
+        pgid = self._proc.pid
+        boosted = getattr(self, "_boosted_audio_tids", None)
+        if boosted is None:
+            boosted = set()
+            self._boosted_audio_tids = boosted
+        audio_prefixes = ("AudioPusher", "JitterCorrector", "threaded-ml", "Java Sound")
+        try:
+            for entry in os.listdir("/proc"):
+                if not entry.isdigit():
+                    continue
+                pid = int(entry)
+                if pid != pgid:
+                    try:
+                        if os.getpgid(pid) != pgid:
+                            continue
+                    except Exception:
+                        continue
+                tdir = f"/proc/{pid}/task"
+                for te in os.listdir(tdir):
+                    if not te.isdigit():
+                        continue
+                    tid = int(te)
+                    if tid in boosted:
+                        continue
+                    try:
+                        tcomm = open(f"{tdir}/{te}/comm", "r", encoding="utf-8", errors="ignore").read().strip()
+                        if tcomm.startswith(audio_prefixes):
+                            os.setpriority(os.PRIO_PROCESS, tid, -15)
+                            boosted.add(tid)
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
     async def on_pause(self):
         self._buttons_down = 0
@@ -629,6 +674,8 @@ class CartridgeHostApp(BaseApp):
                 seq = struct.unpack_from("<I", self._shm_mm, 8)[0]
                 if seq != self._last_seq:
                     self._last_seq = seq
+                    if seq in (1, 3, 6, 12, 24, 45, 75, 120):
+                        self._boost_worker_audio_threads()
                     fb = self._shm_mm[SHM_HEADER_SIZE:SHM_TOTAL_SIZE]
                     self._last_fb = fb
                     self.ui.request_render()
