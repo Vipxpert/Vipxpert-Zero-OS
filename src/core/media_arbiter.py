@@ -166,7 +166,8 @@ class MediaArbiter:
         self.db = db
         self.ui_manager = ui_manager
         self.local_audio = LocalAudioDaemon(self.ui_manager)
-        self.active_source = 'NONE'  # 'BT', 'LOCAL', 'USB', or 'NONE'
+        self.active_source = 'NONE'  # 'BT', 'LOCAL', 'USB', 'GAME', or 'NONE'
+        self.active_game_host = None
         self.last_bt_status = 'stopped'
         self.last_local_status = 'stopped'
         self.last_usb_playing = False
@@ -612,12 +613,98 @@ class MediaArbiter:
                     pass
         return False
 
+    def _has_active_unmuted_game(self) -> bool:
+        host = getattr(self, 'active_game_host', None)
+        return bool(
+            host is not None
+            and not getattr(host, 'is_paused', False)
+            and not getattr(host, '_audio_muted', False)
+        )
+
+    async def _set_game_streams_mute(self, mute: bool, update_host: bool = True):
+        """
+        Ducks or restores Cartridge/J2ME game audio via SHM flag + PipeWire stream volume (0% / 100%).
+        Comment (invariant): NEVER call `pactl set-sink-input-mute <id> 1` on java/pw-cat streams! WirePlumber's
+        stream-properties module persists `"mute":true` on `Output/Audio:media.name:ALSA Playback`, permanently
+        muting all future J2ME games even after killing the app (PR-1650). Always force `mute=0` and duck via volume!
+        """
+        host = getattr(self, 'active_game_host', None)
+        if update_host and host is not None and hasattr(host, 'set_external_audio_mute'):
+            host.set_external_audio_mute(mute)
+
+        env = os.environ.copy()
+        if os.geteuid() == 0:
+            prefix = ['runuser', '-u', 'vipxpert', '--', 'env', 'XDG_RUNTIME_DIR=/run/user/1000']
+        else:
+            if 'XDG_RUNTIME_DIR' not in env:
+                env['XDG_RUNTIME_DIR'] = f"/run/user/{os.getuid()}"
+            prefix = []
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *(prefix + ['pactl', 'list', 'sink-inputs']),
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await proc.communicate()
+            vol_pct = '0%' if mute else '100%'
+            cmds = []
+            for blk in stdout.decode('utf-8', errors='ignore').split('Sink Input #')[1:]:
+                low = blk.lower()
+                if (
+                    'media.role = "game"' in low
+                    or 'application.process.binary = "java"' in low
+                    or 'alsa plug-in [java]' in low
+                    or 'application.process.binary = "pw-cat"' in low
+                    or 'node.name = "pw-cat"' in low
+                ) and 'vip_feed' not in low and 'vip_usb' not in low and 'vip_transp' not in low:
+                    si_id = blk.splitlines()[0].strip()
+                    if si_id.isdigit():
+                        # Always clear any sticky WirePlumber mute=yes first, then apply 0% or 100% stream gain
+                        if 'mute: yes' in low or not mute:
+                            cmds.append(f"pactl set-sink-input-mute {si_id} 0")
+                        cmds.append(f"pactl set-sink-input-volume {si_id} {vol_pct}")
+            if cmds:
+                sh_cmd = "; ".join(cmds)
+                p_m = await asyncio.create_subprocess_exec(
+                    *(prefix + ['sh', '-c', sh_cmd]),
+                    env=env,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await p_m.communicate()
+        except Exception:
+            pass
+
+    def claim_game_audio(self, game_host):
+        """Called when a Cartridge/J2ME game starts, resumes, or unmutes to take over audio without pausing BT on phone."""
+        self.active_game_host = game_host
+        if hasattr(game_host, 'set_external_audio_mute'):
+            game_host.set_external_audio_mute(False)
+        self.was_local_playing = False
+        self.force_source('GAME')
+
+    def release_game_audio(self, game_host=None):
+        """Called when a Cartridge/J2ME game pauses or stops so background BT/USB music un-ducks seamlessly."""
+        if game_host is None or self.active_game_host is game_host:
+            self.active_game_host = None
+        if self.active_source == 'GAME':
+            bt_ms = self.bt_daemon.media_state if self.bt_daemon else {}
+            bt_st = bt_ms.get('status', 'stopped')
+            if hasattr(bt_st, 'value'):
+                bt_st = bt_st.value
+            if str(bt_st).lower() == 'playing':
+                self.force_source('BT')
+            else:
+                self.active_source = 'NONE'
+
     async def _apply_crossover(self, source: str):
-        """Sequences the mutes to safely account for PipeWire node creation delays."""
+        """Sequences the mutes across LOCAL, BT, USB, and GAME to enforce non-destructive Last-Active Takeover."""
         usb_always_on = self.db.get_setting("usb_audio_mode", "auto") == "on"
         if source == 'LOCAL':
             self._usb_forced_active = False
             self._usb_plug_latched = False
+            await self._set_game_streams_mute(True)
             await self._set_bt_mute(True)
             await self._set_usb_mute(not usb_always_on)
             await self.local_audio.send_command(['set_property', 'mute', False])
@@ -626,6 +713,7 @@ class MediaArbiter:
         elif source == 'BT':
             self._usb_forced_active = False
             self._usb_plug_latched = False
+            await self._set_game_streams_mute(True)
             await self.local_audio.send_command(['set_property', 'pause', True])
             await self._set_usb_mute(not usb_always_on)
             # Give PipeWire a fraction of a second to build the dynamic node before syncing its target volume!
@@ -633,10 +721,20 @@ class MediaArbiter:
             await self._set_bt_mute(False)
             self.ui_manager.trigger_volume_sync(delay=0.35, settle_follow_up=False)
         elif source == 'USB':
+            await self._set_game_streams_mute(True)
             await self.local_audio.send_command(['set_property', 'pause', True])
             await self._set_bt_mute(True)
             await self._set_usb_mute(False)
             self.ui_manager.trigger_volume_sync(delay=0.20, settle_follow_up=True)
+        elif source == 'GAME':
+            # Comment (invariant): Never send AVRCP 'Pause' to the phone on GAME takeover; duck bluez_input to 0% in PipeWire so phone playback continues undisturbed and un-ducks immediately on game exit or new BT play edge.
+            self._usb_forced_active = False
+            self._usb_plug_latched = False
+            await self.local_audio.send_command(['set_property', 'pause', True])
+            await self._set_bt_mute(True)
+            await self._set_usb_mute(not usb_always_on)
+            await self._set_game_streams_mute(False)
+            self.ui_manager.trigger_volume_sync(delay=0.15, settle_follow_up=False)
 
     async def _monitor_loop(self):
         """Monitors signals, enforces Last-Active Takeover across BT/LOCAL/USB, and handles physical tape rewinds."""
@@ -706,22 +804,42 @@ class MediaArbiter:
                     self.force_source('LOCAL')
                 self.was_local_playing = False
             elif self.active_source == 'LOCAL' and not local_playing:
-                if usb_playing:
+                if self._has_active_unmuted_game():
+                    self.force_source('GAME')
+                elif usb_playing:
                     self.force_source('USB')
                 elif bt_playing:
                     self.force_source('BT')
             elif self.active_source == 'BT' and not bt_playing:
-                if usb_playing:
+                if self._has_active_unmuted_game():
+                    self.force_source('GAME')
+                elif usb_playing:
                     self.force_source('USB')
                 elif local_playing:
                     self.force_source('LOCAL')
             elif self.active_source == 'USB' and not usb_playing:
-                if bt_playing:
+                if self._has_active_unmuted_game():
+                    self.force_source('GAME')
+                elif bt_playing:
                     self.force_source('BT')
                 elif local_playing:
                     self.force_source('LOCAL')
                 else:
                     self.active_source = 'NONE'
+            elif self.active_source == 'GAME' and not self._has_active_unmuted_game():
+                if usb_playing:
+                    self.force_source('USB')
+                elif bt_playing:
+                    self.force_source('BT')
+                elif local_playing:
+                    self.force_source('LOCAL')
+                else:
+                    self.active_source = 'NONE'
+
+            # Keep dynamically opened FreeJ2ME javax.sound lines synced (unmuted in GAME, 0%-ducked while music overrides)
+            if usb_poll_tick == 1 and getattr(self, 'active_game_host', None) is not None:
+                game_should_mute = (self.active_source != 'GAME') or bool(getattr(self.active_game_host, '_audio_muted', False))
+                asyncio.create_task(self._set_game_streams_mute(game_should_mute, update_host=False))
                 
             self.last_bt_playing = bt_playing
             self.last_local_playing = local_playing

@@ -1186,8 +1186,8 @@ class UIManager:
                 bt_vol = round(bt_vol * duck_mult, 4)
                 usb_vol = round(usb_vol * duck_mult, 4)
 
-            # Comment (invariant): Preserve MediaArbiter Last-Active Takeover ducking inside the single volume authority so syncing volumes never unmutes a ducked background BT/USB stream and unmuting never clobbers 150% down to 100%.
-            if arb_src in ("LOCAL", "USB"):
+            # Comment (invariant): Preserve MediaArbiter Last-Active Takeover ducking inside the single volume authority so syncing volumes never unmutes a ducked background BT/USB stream (including during GAME takeover) and unmuting never clobbers 150% down to 100%.
+            if arb_src in ("LOCAL", "USB", "GAME"):
                 bt_vol = 0.0
             if arb_src != "USB" and not usb_always_on:
                 usb_vol = 0.0

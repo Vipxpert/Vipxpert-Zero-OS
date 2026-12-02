@@ -317,6 +317,7 @@ class CartridgeHostApp(BaseApp):
         self._hud_expire_ts: float = 0.0
         self._last_down_ts: Dict[str, float] = {}
         self._audio_muted: bool = False
+        self._arbiter_ducked: bool = False
         self._pump_task: Optional[asyncio.Task] = None
         self._error_msg: Optional[str] = None
 
@@ -365,10 +366,11 @@ class CartridgeHostApp(BaseApp):
     def _sync_shm_control(self, quit_req: bool = False):
         if self._shm_mm is None:
             return
-        # Comment (invariant): Bit 4 (0x10) freezes Rust cartridge workers in place and drops PipeWire game audio while backgrounded; bits 5..6 hold rotation (0..3).
+        # Comment (invariant): Bit 4 (0x10) freezes Rust cartridge workers in place and drops PipeWire game audio while backgrounded; bits 5..6 hold rotation (0..3); bit 1 (0x02) silences audio when manually muted (_audio_muted) or transiently ducked by MediaArbiter (_arbiter_ducked).
+        eff_mute = bool(self._audio_muted or getattr(self, "_arbiter_ducked", False))
         flags = (
             (1 if quit_req else 0)
-            | (2 if self._audio_muted else 0)
+            | (2 if eff_mute else 0)
             | ((self._scale_mode & 0x3) << 2)
             | (0x10 if getattr(self, "is_paused", False) else 0)
             | ((self._rot & 0x3) << 5)
@@ -380,6 +382,12 @@ class CartridgeHostApp(BaseApp):
         if self.cart_spec.get("runtime") == "libretro:freej2me_plus":
             rw, rh = _parse_wh(self._j2me_res)
             struct.pack_into("<I", self._shm_mm, 48, ((rw & 0xFFFF) << 16) | (rh & 0xFFFF))
+
+    def set_external_audio_mute(self, mute: bool):
+        """Called by MediaArbiter when a music stream (BT/LOCAL/USB) ducks game audio or hands focus back."""
+        if getattr(self, "_arbiter_ducked", False) != bool(mute):
+            self._arbiter_ducked = bool(mute)
+            self._sync_shm_control(quit_req=False)
 
     def _current_src_wh(self):
         if self._shm_mm is not None:
@@ -455,6 +463,7 @@ class CartridgeHostApp(BaseApp):
         self._buttons_down = 0
         self._w4_gamepad1 = 0
         self._last_seq = 0
+        self._arbiter_ducked = False
         self._load_cart_view()
 
         shm_path = f"/dev/shm/vipxpert_cart_{os.getpid()}_{id(self) & 0xFFFF:x}.shm"
@@ -547,7 +556,7 @@ class CartridgeHostApp(BaseApp):
             proc_env.setdefault("PULSE_LATENCY_MSEC", "60")
             if self.cart_spec.get("runtime") == "libretro:freej2me_plus":
                 proc_env["VCRT_J2ME_RES"] = str(self._j2me_res)
-                proc_env["VCRT_J2ME_SOUND"] = "off" if self._audio_muted else "on"
+                proc_env["VCRT_J2ME_SOUND"] = "on"
                 proc_env["VCRT_J2ME_FPS"] = "Auto"
                 proc_env["VCRT_J2ME_NOALPHA"] = "on"
                 # Comment (audio): Without pcm.!default -> pulse, OpenJDK javax.sound opens ALSA ahubi2s0 directly and bypasses PipeWire; scope ALSA_CONFIG_PATH to the J2ME worker so MIDI/WAV route cleanly into PipeWire without altering system ALSA.
@@ -601,6 +610,9 @@ class CartridgeHostApp(BaseApp):
             self._boosted_audio_tids = set()
             self._fg_tasks.clear()
             self._pump_task = self.bind_foreground_task(self._frame_pump_loop)
+            arb = getattr(self.ui, "media_arbiter", None)
+            if arb and not self._audio_muted and hasattr(arb, "claim_game_audio"):
+                arb.claim_game_audio(self)
             if hasattr(self.ui, 'show_toast'):
                 self.ui.show_toast(self.cart_spec.get("name", "Cartridge")[:18], duration=1.0)
         except Exception as e:
@@ -650,6 +662,9 @@ class CartridgeHostApp(BaseApp):
         self._buttons_down = 0
         self._w4_gamepad1 = 0
         self._sync_shm_control(quit_req=False)
+        arb = getattr(self.ui, "media_arbiter", None)
+        if arb and hasattr(arb, "release_game_audio"):
+            arb.release_game_audio(self)
         self._save_cart_view()
 
     async def on_resume(self, previous_app_id=None):
@@ -659,6 +674,9 @@ class CartridgeHostApp(BaseApp):
             await self.on_start()
             return
         self._sync_shm_control(quit_req=False)
+        arb = getattr(self.ui, "media_arbiter", None)
+        if arb and not self._audio_muted and hasattr(arb, "claim_game_audio"):
+            arb.claim_game_audio(self)
         if self._pump_task is None or self._pump_task.done():
             self._pump_task = self.bind_foreground_task(self._frame_pump_loop)
         self.ui.request_render()
@@ -711,6 +729,9 @@ class CartridgeHostApp(BaseApp):
         await self.on_start()
 
     async def on_stop(self):
+        arb = getattr(self.ui, "media_arbiter", None)
+        if arb and hasattr(arb, "release_game_audio"):
+            arb.release_game_audio(self)
         self._save_cart_view()
         await self._cancel_foreground_tasks()
         self._pump_task = None
@@ -978,8 +999,23 @@ class CartridgeHostApp(BaseApp):
 
         is_j2me = (self.cart_spec.get("runtime") == "libretro:freej2me_plus")
         if key == "0" and ((not is_j2me and action == "CLICK") or (is_j2me and action == "HOLD")):
-            self._audio_muted = not self._audio_muted
+            if getattr(self, "_arbiter_ducked", False) and not self._audio_muted:
+                # One press reclaims game audio from background music without flipping user mute on
+                self._arbiter_ducked = False
+                self._audio_muted = False
+            else:
+                self._audio_muted = not self._audio_muted
+                if not self._audio_muted:
+                    self._arbiter_ducked = False
             self._sync_shm_control()
+            arb = getattr(self.ui, "media_arbiter", None)
+            if arb:
+                if self._audio_muted:
+                    if arb.active_source == "GAME":
+                        arb.active_source = "NONE"
+                    asyncio.create_task(arb._set_game_streams_mute(True, update_host=False))
+                elif hasattr(arb, "claim_game_audio"):
+                    arb.claim_game_audio(self)
             self._set_hud("MUTE" if self._audio_muted else "AUDIO", 0.8)
             return
 
