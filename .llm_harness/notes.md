@@ -10,4 +10,4 @@
 - [N010] [own: pwm_mv_fix] Research Workflow (ChatGPT Web/GitHub Relay) || When external web docs or GitHub repos (e.g. cava, corrscope, foobar2000, Voxengo SPAN, FabFilter Pro-Q) are needed and direct search is restricted, ask the user to query ChatGPT to browse/analyze target websites and repos freely for exact standardized implementations.
 - [N019] pin | [UI Architecture: DRY] All UI solutions must be DRY — never duplicate UI widgets, layout logic, menus, or interaction patterns across apps/scenes; always extract and reuse shared components.
 - [N020] [own: ui_ir_ux_readme] | Post-work OLED tests: (1) Voice Eyes Wake "Hello Echo" + >20-char marquee scroll, (2) Judge mode 1-liners, (3) Voice Match noise cal + 3x MFCC enroll + Live Match Test + Voice Gate
-- [N022] [own: cart_launcher_icons] Todo: 1) Profile & optimize DashboardApp (home) MainThread CPU (40.9% -> <20%); 2) Push 62 commits on main to origin/main on explicit user go-ahead.
+- [N022] [own: cart_launcher_icons] | Todo: 1) [DONE] Optimize DashboardApp (home) MainThread CPU (40.9% -> 17.3%); 2) Push commits on main to origin/main on explicit user go-ahead.
