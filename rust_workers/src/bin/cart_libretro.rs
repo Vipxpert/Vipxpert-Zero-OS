@@ -165,6 +165,49 @@ fn read_u32_le(buf: &[u8], off: usize) -> u32 {
 
 
 #[inline]
+unsafe fn extract_row_luma(data: *const u8, pitch: usize, fmt: u32, sy: usize, w: usize, out: &mut [u8]) {
+    let row = data.add(sy * pitch);
+    match fmt {
+        RETRO_PIXEL_FORMAT_XRGB8888 => {
+            let p32 = row as *const u32;
+            for x in 0..w {
+                let p = p32.add(x).read_unaligned();
+                let r = (p >> 16) & 0xFF;
+                let g = (p >> 8) & 0xFF;
+                let b = p & 0xFF;
+                out[x] = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
+            }
+        }
+        RETRO_PIXEL_FORMAT_RGB565 => {
+            let p16 = row as *const u16;
+            for x in 0..w {
+                let p = p16.add(x).read_unaligned() as u32;
+                let r5 = (p >> 11) & 0x1F;
+                let g6 = (p >> 5) & 0x3F;
+                let b5 = p & 0x1F;
+                let r = (r5 << 3) | (r5 >> 2);
+                let g = (g6 << 2) | (g6 >> 4);
+                let b = (b5 << 3) | (b5 >> 2);
+                out[x] = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
+            }
+        }
+        _ => {
+            let p16 = row as *const u16;
+            for x in 0..w {
+                let p = p16.add(x).read_unaligned() as u32;
+                let r5 = (p >> 10) & 0x1F;
+                let g5 = (p >> 5) & 0x1F;
+                let b5 = p & 0x1F;
+                let r = (r5 << 3) | (r5 >> 2);
+                let g = (g5 << 3) | (g5 >> 2);
+                let b = (b5 << 3) | (b5 >> 2);
+                out[x] = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
+            }
+        }
+    }
+}
+
+#[inline]
 fn sample_luma(data: *const u8, pitch: usize, fmt: u32, sx: usize, sy: usize) -> u8 {
     unsafe {
         let row = data.add(sy * pitch);
@@ -294,6 +337,33 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
                 };
                 fb[oy * OLED_W + ox] = val;
             };
+            // Comment (performance): Precompute Q8 X-spans once per frame and run separable row-luma extraction (match fmt hoisted out of pixel loop) so downscaling runs zero f32 and zero format branches per source pixel.
+            let mut x_spans = [(0usize, 0usize, 0u32, 0u32, 0u32); OLED_W];
+            if use_area && w <= 1024 {
+                for dx in 0..disp_w {
+                    let fx0 = x0 + (dx as f32) * step_x;
+                    let fx1 = fx0 + step_x;
+                    if fx1 <= 0.0 || fx0 >= wf {
+                        continue;
+                    }
+                    let cx0 = fx0.max(0.0);
+                    let cx1 = fx1.min(wf);
+                    let ix0 = (cx0.floor() as usize).min(w - 1);
+                    let ix1 = (cx1.ceil() as usize).clamp(ix0 + 1, w);
+                    let w_first = ((cx1.min((ix0 + 1) as f32) - cx0.max(ix0 as f32)).max(0.0) * 256.0 + 0.5) as u32;
+                    let (w_last, x_wsum) = if ix1 - ix0 == 1 {
+                        (0u32, w_first)
+                    } else {
+                        let last = ix1 - 1;
+                        let wl = ((cx1.min((last + 1) as f32) - cx0.max(last as f32)).max(0.0) * 256.0 + 0.5) as u32;
+                        let mid = ((ix1 - ix0 - 2) as u32) << 8;
+                        (wl, w_first + mid + wl)
+                    };
+                    x_spans[dx] = (ix0, ix1, w_first, w_last, x_wsum);
+                }
+            }
+            let mut row_luma = [0u8; 1024];
+            let mut acc_row = [0u64; OLED_W];
             for dy in 0..disp_h {
                 let fy0 = y0 + (dy as f32) * step_y;
                 let fy1 = fy0 + step_y;
@@ -303,19 +373,49 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
                     }
                     continue;
                 }
-                if use_area {
-                    // Comment (performance): Integer Q8 fixed-point area-weighted box filter eliminates ~80k f32 min/max/div ops per frame on Cortex-A53.
+                if use_area && w <= 1024 {
                     let cy0 = fy0.max(0.0);
                     let cy1 = fy1.min(hf);
                     let iy0 = (cy0.floor() as usize).min(h - 1);
                     let iy1 = (cy1.ceil() as usize).clamp(iy0 + 1, h);
-                    let mut y_weights = [0u32; 16];
-                    let y_len = (iy1 - iy0).min(16);
-                    for i in 0..y_len {
-                        let sy = iy0 + i;
-                        let wy = (cy1.min((sy + 1) as f32) - cy0.max(sy as f32)).max(0.0);
-                        y_weights[i] = (wy * 256.0 + 0.5) as u32;
+                    acc_row[..disp_w].fill(0);
+                    let mut y_wsum: u64 = 0;
+                    for sy in iy0..iy1 {
+                        let wy_q = ((cy1.min((sy + 1) as f32) - cy0.max(sy as f32)).max(0.0) * 256.0 + 0.5) as u64;
+                        if wy_q == 0 {
+                            continue;
+                        }
+                        y_wsum += wy_q;
+                        extract_row_luma(ptr, pitch, fmt, sy, w, &mut row_luma);
+                        for dx in 0..disp_w {
+                            let (ix0, ix1, w_first, w_last, x_wsum) = x_spans[dx];
+                            if x_wsum == 0 {
+                                continue;
+                            }
+                            let mut h_sum: u32 = row_luma[ix0] as u32 * w_first;
+                            if ix1 - ix0 > 1 {
+                                let last = ix1 - 1;
+                                let mut mid_sum: u32 = 0;
+                                for sx in (ix0 + 1)..last {
+                                    mid_sum += row_luma[sx] as u32;
+                                }
+                                h_sum += (mid_sum << 8) + row_luma[last] as u32 * w_last;
+                            }
+                            acc_row[dx] += (h_sum as u64) * wy_q;
+                        }
                     }
+                    for dx in 0..disp_w {
+                        let x_wsum = x_spans[dx].4 as u64;
+                        let denom = x_wsum * y_wsum;
+                        let v = if denom > 0 { ((acc_row[dx] + (denom >> 1)) / denom).min(255) as u8 } else { 0 };
+                        write_px(&mut fb, dx, dy, v);
+                    }
+                } else if use_area {
+                    // Fallback for >1024px wide sources
+                    let cy0 = fy0.max(0.0);
+                    let cy1 = fy1.min(hf);
+                    let iy0 = (cy0.floor() as usize).min(h - 1);
+                    let iy1 = (cy1.ceil() as usize).clamp(iy0 + 1, h);
                     for dx in 0..disp_w {
                         let fx0 = x0 + (dx as f32) * step_x;
                         let fx1 = fx0 + step_x;
@@ -329,11 +429,11 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
                         let ix1 = (cx1.ceil() as usize).clamp(ix0 + 1, w);
                         let mut sum: u32 = 0;
                         let mut wsum: u32 = 0;
-                        for (yi, &wy_q) in y_weights[..y_len].iter().enumerate() {
+                        for sy in iy0..iy1 {
+                            let wy_q = ((cy1.min((sy + 1) as f32) - cy0.max(sy as f32)).max(0.0) * 256.0 + 0.5) as u32;
                             if wy_q == 0 {
                                 continue;
                             }
-                            let sy = iy0 + yi;
                             for sx in ix0..ix1 {
                                 let wx_q = ((cx1.min((sx + 1) as f32) - cx0.max(sx as f32)).max(0.0) * 256.0 + 0.5) as u32;
                                 let wt = (wx_q * wy_q) >> 8;
