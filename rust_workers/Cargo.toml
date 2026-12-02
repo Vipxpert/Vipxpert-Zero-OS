@@ -4,6 +4,11 @@ name = "vipxpert_rust_workers"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "vip_oled_fast"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
 [[bin]]
 name = "viz_dsp"
 path = "src/bin/viz_dsp.rs"

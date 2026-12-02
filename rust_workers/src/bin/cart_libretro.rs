@@ -304,10 +304,18 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
                     continue;
                 }
                 if use_area {
+                    // Comment (performance): Integer Q8 fixed-point area-weighted box filter eliminates ~80k f32 min/max/div ops per frame on Cortex-A53.
                     let cy0 = fy0.max(0.0);
                     let cy1 = fy1.min(hf);
                     let iy0 = (cy0.floor() as usize).min(h - 1);
                     let iy1 = (cy1.ceil() as usize).clamp(iy0 + 1, h);
+                    let mut y_weights = [0u32; 16];
+                    let y_len = (iy1 - iy0).min(16);
+                    for i in 0..y_len {
+                        let sy = iy0 + i;
+                        let wy = (cy1.min((sy + 1) as f32) - cy0.max(sy as f32)).max(0.0);
+                        y_weights[i] = (wy * 256.0 + 0.5) as u32;
+                    }
                     for dx in 0..disp_w {
                         let fx0 = x0 + (dx as f32) * step_x;
                         let fx1 = fx0 + step_x;
@@ -319,21 +327,23 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
                         let cx1 = fx1.min(wf);
                         let ix0 = (cx0.floor() as usize).min(w - 1);
                         let ix1 = (cx1.ceil() as usize).clamp(ix0 + 1, w);
-                        let mut sum = 0.0f32;
-                        let mut wsum = 0.0f32;
-                        for sy in iy0..iy1 {
-                            let wy = (cy1.min((sy + 1) as f32) - cy0.max(sy as f32)).max(0.0);
-                            if wy <= 0.0 {
+                        let mut sum: u32 = 0;
+                        let mut wsum: u32 = 0;
+                        for (yi, &wy_q) in y_weights[..y_len].iter().enumerate() {
+                            if wy_q == 0 {
                                 continue;
                             }
+                            let sy = iy0 + yi;
                             for sx in ix0..ix1 {
-                                let wx = (cx1.min((sx + 1) as f32) - cx0.max(sx as f32)).max(0.0);
-                                let wt = wx * wy;
-                                sum += sample_luma(ptr, pitch, fmt, sx, sy) as f32 * wt;
-                                wsum += wt;
+                                let wx_q = ((cx1.min((sx + 1) as f32) - cx0.max(sx as f32)).max(0.0) * 256.0 + 0.5) as u32;
+                                let wt = (wx_q * wy_q) >> 8;
+                                if wt > 0 {
+                                    sum += sample_luma(ptr, pitch, fmt, sx, sy) as u32 * wt;
+                                    wsum += wt;
+                                }
                             }
                         }
-                        let v = if wsum > 0.0 { (sum / wsum).round().clamp(0.0, 255.0) as u8 } else { 0 };
+                        let v = if wsum > 0 { ((sum + (wsum >> 1)) / wsum).min(255) as u8 } else { 0 };
                         write_px(&mut fb, dx, dy, v);
                     }
                 } else {
@@ -708,6 +718,15 @@ fn main() {
         }
     });
 
+    // Comment (invariant): Pin cart_libretro to Cores {0,2} BEFORE dlopen/retro_init/retro_load_game so the spawned FreeJ2ME-Plus JVM inherits the mask and never touches Core 1 OLED_Compositor or Core 3 SCHED_FIFO 88 PipeWire audio.
+    unsafe {
+        extern "C" {
+            fn sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const usize) -> i32;
+        }
+        let mask: usize = (1usize << 0) | (1usize << 2);
+        let _ = sched_setaffinity(0, std::mem::size_of::<usize>(), &mask as *const usize);
+    }
+
     let core_c = CString::new(core_path.to_string_lossy().as_ref()).unwrap();
     let handle = unsafe { dlopen(core_c.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
     if handle.is_null() {
@@ -769,9 +788,24 @@ fn main() {
         };
         let sr_str = sample_rate.to_string();
 
+        extern "C" {
+            fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut c_void;
+        }
+
+        use std::os::unix::io::AsRawFd;
+        let shm_ptr: *mut u8 = {
+            let p = mmap(std::ptr::null_mut(), SHM_HEADER_SIZE + OLED_W * OLED_H, 3 /* PROT_READ|PROT_WRITE */, 1 /* MAP_SHARED */, shm_file.as_raw_fd(), 0);
+            if p == (!0usize as *mut c_void) {
+                std::ptr::null_mut()
+            } else {
+                p as *mut u8
+            }
+        };
+
         let mut pw_child: Option<Child> = None;
         let mut children_stopped = false;
         let mut hdr = [0u8; SHM_HEADER_SIZE];
+        let mut pcm_chunk: Vec<u8> = Vec::with_capacity(8192);
         let mut frame_seq: u32 = 0;
         let mut last_req_res: u32 = {
             let cur = rt().j2me_res.lock().unwrap().to_string_lossy().into_owned();
@@ -784,7 +818,9 @@ fn main() {
         let mut next_frame = Instant::now();
 
         while !quit_flag.load(Ordering::Relaxed) && !rt().shutdown_req.load(Ordering::Relaxed) {
-            if shm_file.seek(SeekFrom::Start(0)).is_err() || shm_file.read_exact(&mut hdr).is_err() {
+            if !shm_ptr.is_null() {
+                std::ptr::copy_nonoverlapping(shm_ptr, hdr.as_mut_ptr(), SHM_HEADER_SIZE);
+            } else if shm_file.seek(SeekFrom::Start(0)).is_err() || shm_file.read_exact(&mut hdr).is_err() {
                 break;
             }
             let flags = read_u32_le(&hdr, 12);
@@ -845,13 +881,12 @@ fn main() {
 
             retro_run();
 
-            // Flush PipeWire audio chunk
-            let pcm_chunk = {
+            // Flush PipeWire audio chunk (zero-allocation Vec swap)
+            pcm_chunk.clear();
+            {
                 let mut ab = state.audio_buf.lock().unwrap();
-                let out = ab.clone();
-                ab.clear();
-                out
-            };
+                std::mem::swap(&mut *ab, &mut pcm_chunk);
+            }
             if !muted && !pcm_chunk.is_empty() {
                 if pw_child.is_none() {
                     // Comment (audio): Use sudo -u vipxpert env XDG_RUNTIME_DIR=/run/user/1000 pw-cat matching working OS audio playback patterns in audio_settings_app.py and os_kernel.py.
@@ -896,19 +931,30 @@ fn main() {
             frame_seq = frame_seq.wrapping_add(1);
             let cur_dims = state.src_dims.load(Ordering::Relaxed);
             // Comment (invariant): Never write back host-owned control bytes (12..28, 32..44, 48..52) or concurrent keypad/zoom/res updates will be clobbered.
-            let fb_copy = {
+            if !shm_ptr.is_null() {
                 let fb = state.oled_fb.lock().unwrap();
-                *fb
-            };
-            if shm_file.seek(SeekFrom::Start(SHM_HEADER_SIZE as u64)).is_err()
-                || shm_file.write_all(&fb_copy).is_err()
-                || (cur_dims != 0 && (shm_file.seek(SeekFrom::Start(44)).is_err() || shm_file.write_all(&cur_dims.to_le_bytes()).is_err()))
-                || shm_file.seek(SeekFrom::Start(28)).is_err()
-                || shm_file.write_all(&1u32.to_le_bytes()).is_err()
-                || shm_file.seek(SeekFrom::Start(8)).is_err()
-                || shm_file.write_all(&frame_seq.to_le_bytes()).is_err()
-            {
-                break;
+                std::ptr::copy_nonoverlapping(fb.as_ptr(), shm_ptr.add(SHM_HEADER_SIZE), OLED_W * OLED_H);
+                if cur_dims != 0 {
+                    std::ptr::copy_nonoverlapping(cur_dims.to_le_bytes().as_ptr(), shm_ptr.add(44), 4);
+                }
+                std::ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), shm_ptr.add(28), 4);
+                std::sync::atomic::fence(Ordering::Release);
+                std::ptr::copy_nonoverlapping(frame_seq.to_le_bytes().as_ptr(), shm_ptr.add(8), 4);
+            } else {
+                let fb_copy = {
+                    let fb = state.oled_fb.lock().unwrap();
+                    *fb
+                };
+                if shm_file.seek(SeekFrom::Start(SHM_HEADER_SIZE as u64)).is_err()
+                    || shm_file.write_all(&fb_copy).is_err()
+                    || (cur_dims != 0 && (shm_file.seek(SeekFrom::Start(44)).is_err() || shm_file.write_all(&cur_dims.to_le_bytes()).is_err()))
+                    || shm_file.seek(SeekFrom::Start(28)).is_err()
+                    || shm_file.write_all(&1u32.to_le_bytes()).is_err()
+                    || shm_file.seek(SeekFrom::Start(8)).is_err()
+                    || shm_file.write_all(&frame_seq.to_le_bytes()).is_err()
+                {
+                    break;
+                }
             }
 
             next_frame += period;

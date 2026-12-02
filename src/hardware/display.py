@@ -308,11 +308,73 @@ class Display:
                     rcnt = (struct.unpack("<I", shm[32:36])[0] + 1) & 0x7FFFFFFF
                     shm[32:36] = struct.pack("<I", rcnt)
 
+    def _get_rust_oled_lib(self):
+        if not hasattr(self, "_rust_oled_lib"):
+            self._rust_oled_lib = None
+            try:
+                import ctypes
+                so_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "bin", "libvip_oled_fast.so"))
+                if os.path.isfile(so_path):
+                    lib = ctypes.CDLL(so_path)
+                    lib.pack_1bit_pages.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+                    lib.pack_1bit_pages.restype = None
+                    if hasattr(lib, "compile_gray_fullscreen"):
+                        lib.compile_gray_fullscreen.argtypes = [
+                            ctypes.c_char_p, ctypes.c_char_p,
+                            ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.c_char_p, ctypes.c_char_p,
+                            ctypes.c_uint32, ctypes.c_uint8,
+                            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                        ]
+                        lib.compile_gray_fullscreen.restype = ctypes.c_uint32
+                    self._rust_oled_out = ctypes.create_string_buffer(1024)
+                    self._rust_hi_buf = ctypes.create_string_buffer(1024)
+                    self._rust_ph1_buf = ctypes.create_string_buffer(1024)
+                    self._rust_lo_buf = ctypes.create_string_buffer(1024)
+                    self._rust_oled_lib = lib
+            except Exception:
+                self._rust_oled_lib = None
+        return self._rust_oled_lib
+
+    def _get_rust_dither_params(self, scaled_source: bool):
+        """Returns cached (algo_id, d_lut_bytes, tile_bytes_or_None) matching _apply_dither_img parameters."""
+        algo = getattr(self, "dither_algo", "bayer8")
+        if scaled_source and algo in ("bayer8", "bayer4", "bayer2", "cluster"):
+            algo = "ign"
+        d_lo = int(getattr(self, "dither_lo", 42))
+        d_hi = int(getattr(self, "dither_hi", 70))
+        ramp = bool(getattr(self, "dither_ramp", True))
+        lo_v = max(1, min(254, int(round(d_lo * 2.55))))
+        hi_v = max(lo_v, min(254, int(round(d_hi * 2.55))))
+        t0 = max(1, min(250, int(getattr(self, "pwm_t0", 48))))
+        t1 = max(t0 + 1, min(252, int(getattr(self, "pwm_t1", 128))))
+        t2 = max(t1 + 1, min(254, int(getattr(self, "pwm_t2", 208))))
+        ck = (algo, lo_v, hi_v, ramp, t0, t1, t2)
+        cached = getattr(self, "_rust_dither_cache", None)
+        if cached is not None and cached[0] == ck:
+            return cached[1], cached[2], cached[3]
+        # Reuse existing _apply_dither_img tile/LUT builder once per settings change
+        if getattr(self, "_dither_tile_cache", None) is None or self._dither_tile_cache[0] != (128, 64, algo, lo_v, hi_v, ramp, t0, t1, t2):
+            self._apply_dither_img(Image.new("L", (128, 64), 0), algo=algo)
+        tc = self._dither_tile_cache
+        d_lut_bytes = bytes(tc[2])
+        tile_bytes = tc[1].tobytes() if tc[1] is not None else None
+        algo_id = {"atkinson": 1, "sierra": 2, "floyd": 3}.get(algo, 0)
+        self._rust_dither_cache = (ck, algo_id, d_lut_bytes, tile_bytes)
+        return algo_id, d_lut_bytes, tile_bytes
+
     def _compile_page_buffers(self, frame, prev_compiled=None):
-        """Compiles 8 hardware pages, reusing cached transpose buffers for any 8px page whose 128 raw bytes did not change."""
+        """Compiles 8 hardware pages via native Rust libvip_oled_fast.so (with PIL fallback), reusing cached pages when unchanged."""
+        raw = frame.tobytes()
+        rlib = self._get_rust_oled_lib()
+        if rlib is not None and len(raw) == 1024:
+            out_buf = self._rust_oled_out
+            rlib.pack_1bit_pages(raw, out_buf)
+            packed = out_buf.raw
+            return [(raw[p * 128 : (p + 1) * 128], packed[p * 128 : (p + 1) * 128]) for p in range(8)]
         if not hasattr(self, "_bitrev_lut"):
             self._bitrev_lut = bytes(int(f"{i:08b}"[::-1], 2) for i in range(256))
-        raw = frame.tobytes()
         pages = []
         for p in range(8):
             base = p * 128
@@ -1118,8 +1180,83 @@ class Display:
             if not self.device:
                 return
 
-        # Multi-Shade 3-Phase Plane Compiler (Compiles ph0 [>=33%], ph1 [>=67%], and lo [100%] sub-frames)
+        # Zero-PIL Full-Screen Rust Grayscale / 3-Phase PWM / Hybrid-Dither Fast Path
         pwm_rects = getattr(self, "_pwm_rects", None)
+        fast_gray = getattr(self, "_fast_gray_frame", None)
+        if (
+            fast_gray is not None
+            and fast_gray[0] == getattr(self, "_frame_seq", 0)
+            and not pwm_rects
+            and getattr(self, "_pwm_gray_planes", None) is None
+            and getattr(self, "_shm", None) is not None
+        ):
+            rlib = self._get_rust_oled_lib()
+            if rlib is not None and hasattr(rlib, "compile_gray_fullscreen"):
+                _, g_bytes, gm, sc_src = fast_gray
+                ov_bytes = self.image.tobytes()
+                t0 = max(1, min(250, int(getattr(self, "pwm_t0", 48))))
+                t1 = max(t0 + 1, min(252, int(getattr(self, "pwm_t1", 128))))
+                t2 = max(t1 + 1, min(254, int(getattr(self, "pwm_t2", 208))))
+                _shm_b = self._shm
+                pwm_budget = struct.unpack("<I", _shm_b[36:40])[0] if len(_shm_b) >= 40 else 224
+                if not (48 <= pwm_budget <= 1024):
+                    pwm_budget = 224
+                in_dither = False
+                if gm == "hybrid":
+                    now_h = time.monotonic()
+                    hold_until = getattr(self, "_hybrid_dither_hold_until", 0.0)
+                    in_dither = getattr(self, "_hybrid_in_dither", False)
+                    if in_dither and now_h >= hold_until:
+                        self._hybrid_in_dither = False
+                        in_dither = False
+                        if pwm_budget < 256:
+                            pwm_budget = 256
+                            if len(_shm_b) >= 40:
+                                _shm_b[36:40] = struct.pack("<I", 256)
+                    elif not in_dither and pwm_budget < 80:
+                        self._hybrid_dither_hold_until = now_h + 1.0
+                        self._hybrid_in_dither = True
+                        in_dither = True
+                fast_sig = (g_bytes, ov_bytes, gm, sc_src, self.invert_mode, t0, t1, t2, pwm_budget, in_dither, getattr(self, "dither_algo", "bayer8"))
+                if fast_sig == getattr(self, "_last_fast_sig", None):
+                    return
+                self._last_fast_sig = fast_sig
+                self._last_frame_bytes = None
+                self._last_pwm_sig = None
+
+                algo_id, d_lut_b, tile_b = self._get_rust_dither_params(sc_src)
+                mode_id = {"off": 0, "dithering": 1, "pwm": 2, "hybrid": 3}.get(gm, 3)
+                z1024 = getattr(self, "_zero_1024", None)
+                if z1024 is None:
+                    z1024 = bytes(1024)
+                    self._zero_1024 = z1024
+                ov_arg = ov_bytes if ov_bytes != z1024 else None
+                res_flag = rlib.compile_gray_fullscreen(
+                    g_bytes, ov_arg, t0, t1, t2,
+                    1 if self.invert_mode else 0,
+                    mode_id, algo_id, d_lut_b, tile_b,
+                    pwm_budget, 1 if in_dither else 0,
+                    self._rust_hi_buf, self._rust_ph1_buf, self._rust_lo_buf,
+                )
+                if (res_flag & 0x100) != 0:
+                    self._hybrid_dither_hold_until = time.monotonic() + 1.0
+                    self._hybrid_in_dither = True
+                shm_pwm_flag = res_flag & 0xFF
+                w_slot = getattr(self, "_shm_write_slot", 0) ^ 1
+                self._shm_write_slot = w_slot
+                base_off = 64 if w_slot == 0 else 3136
+                _shm_b[base_off : base_off + 1024] = self._rust_hi_buf.raw
+                if shm_pwm_flag == 2:
+                    _shm_b[base_off + 1024 : base_off + 2048] = self._rust_ph1_buf.raw
+                    _shm_b[base_off + 2048 : base_off + 3072] = self._rust_lo_buf.raw
+                ver = (struct.unpack("<I", _shm_b[0:4])[0] + 1) & 0x7FFFFFFF
+                if ver == 0:
+                    ver = 1
+                _shm_b[0:20] = struct.pack("<IIIII", ver, getattr(self, "_frame_seq", 0), shm_pwm_flag, 1 if self.is_asleep else 0, w_slot)
+                return
+
+        # Multi-Shade 3-Phase Plane Compiler (Compiles ph0 [>=33%], ph1 [>=67%], and lo [100%] sub-frames)
+        self._last_fast_sig = None
         gray_planes = getattr(self, "_pwm_gray_planes", None)
         raw_bytes = self.image.tobytes()
         pwm_sig = (tuple(pwm_rects) if pwm_rects else (), gray_planes[2] if gray_planes else None)
@@ -1624,8 +1761,20 @@ class Display:
         # Universal 8-Bit Grayscale Engine (supports gray_mode: 'hybrid' [default], 'pwm', 'dithering')
         if not self.device or not self.draw:
             return
-        g_img = Image.frombytes("L", (w, h), gray_bytes)
         gm = mode_override if mode_override in ("hybrid", "pwm", "dithering", "off") else getattr(self, "gray_mode", "hybrid")
+        if (
+            x0 == 0 and y0 == 0 and w == 128 and h == 64
+            and len(gray_bytes) == 8192
+            and getattr(self, "_pwm_gray_planes", None) is None
+            and not getattr(self, "_pwm_rects", None)
+            and getattr(self, "_shm", None) is not None
+        ):
+            rlib = self._get_rust_oled_lib()
+            if rlib is not None and hasattr(rlib, "compile_gray_fullscreen"):
+                self._fast_gray_frame = (getattr(self, "_frame_seq", 0), gray_bytes, gm, bool(scaled_source))
+                self.has_active_marquee = True
+                return
+        g_img = Image.frombytes("L", (w, h), gray_bytes)
         self._gray_force_pwm = (gm == "pwm")
         self._gray_scaled_source = bool(scaled_source)
         if gm == "off":

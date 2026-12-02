@@ -70,26 +70,58 @@ class Keypad:
         self.master_poll_interval = 0.004 # 4ms inter-sweep rest (~93Hz full-matrix cadence, <10ms worst-case latency)
         self.release_debounce_sweeps = 1  # Bridge 1 transient open sweep (~9ms) so worn domes never chatter/drop
 
-    def setup(self):
-        line_config = {}
-        for r in self.ROWS:
-            line_config[r] = gpiod.LineSettings(
-                direction=Direction.OUTPUT,
-                drive=Drive.OPEN_DRAIN,
-                bias=Bias.PULL_UP,
-                output_value=Value.ACTIVE,
+    def _try_open_rust_keypad(self):
+        self._rust_kp_lib = None
+        self._rust_kp_handle = None
+        try:
+            import ctypes
+            so_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "bin", "libvip_oled_fast.so"))
+            if not os.path.isfile(so_path):
+                return False
+            lib = ctypes.CDLL(so_path)
+            if not hasattr(lib, "keypad_open"):
+                return False
+            lib.keypad_open.argtypes = [ctypes.c_char_p] + [ctypes.c_uint32] * 8
+            lib.keypad_open.restype = ctypes.c_void_p
+            lib.keypad_scan_mask.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_uint32]
+            lib.keypad_scan_mask.restype = ctypes.c_uint16
+            lib.keypad_close.argtypes = [ctypes.c_void_p]
+            lib.keypad_close.restype = None
+            handle = lib.keypad_open(
+                self.chip_path.encode("ascii"),
+                self.ROWS[0], self.ROWS[1], self.ROWS[2], self.ROWS[3],
+                self.COLS[0], self.COLS[1], self.COLS[2], self.COLS[3],
             )
-        for c in self.COLS:
-            line_config[c] = gpiod.LineSettings(
-                direction=Direction.INPUT,
-                bias=Bias.PULL_UP,
-            )
+            if handle:
+                self._rust_kp_lib = lib
+                self._rust_kp_handle = handle
+                return True
+        except Exception:
+            self._rust_kp_lib = None
+            self._rust_kp_handle = None
+        return False
 
-        self.request = gpiod.request_lines(
-            self.chip_path,
-            consumer="os-keypad",
-            config=line_config,
-        )
+    def setup(self):
+        if not self._try_open_rust_keypad():
+            line_config = {}
+            for r in self.ROWS:
+                line_config[r] = gpiod.LineSettings(
+                    direction=Direction.OUTPUT,
+                    drive=Drive.OPEN_DRAIN,
+                    bias=Bias.PULL_UP,
+                    output_value=Value.ACTIVE,
+                )
+            for c in self.COLS:
+                line_config[c] = gpiod.LineSettings(
+                    direction=Direction.INPUT,
+                    bias=Bias.PULL_UP,
+                )
+
+            self.request = gpiod.request_lines(
+                self.chip_path,
+                consumer="os-keypad",
+                config=line_config,
+            )
 
         self.is_running = True
         self._hardware_thread = threading.Thread(
@@ -123,6 +155,19 @@ class Keypad:
 
     def scan_matrix_sync(self):
         """Unconditional 3-pass batch-ioctl matrix scan across all 16 buttons returning the set of active keys with rectangle ghost guard."""
+        rhandle = getattr(self, "_rust_kp_handle", None)
+        if rhandle:
+            mask = self._rust_kp_lib.keypad_scan_mask(
+                rhandle,
+                int(self.row0_settle_time * 1_000_000),
+                int(self.settle_time * 1_000_000),
+                int(self.sample_delay * 1_000_000),
+                int(self.min_valid_samples),
+            )
+            if mask == 0:
+                return set()
+            hit_coords = [(idx >> 2, idx & 3) for idx in range(16) if (mask & (1 << idx))]
+            return self._filter_ghost_hits(hit_coords)
         if not self.request:
             return set()
 
@@ -253,5 +298,11 @@ class Keypad:
     def cleanup(self):
         self.is_running = False
         self._emit_event(None)
+        if getattr(self, "_rust_kp_handle", None):
+            try:
+                self._rust_kp_lib.keypad_close(self._rust_kp_handle)
+            except Exception:
+                pass
+            self._rust_kp_handle = None
         if self.request:
             self.request.release()
