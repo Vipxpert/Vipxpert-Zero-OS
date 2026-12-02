@@ -34,6 +34,7 @@ class Keypad:
         # Dedicated Hardware Thread & Zero-Lag Event Queue State
         self.is_running = False
         self._raw_active_key = None
+        self._raw_active_keys = set()
         self._hardware_thread = None
         self._loop = None
         self._event_queue = None
@@ -42,8 +43,9 @@ class Keypad:
         # Diagnostics
         self.debug_noise = True
 
-        # Time-Aware Edge Detection Configs
+        # Time-Aware Edge Detection Configs (Independent per-key state for simultaneous gaming input)
         self.hold_threshold = 0.8
+        self._active_keys = {}
         self.current_key = None
         self.press_time = 0.0
         self.hold_emitted = False
@@ -106,13 +108,26 @@ class Keypad:
             except Exception:
                 pass
 
+    def _filter_ghost_hits(self, hit_coords):
+        """Allows any 2 simultaneous keys (or same-row/col 3+ keys) while blocking 4th-corner rectangle ghosting on a diode-less matrix."""
+        if not hit_coords:
+            return set()
+        chars = {self.KEYMAP[r][c] for r, c in hit_coords}
+        # Comment (hardware-quirk): On a passive diode-less 4x4 matrix scanned with Drive.OPEN_DRAIN, any 2 keys (or 3+ keys sharing a single row or single column) are electrically unambiguous; only >=3 hits spanning >=2 rows and >=2 cols can form a phantom 4th-corner rectangle, so freeze to already-held keys in that case.
+        if len(hit_coords) >= 3:
+            rows_hit = {r for r, _ in hit_coords}
+            cols_hit = {c for _, c in hit_coords}
+            if len(rows_hit) >= 2 and len(cols_hit) >= 2:
+                return {k for k in self._active_keys if k in chars}
+        return chars
+
     def scan_matrix_sync(self):
-        """Unconditional 3-pass batch-ioctl matrix scan across all 16 buttons with multi-key ghost guard."""
+        """Unconditional 3-pass batch-ioctl matrix scan across all 16 buttons returning the set of active keys with rectangle ghost guard."""
         if not self.request:
-            return None
+            return set()
 
         min_hits = self.min_valid_samples
-        hits = []
+        hit_coords = []
         try:
             for r_idx, r_pin in enumerate(self.ROWS):
                 self.request.set_value(r_pin, Value.INACTIVE)
@@ -135,20 +150,69 @@ class Keypad:
                         + (1 if s2[c_idx] == Value.INACTIVE else 0)
                     )
                     if low_cnt >= min_hits:
-                        hits.append(self.KEYMAP[r_idx][c_idx])
+                        hit_coords.append((r_idx, c_idx))
         except Exception:
-            return None
+            return set()
 
-        if not hits:
-            return None
-        if len(hits) == 1:
-            return hits[0]
-        if self.current_key in hits:
-            return self.current_key
-        return None
+        return self._filter_ghost_hits(hit_coords)
+
+    def _process_scan_keys(self, pressed_keys: set, now: float):
+        """Updates independent per-key DOWN/HOLD/REPEAT/CLICK/UP state machines for simultaneous multi-key input."""
+        self._raw_active_keys = pressed_keys
+
+        # 1. Process newly pressed and continuously held keys independently
+        for k in pressed_keys:
+            st = self._active_keys.get(k)
+            if st is None:
+                self._active_keys[k] = {
+                    'press_time': now,
+                    'hold_emitted': False,
+                    'last_repeat_time': now,
+                    'repeat_delay': 0.15,
+                    'release_miss': 0,
+                }
+                self.current_key = k
+                self._emit_event(('DOWN', k))
+            else:
+                st['release_miss'] = 0
+                duration = now - st['press_time']
+                if duration >= self.hold_threshold and not st['hold_emitted']:
+                    st['hold_emitted'] = True
+                    self._emit_event(('HOLD', k))
+                if duration >= 0.25:
+                    elapsed = now - st['last_repeat_time']
+                    if elapsed >= st['repeat_delay']:
+                        ticks = min(4, max(1, int(elapsed / st['repeat_delay'])))
+                        for _ in range(ticks):
+                            self._emit_event(('REPEAT', k))
+                        st['last_repeat_time'] = now
+                        st['repeat_delay'] = max(0.020, st['repeat_delay'] * 0.7)
+
+        # 2. Debounce and emit CLICK + UP for any released keys without affecting other still-held keys
+        released_now = []
+        for k, st in list(self._active_keys.items()):
+            if k not in pressed_keys:
+                if st['release_miss'] < self.release_debounce_sweeps:
+                    st['release_miss'] += 1
+                else:
+                    released_now.append((k, st['hold_emitted']))
+                    del self._active_keys[k]
+
+        for k, was_hold in released_now:
+            if not was_hold:
+                self._emit_event(('CLICK', k))
+            self._emit_event(('UP', k))
+
+        if self._active_keys:
+            if self.current_key not in self._active_keys:
+                self.current_key = next(reversed(self._active_keys))
+            self._raw_active_key = self.current_key
+        else:
+            self.current_key = None
+            self._raw_active_key = None
 
     def _hardware_scan_loop(self):
-        """Deterministic edge/hold/repeat state machine pinned to Cores 0,2 feeding poll_keys with 0ms polling lag."""
+        """Deterministic multi-key edge/hold/repeat state machine pinned to Cores 0,2 feeding poll_keys with 0ms polling lag."""
         # Comment (invariant): Pin KeypadScanner strictly to Cores 0,2 and push validated transitions into _event_queue via call_soon_threadsafe so fast <20ms taps on R1/R2/C1 never vanish between poll sleeps and GPIO ioctls never touch Core 1 or Core 3.
         try:
             os.sched_setaffinity(0, {0, 2})
@@ -156,52 +220,11 @@ class Keypad:
             pass
 
         while self.is_running:
-            raw_key = self.scan_matrix_sync()
-            self._raw_active_key = raw_key
-            now = time.monotonic()
-
-            if raw_key is not None:
-                self._release_miss_count = 0
-                if raw_key != self.current_key:
-                    if self.current_key is not None:
-                        if not self.hold_emitted:
-                            self._emit_event(('CLICK', self.current_key))
-                        self._emit_event(('UP', self.current_key))
-                    self.current_key = raw_key
-                    self.press_time = now
-                    self.hold_emitted = False
-                    self.last_repeat_time = now
-                    self.current_repeat_delay = 0.15
-                    self._emit_event(('DOWN', raw_key))
-                else:
-                    duration = now - self.press_time
-                    if duration >= self.hold_threshold and not self.hold_emitted:
-                        self.hold_emitted = True
-                        self._emit_event(('HOLD', raw_key))
-                    if duration >= 0.25:
-                        elapsed = now - self.last_repeat_time
-                        if elapsed >= self.current_repeat_delay:
-                            ticks = min(4, max(1, int(elapsed / self.current_repeat_delay)))
-                            for _ in range(ticks):
-                                self._emit_event(('REPEAT', raw_key))
-                            self.last_repeat_time = time.monotonic()
-                            self.current_repeat_delay = max(0.020, self.current_repeat_delay * 0.7)
-            else:
-                if self.current_key is not None:
-                    if self._release_miss_count < self.release_debounce_sweeps:
-                        self._release_miss_count += 1
-                    else:
-                        released = self.current_key
-                        was_hold = self.hold_emitted
-                        self.current_key = None
-                        self.hold_emitted = False
-                        self._release_miss_count = 0
-                        if not was_hold:
-                            self._emit_event(('CLICK', released))
-                        self._emit_event(('UP', released))
+            pressed_keys = self.scan_matrix_sync()
+            self._process_scan_keys(pressed_keys, time.monotonic())
 
             sleep_time = self.master_poll_interval
-            if hasattr(self, 'ui_manager') and getattr(self.ui_manager, 'is_screen_off', False) and self.current_key is None:
+            if hasattr(self, 'ui_manager') and getattr(self.ui_manager, 'is_screen_off', False) and not self._active_keys:
                 sleep_time = 0.030  # ~33Hz low-power wake scan (<36ms '*' wake response)
             time.sleep(sleep_time)
 
