@@ -1,4 +1,4 @@
-<!-- llm_harness_notes_next_id: 21 -->
+<!-- llm_harness_notes_next_id: 22 -->
 - [N001] [I2C0/PWM Invariants] Keep TWI0_CCR=0x90 (800kHz) with <=8-msg chunked i2c_rdwr bursts and 0x1C=0x01 (TWI0_SRST) recovery; never use 0x88 (1.2MHz) or unchunked bursts in live OS (causes Errno 110 6.2s lockups and PCM5122/BT audio loss), never inject 0xA8=0x0F into multi-page chunked flushes, and never overwrite user-calibrated oled_pwm_dt (0.006451948) in vipxpert_os.db.
 - [N002] | [MV Bug Tracker: RESOLVED / Unprioritized] || Bug A (VISUALLY RESOLVED, unprioritized): Bad Apple MV gray looks fine with deterministic Hybrid PWM + shm[36:40] fix (R-830: 1238/1238 zero-slip steady sub-frames, lock=0.02..0.06ms; rare ph=2 heavy scene-cut ov when mot>cap unprioritized). Bug B (RESOLVED): Core-1 audio/IRQ isolation. Bug C (RESOLVED): removed AVRCP Duration clamp.
 - [N003] | [Todo & Backlog] || All current items completed (DRY hold-# search, README.md, Recent thumbnail gray-to-white fix).
@@ -10,3 +10,4 @@
 - [N010] [own: pwm_mv_fix] Research Workflow (ChatGPT Web/GitHub Relay) || When external web docs or GitHub repos (e.g. cava, corrscope, foobar2000, Voxengo SPAN, FabFilter Pro-Q) are needed and direct search is restricted, ask the user to query ChatGPT to browse/analyze target websites and repos freely for exact standardized implementations.
 - [N019] pin | [UI Architecture: DRY] All UI solutions must be DRY — never duplicate UI widgets, layout logic, menus, or interaction patterns across apps/scenes; always extract and reuse shared components.
 - [N020] [own: ui_ir_ux_readme] | Post-work OLED tests: (1) Voice Eyes Wake "Hello Echo" + >20-char marquee scroll, (2) Judge mode 1-liners, (3) Voice Match noise cal + 3x MFCC enroll + Live Match Test + Voice Gate
+- [N021] [own: cart_launcher_icons] Todo: Fix title scrolling lag in game browser (CartridgeLauncherApp / IconDockCarousel)
