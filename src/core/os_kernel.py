@@ -949,14 +949,26 @@ class OSKernel:
                     if p_int == oled_pid:
                         continue
                     c_name = open(comm_p).read().strip()
-                    target_cpus = {0, 2} if (p_int == my_pid or c_name in ("bluetoothd", "wireplumber", "pipewire-pulse")) else None
-                    if target_cpus is not None:
-                        for te in os.listdir(f"/proc/{p_int}/task"):
-                            if te.isdigit() and int(te) != oled_pid:
-                                try:
+                    if c_name in ("pipewire", "cart_libretro", "cart_wasm4", "java"):
+                        continue
+                    # Comment (invariant): Evict all userland daemons and AI/audio helper workers (llama-server, parec, pw-loopback, Vosk python, dbus-daemon, journald) off isolated Core 1 onto Cores {0,2} so OLED_Compositor never drops visualizer frames (PR-1631).
+                    is_userland = True
+                    try:
+                        if not os.readlink(f"/proc/{p_int}/exe"):
+                            is_userland = False
+                    except Exception:
+                        is_userland = False
+                    if not is_userland:
+                        continue
+                    target_cpus = {0, 2}
+                    for te in os.listdir(f"/proc/{p_int}/task"):
+                        if te.isdigit() and int(te) != oled_pid:
+                            try:
+                                cur_aff = os.sched_getaffinity(int(te))
+                                if 1 in cur_aff and cur_aff != {1}:
                                     os.sched_setaffinity(int(te), target_cpus)
-                                except Exception:
-                                    pass
+                            except Exception:
+                                pass
                 except Exception:
                     pass
         except Exception as e:
@@ -1032,6 +1044,33 @@ class OSKernel:
                 if "alsa_output.platform-soc_ahub0" not in stdout.decode("utf-8", errors="ignore"):
                     print("[OSKernel] Watchdog: ahub0 PipeWire sink vanished mid-session; triggering self-heal...", flush=True)
                     await self._enforce_audio_routing()
+
+                # Guard against PipeWire client/memfd RSS bloat (>120MB when no audio is actively playing)
+                try:
+                    arb = getattr(self, "media_arbiter", None)
+                    arb_idle = (not arb) or (getattr(arb, "active_source", "NONE") == "NONE")
+                    if arb_idle:
+                        for _p in os.listdir("/proc"):
+                            if _p.isdigit():
+                                try:
+                                    if open(f"/proc/{_p}/comm").read().strip() == "pipewire":
+                                        rss_pages = int(open(f"/proc/{_p}/statm").read().split()[1])
+                                        rss_mb = (rss_pages * 4096) / (1024 * 1024)
+                                        if rss_mb > 120.0:
+                                            print(f"[OSKernel] Watchdog: PipeWire RSS leaked to {rss_mb:.1f}MB while idle; recycling audio graph...", flush=True)
+                                            rec = await asyncio.create_subprocess_shell(
+                                                "runuser -u vipxpert -- env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus systemctl --user restart pipewire wireplumber pipewire-pulse",
+                                                stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+                                            )
+                                            await rec.communicate()
+                                            await asyncio.sleep(1.5)
+                                            await self._enforce_audio_routing()
+                                            await self.ui_manager.sync_exclusive_volumes(force=True)
+                                        break
+                                except Exception:
+                                    pass
+                except Exception:
+                    pass
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -1131,22 +1170,42 @@ class OSKernel:
                 except Exception:
                     wlan_up = False
 
-                # Comment (invariant): Never pin sshd/.vscode-server/copilot to Core 3! Core 3 runs PipeWire's SCHED_FIFO 88 data-loop.0 + I2S DMA IRQs, and 80% CPU bursts from VSCode/SSH on Core 3 caused Bluetooth A2DP audio hiccups (P-500). Confine dev/SSH background trees + late-spawned main.py threads strictly to Core 0.
+                # Comment (invariant): Never pin sshd/.vscode-server/copilot to Core 3! Core 3 runs PipeWire's SCHED_FIFO 88 data-loop.0 + I2S DMA IRQs, and 80% CPU bursts from VSCode/SSH on Core 3 caused Bluetooth A2DP audio hiccups (P-500). Confine dev/SSH background trees strictly to Core 0, and always shield isolated Core 1 (OLED_Compositor) from late-spawned workers (llama-server, Vosk STT, parec, pw-loopback) onto Cores {0,2} (PR-1631).
+                import os as _os
+                if (_os.cpu_count() or 1) >= 4:
+                    _my_pid_s = str(_os.getpid())
+                    _disp_proc = getattr(getattr(self, "display", None), "_render_proc", None)
+                    _oled_pid_s = str(getattr(_disp_proc, "pid", -1)) if _disp_proc else "-1"
+                    for _pid_s in _os.listdir("/proc"):
+                        if not _pid_s.isdigit() or _pid_s == _oled_pid_s:
+                            continue
+                        try:
+                            if _pid_s == _my_pid_s:
+                                for _tid_s in _os.listdir(f"/proc/{_pid_s}/task"):
+                                    if _tid_s.isdigit() and _os.sched_getaffinity(int(_tid_s)) != {0, 2}:
+                                        _os.sched_setaffinity(int(_tid_s), {0, 2})
+                                continue
+                            with open(f"/proc/{_pid_s}/cmdline", "rb") as _cf:
+                                _cmd = _cf.read().decode("utf-8", errors="ignore")
+                            if not _cmd:
+                                continue
+                            if any(_k in _cmd for _k in ("llama-server", "vosk", "parec", "pw-loopback", "piper")):
+                                _tdir = f"/proc/{_pid_s}/task"
+                                for _tid_s in (_os.listdir(_tdir) if _os.path.isdir(_tdir) else (_pid_s,)):
+                                    if _tid_s.isdigit():
+                                        _tid = int(_tid_s)
+                                        if 1 in _os.sched_getaffinity(_tid):
+                                            _os.sched_setaffinity(_tid, {0, 2})
+                        except Exception:
+                            pass
+
                 if wlan_up and _has_active_ssh():
                     ssh_idle_since = None
                     vsc_reaped = False
-                    import os as _os
-                    _my_pid_s = str(_os.getpid())
                     for _pid_s in _os.listdir("/proc"):
                         if not _pid_s.isdigit():
                             continue
                         try:
-                            if _pid_s == _my_pid_s:
-                                _ui_aff = {0, 2} if (_os.cpu_count() or 1) >= 4 else {0}
-                                for _tid_s in _os.listdir(f"/proc/{_pid_s}/task"):
-                                    if _tid_s.isdigit() and _os.sched_getaffinity(int(_tid_s)) != _ui_aff:
-                                        _os.sched_setaffinity(int(_tid_s), _ui_aff)
-                                continue
                             with open(f"/proc/{_pid_s}/cmdline", "rb") as _cf:
                                 _cmd = _cf.read().decode("utf-8", errors="ignore")
                             if any(_k in _cmd for _k in (".vscode-server", "copilot", "ripgrep", "/rg\x00", "sshd:")):

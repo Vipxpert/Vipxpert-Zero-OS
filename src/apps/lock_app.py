@@ -1044,6 +1044,14 @@ finally:
                     self.viz_fast_m = [max(0.0, b - 0.05) for b in self.viz_bins]
                     self.viz_fast_l = self.viz_fast_m
                     self.viz_fast_r = self.viz_fast_m
+                # Wake event-driven compositor in 0ms from AudioVizIPC thread via call_soon_threadsafe
+                self.ui.needs_render = True
+                ev = getattr(self.ui, "_render_event", None)
+                if ev is not None:
+                    try:
+                        ev._loop.call_soon_threadsafe(ev.set)
+                    except Exception:
+                        pass
         except Exception:
             pass
         finally:

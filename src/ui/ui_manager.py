@@ -757,11 +757,13 @@ class UIManager:
             return
 
         # Comment (optimization): Execute all pending wpctl set-volume commands in one runuser/sh invocation instead of up to 4 sequential sudo forks per pass, cutting subprocess overhead by ~75% while tracking per-target exit codes.
+        # Comment (invariant): WirePlumber cubes its volume argument into linear channelVolumes (1.5 -> 1.5^3 = 3.375x = +10.57 dB!), causing massive +10.6 dB clipping at 150% (PR-1637); apply cube-root for vol > 1.0 so 150% yields exact 1.50x (+3.52 dB) linear amplitude while preserving natural perceptual taper <= 1.0.
         parts = []
         for idx, (tid, vol, lim) in enumerate(pending):
+            hw_vol = (vol ** (1.0 / 3.0)) if vol > 1.0 else vol
             q_lim = shlex.quote(lim)
             q_tid = shlex.quote(tid)
-            q_vol = shlex.quote(f"{vol}")
+            q_vol = shlex.quote(f"{hw_vol:.6f}")
             parts.append(f"wpctl set-volume -l {q_lim} {q_tid} {q_vol} >/dev/null 2>&1 && printf 'OK:%d\\n' {idx} || printf 'ERR:%d\\n' {idx}")
         shell_script = "; ".join(parts)
 
@@ -1199,6 +1201,19 @@ class UIManager:
                 batch_targets.append((self.usb_stream_id, usb_vol, "3.0"))
 
             await self._set_wpctl_volumes_batch(batch_targets, force=force)
+
+            # Sync MPV 32-bit float peak ceiling so >100% boost never clips fixed-point S32LE ALSA sinks
+            if arb and getattr(arb, "local_audio", None):
+                sink_lin = 1.0
+                for t_id, t_vol, _t_lim in batch_targets:
+                    if t_id == "@DEFAULT_AUDIO_SINK@":
+                        sink_lin = t_vol if t_vol > 1.0 else (t_vol ** 3)
+                        break
+                mpv_lin = mpv_vol if mpv_vol > 1.0 else (mpv_vol ** 3)
+                eff_mpv_gain = mpv_lin * sink_lin
+                if force:
+                    arb.local_audio._last_headroom_af = None
+                await arb.local_audio.sync_headroom_ceiling(eff_mpv_gain)
 
     async def adjust_pi_volume(self, delta: int):
         """Tracks volume globally, routing commands to streams or sinks depending on the 3-way Exclusive Mode state."""

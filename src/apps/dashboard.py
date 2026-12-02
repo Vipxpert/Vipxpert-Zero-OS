@@ -163,28 +163,31 @@ class DashboardApp(BaseApp):
 
     async def update(self):
         """Invoked by the UI Manager telemetry loop every 1 second."""
-        # Decouple synchronous metric gathering (IP/Temp) from the UI thread to prevent 25ms lag spikes
         if not hasattr(self, '_metric_task_running') or not self._metric_task_running:
             self._metric_task_running = True
-            
+            prev_metrics = (self.cpu_temp, self.ram_usage)
+
             async def background_fetch():
                 try:
                     await asyncio.to_thread(self._refresh_metrics)
+                    if (self.cpu_temp, self.ram_usage) != prev_metrics:
+                        self.ui.request_render()
                 except Exception:
                     pass
                 finally:
                     self._metric_task_running = False
             asyncio.create_task(background_fetch())
-            
-        # Ensure fallback attributes exist during the very first boot frame 
-        # before the background thread finishes its first sweep.
+
         if getattr(self, 'ip4_address', None) is None:
             self.ip4_address = "Loading..."
             self.cpu_temp = "--.-°C"
+            self.ui.request_render()
         if getattr(self.ui, 'pi_volume_str', None) is None and not getattr(self, '_vol_init_sent', False):
             self._vol_init_sent = True
             asyncio.create_task(self.ui.adjust_pi_volume(0))
-        self.ui.request_render()
+        media = self.ui.media_arbiter.get_now_playing() if getattr(self.ui, 'media_arbiter', None) else {}
+        if str(media.get('status', 'stopped')) == 'playing':
+            self.ui.request_render()
 
     def _build_layout(self):
         """Compiles dashboard rows and time-driven marquee slices on every compositor frame."""

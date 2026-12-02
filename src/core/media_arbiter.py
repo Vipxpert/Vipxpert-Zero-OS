@@ -34,8 +34,10 @@ class LocalAudioDaemon:
             
         # Comment (invariant): vipxpert_os.service runs as root while PipeWire runs under user vipxpert (/run/user/1000); drop to vipxpert with XDG_RUNTIME_DIR=/run/user/1000 so MPV connects to PipeWire instead of failing silently on /run/user/0.
         env = os.environ.copy()
+        # Comment (invariant): Force 32-bit float PCM output (--audio-format=float) from MPV into PipeWire so sub-sample decoding peaks are never truncated to integer s16/s32 inside MPV before gain staging.
         mpv_args = [
             'mpv', '--idle', '--no-video', '--vo=null', '--ao=pulse',
+            '--audio-format=float', '--replaygain=no',
             '--loop-playlist=force', f'--input-ipc-server={self.socket_path}'
         ]
         if os.geteuid() == 0:
@@ -138,6 +140,23 @@ class LocalAudioDaemon:
             await writer.wait_closed()
         except Exception:
             pass
+
+    async def sync_headroom_ceiling(self, effective_gain: float):
+        """
+        Keeps <=100% playback 100% bit-exact (empty af chain), while engaging a transparent 5ms lookahead
+        32-bit float peak ceiling whenever effective linear gain > 1.0 so boosted peaks never hard-clip S32LE DACs.
+        """
+        g = round(float(effective_gain), 4)
+        if g <= 1.005:
+            target_af = ""
+        else:
+            # Ceiling in MPV's float output so (sample * g) <= 0.985 before PipeWire's float32 -> S32LE quantizer
+            lim_ceil = max(0.30, min(0.985, round(0.985 / g, 4)))
+            target_af = f"lavfi=[alimiter=limit={lim_ceil}:level=false:asc=true:attack=5:release=50]"
+        if getattr(self, "_last_headroom_af", None) == target_af:
+            return
+        self._last_headroom_af = target_af
+        await self.send_command(["set_property", "af", target_af])
 
 
 class MediaArbiter:
