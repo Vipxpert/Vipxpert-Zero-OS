@@ -48,6 +48,7 @@ class VoiceSTTService:
         self.rms_level = 0.0
         self.status_text = "Idle"
         self.status_until = 0.0
+        self._piper_rate = None
         self.loop = None
         self._listener = None
 
@@ -174,7 +175,7 @@ class VoiceSTTService:
             return
         if wake_only:
             n = self.get_name().lower()
-            phrases = [f"hey {n}", f"hello {n}", f"hi {n}", f"okay {n}", n, "[unk]"]
+            phrases = [f"hey {n}", f"hello {n}", f"hi {n}", f"yo {n}", f"ok {n}", f"okay {n}", n, "[unk]"]
             g_str = json.dumps(phrases)
         else:
             g_str = "[]"
@@ -333,17 +334,24 @@ class VoiceSTTService:
                 continue
             if msg.get("ready"):
                 self._ready = True
-                if self.get_mode() == "wake":
+                mode = self.get_mode()
+                if mode == "wake":
                     self.set_wake_grammar(True)
                     self.status_text = f"Say Hey {self.get_name()}"
                 else:
                     self.set_wake_grammar(False)
-                    self.status_text = "Listening..."
+                    self.status_text = "Judging..." if mode == "judge" else "Listening..."
                 continue
             if self.get_mode() == "wake" and not self._llm_busy and self._active_until > 0.0 and time.monotonic() > self._active_until:
                 self._active_until = 0.0
                 self.set_wake_grammar(True)
                 self.status_text = f"Say Hey {self.get_name()}"
+                self.status_until = time.monotonic() + 2.5
+                if self._listener:
+                    try:
+                        self._listener(self.status_text, "idle", 1.0)
+                    except Exception:
+                        pass
             if self._muted or self._speaking:
                 self.rms_level = 0.0
                 continue
@@ -358,9 +366,11 @@ class VoiceSTTService:
                     except Exception:
                         raw_utt = b""
                 self._dispatch_voice_text(msg["text"], raw_utt)
-            elif "partial" in msg:
-                self.status_text = msg["partial"][-20:]
-                self.status_until = time.monotonic() + 2.0
+            elif "partial" in msg and not self._wake_grammar_locked and not self._llm_busy:
+                pt = msg["partial"].replace("[unk]", "").strip()
+                if pt:
+                    self.status_text = f"~ {pt}"
+                    self.status_until = time.monotonic() + 1.5
 
     def _dispatch_voice_text(self, text: str, raw_pcm: bytes = b""):
         if self._speaking:
@@ -528,14 +538,25 @@ class VoiceSTTService:
                 "cache_prompt": True,
                 "chat_template_kwargs": {"enable_thinking": False},
             }).encode("utf-8")
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.LLM_PORT}/v1/chat/completions",
-                data=payload,
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
-            with urllib.request.urlopen(req, timeout=25.0) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+            data = None
+            deadline = time.monotonic() + 6.5
+            while True:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{self.LLM_PORT}/v1/chat/completions",
+                    data=payload,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=25.0) as resp:
+                        data = json.loads(resp.read().decode("utf-8", errors="ignore"))
+                    break
+                except Exception as exc:
+                    code = getattr(exc, "code", None)
+                    if time.monotonic() < deadline and (code == 503 or isinstance(exc, urllib.error.URLError)):
+                        time.sleep(0.5)
+                        continue
+                    raise
             reply = (data.get("choices", [{}])[0].get("message", {}).get("content") or "").strip()
             reply = re.sub(r"<think>.*?</think>", "", reply, flags=re.DOTALL).strip()
             reply = " ".join(reply.split())
@@ -588,6 +609,20 @@ class VoiceSTTService:
             self.set_muted(False)
             self._llm_busy = False
 
+    def _get_piper_rate(self) -> int:
+        if self._piper_rate is not None:
+            return self._piper_rate
+        rate = 16000
+        cfg_path = f"{self.PIPER_MODEL}.json"
+        if os.path.isfile(cfg_path):
+            try:
+                with open(cfg_path, "r", encoding="utf-8") as f:
+                    rate = int((json.load(f).get("audio") or {}).get("sample_rate") or 16000)
+            except Exception:
+                rate = 16000
+        self._piper_rate = rate
+        return rate
+
     def _speak_piper(self, text: str):
         if not (os.path.isfile(self.PIPER_BIN) and os.path.isfile(self.PIPER_MODEL)):
             return
@@ -602,7 +637,7 @@ class VoiceSTTService:
                 stderr=subprocess.DEVNULL,
                 env=env,
             )
-            play_cmd = ["pw-cat", "--playback", "--rate", "16000", "--channels", "1", "--format", "s16", "-"]
+            play_cmd = ["pw-cat", "--playback", "--rate", str(self._get_piper_rate()), "--channels", "1", "--format", "s16", "-"]
             if os.geteuid() == 0:
                 play_cmd = ["runuser", "-u", "vipxpert", "--", "env", "XDG_RUNTIME_DIR=/run/user/1000"] + play_cmd
             p_play = subprocess.Popen(
@@ -653,8 +688,11 @@ class VoiceEyesApp(BaseApp):
         self._loop = None
 
         # Eye animation state
+        # Comment (invariant): _draw_state() and 4/6 mood preview hotkeys read and write _status_until and _status_text; keep both initialized.
         self._mood = "idle"
         self._mood_until = 0.0
+        self._status_text = ""
+        self._status_until = 0.0
         self._gaze_x = 0.0
         self._gaze_y = 0.0
         self._target_gaze_x = 0.0
@@ -760,12 +798,17 @@ class VoiceEyesApp(BaseApp):
         # Keep compositor smoothly animating at frame_interval while app is open
         self.display.has_active_marquee = True
 
-        # Reset timed moods back to idle
+        # Keep display awake while actively conversing, thinking, speaking, or receiving speech
+        svc = getattr(self, "_svc", None)
+        if self._running and svc and (svc._llm_busy or svc._speaking or (self._mic_enabled and svc.rms_level > 0.12)):
+            self.ui.last_activity = time.time()
+
+        # Reset timed moods and local status preview back to idle
         if self._mood != "idle" and self._mood_until > 0 and now > self._mood_until:
             self._mood = "idle"
         if self._status_until > 0 and now > self._status_until:
             self._status_until = 0.0
-            self._status_text = "Listening..." if self._mic_enabled else "Mic Off [5=Listen]"
+            self._status_text = ""
 
         # Smooth gaze saccades
         if now >= self._next_saccade:
@@ -858,7 +901,9 @@ class VoiceEyesApp(BaseApp):
             bx = (128 - bar_w) // 2
             draw.rectangle((bx, 49, bx + bar_w, 50), fill=255)
 
-        if not self._mic_enabled:
+        if now < self._status_until and self._status_text:
+            status = self._status_text
+        elif not self._mic_enabled:
             status = "Mic Off [5=On]"
         elif svc:
             if now < svc.status_until or not svc._ready:
@@ -1227,6 +1272,7 @@ class VoiceMatchApp(ListMenuApp):
             await self.show_toast("Mic read failed")
 
     async def _enroll_voice(self):
+        import audioop
         import numpy as np
         name = self._svc.get_name()
         was_running = self._svc.is_running
@@ -1234,13 +1280,19 @@ class VoiceMatchApp(ListMenuApp):
             self._svc.set_muted(True)
         gain = self._svc.get_gain()
         vecs = []
+        peak_rms = 0.0
         prompts = (f"1/3: Hey {name}", f"2/3: Hello {name}", f"3/3: Talk normal")
-        for p_txt in prompts:
+        for idx, p_txt in enumerate(prompts, start=1):
             await self.show_toast(p_txt, duration=2.4)
             raw = await asyncio.to_thread(_capture_mic_pcm, 2.2, gain)
+            if raw:
+                peak_rms = max(peak_rms, min(1.0, (audioop.rms(raw, 2) / 32768.0) * 10.0))
             v = extract_voiceprint(raw)
             if v is not None:
                 vecs.append(np.array(v, dtype=np.float32))
+                await self.show_toast(f"{idx}/3 Captured!", duration=0.7)
+            else:
+                await self.show_toast(f"{idx}/3 Weak mic", duration=0.7)
         if was_running:
             self._svc.set_muted(False)
         if len(vecs) >= 2:
@@ -1252,7 +1304,7 @@ class VoiceMatchApp(ListMenuApp):
                 self._refresh_menu(preserve_cursor=True)
                 await self.show_toast("Voice Enrolled!")
                 return
-        await self.show_toast("Too quiet, retry")
+        await self.show_toast(f"Quiet ({int(peak_rms * 100)}%) retry")
 
     async def _open_live_test(self):
         tester = VoiceMatchTestApp(self.display, self.ui, self.db, return_parent=self.parent_app_id)
