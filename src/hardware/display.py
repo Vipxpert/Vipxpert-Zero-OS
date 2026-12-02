@@ -656,8 +656,24 @@ class Display:
                     _cgf.write(f"{my_pid}\n")
             except Exception:
                 pass
+            # Comment (invariant): Route Wi-Fi SDIO (4021000.mmc) IRQ to Core 0 (0x1) and SD card (4020000.mmc) IRQ to Core 2 (0x4) so SSH network packets and J2ME .jar SD reads never interrupt Core 3 RT audio or Core 1 OLED_Compositor.
+            try:
+                with open("/proc/interrupts", "r") as irqf:
+                    for iln in irqf:
+                        if "4021000.mmc" in iln or "sunxi-mmc" in iln:
+                            irq_num = iln.split(":")[0].strip()
+                            irq_int = int(irq_num) if irq_num.isdigit() else -1
+                            target_mask = "1\n" if (irq_int == 301 or "4021000.mmc" in iln) else ("4\n" if irq_int == 302 else None)
+                            if target_mask:
+                                try:
+                                    with open(f"/proc/irq/{irq_num}/smp_affinity", "w") as af:
+                                        af.write(target_mask)
+                                except Exception:
+                                    pass
+            except Exception:
+                pass
             # Comment (invariant): Keep OLED_Compositor in SCHED_OTHER at nice(-20) on isolated Core 1 (never SCHED_FIFO); CONFIG_RT_GROUP_SCHED=y rejects sched_rt_runtime_us=-1 (R-322), causing the kernel RT throttler to freeze SCHED_FIFO for 51..58ms (DR-329), whereas SCHED_OTHER is exempt from RT throttling while Core 1 is isolated from OS/audio/IRQ300.
-            # Comment (invariant): Pin all parent OS threads and system audio/Bluetooth daemons (pipewire, wireplumber, pipewire-pulse, bluetoothd, mpv) to Cores {0, 2, 3} so SCHED_FIFO 80 on Core 1 never starves PipeWire/WirePlumber A2DP audio data-loops.
+            # Comment (invariant): Lock pipewire-pulse (data-loop at FIFO 83, main thread at nice -11) and pipewire data-loop (FIFO 88) strictly onto Core 3 ({3}), while keeping parent OS / wireplumber / bluetoothd / mpv on Cores {0, 2} so SSH/JVM spikes on {0, 2} never preempt ALSA/Pulse audio.
             for comm_p in glob.glob("/proc/[0-9]*/comm"):
                 try:
                     p_str = comm_p.split("/")[2]
@@ -665,11 +681,43 @@ class Display:
                     if p_int == my_pid:
                         continue
                     c_name = open(comm_p).read().strip()
-                    if p_int == parent_pid or c_name in ("pipewire", "wireplumber", "pipewire-pulse", "bluetoothd", "mpv"):
+                    if c_name == "pipewire-pulse":
+                        try:
+                            with open("/sys/fs/cgroup/cgroup.procs", "w") as _pwcg:
+                                _pwcg.write(f"{p_int}\n")
+                        except Exception:
+                            pass
+                        for te in os.listdir(f"/proc/{p_int}/task"):
+                            if te.isdigit():
+                                tid_i = int(te)
+                                try:
+                                    t_nm = open(f"/proc/{p_int}/task/{te}/comm").read().strip()
+                                    os.sched_setaffinity(tid_i, {3})
+                                    if t_nm.startswith("data-loop"):
+                                        os.sched_setscheduler(tid_i, os.SCHED_FIFO, os.sched_param(83))
+                                    else:
+                                        os.sched_setscheduler(tid_i, os.SCHED_OTHER, os.sched_param(0))
+                                        os.setpriority(os.PRIO_PROCESS, tid_i, -11)
+                                except Exception:
+                                    pass
+                    elif c_name == "pipewire":
+                        for te in os.listdir(f"/proc/{p_int}/task"):
+                            if te.isdigit():
+                                tid_i = int(te)
+                                try:
+                                    t_nm = open(f"/proc/{p_int}/task/{te}/comm").read().strip()
+                                    if t_nm.startswith("data-loop"):
+                                        os.sched_setaffinity(tid_i, {3})
+                                        os.sched_setscheduler(tid_i, os.SCHED_FIFO, os.sched_param(88))
+                                    else:
+                                        os.sched_setaffinity(tid_i, {0, 2})
+                                except Exception:
+                                    pass
+                    elif p_int == parent_pid or c_name in ("wireplumber", "bluetoothd", "mpv"):
                         for te in os.listdir(f"/proc/{p_int}/task"):
                             if te.isdigit() and int(te) != my_pid:
                                 try:
-                                    os.sched_setaffinity(int(te), {0, 2, 3})
+                                    os.sched_setaffinity(int(te), {0, 2})
                                 except Exception:
                                     pass
                 except Exception:
