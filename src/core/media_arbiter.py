@@ -494,22 +494,39 @@ class MediaArbiter:
             "pkill -9 -f 'tools/adb_audio_bridge.py' 2>/dev/null || true",
             stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
         )
-        import glob
+        cached_usb_sig = None
+        has_adb_hw = False
         while True:
             usb_mode = self.db.get_setting("usb_audio_mode", "auto")
-            has_adb_hw = False
-            if usb_mode != "off":
-                for if_dir in glob.glob("/sys/bus/usb/devices/*:*"):
-                    try:
-                        if (
-                            open(os.path.join(if_dir, "bInterfaceClass")).read().strip().lower() == "ff"
-                            and open(os.path.join(if_dir, "bInterfaceSubClass")).read().strip().lower() == "42"
-                            and open(os.path.join(if_dir, "bInterfaceProtocol")).read().strip().lower() == "01"
-                        ):
-                            has_adb_hw = True
-                            break
-                    except Exception:
-                        continue
+            if usb_mode == "off":
+                cached_usb_sig = ("off",)
+                has_adb_hw = False
+            else:
+                try:
+                    usb_entries = tuple(sorted(os.listdir("/sys/bus/usb/devices")))
+                except Exception:
+                    usb_entries = ()
+                sig = (usb_mode, usb_entries)
+                if sig != cached_usb_sig:
+                    cached_usb_sig = sig
+                    has_adb_hw = False
+                    for entry in usb_entries:
+                        if ":" not in entry:
+                            continue
+                        if_dir = os.path.join("/sys/bus/usb/devices", entry)
+                        try:
+                            with open(os.path.join(if_dir, "bInterfaceClass")) as f_c, \
+                                 open(os.path.join(if_dir, "bInterfaceSubClass")) as f_s, \
+                                 open(os.path.join(if_dir, "bInterfaceProtocol")) as f_p:
+                                if (
+                                    f_c.read().strip().lower() == "ff"
+                                    and f_s.read().strip().lower() == "42"
+                                    and f_p.read().strip().lower() == "01"
+                                ):
+                                    has_adb_hw = True
+                                    break
+                        except Exception:
+                            continue
             if usb_mode == "off" or not has_adb_hw:
                 if self._adb_bridge_proc and self._adb_bridge_proc.returncode is None:
                     try:

@@ -220,7 +220,21 @@ class OSKernel:
                     rem = frame_interval - (time.monotonic() - self.ui_manager.last_render_time)
                     await asyncio.sleep(max(0.0008, min(0.015, rem * 0.85)))
             else:
-                await asyncio.sleep(0.015)
+                # Comment (optimization): Wait on _render_event (bounded by next_marquee_wake or 0.25s) instead of polling at 66.7Hz when the screen is static, preserving 0ms wakeup latency on input/render requests.
+                ev = getattr(self.ui_manager, '_render_event', None)
+                if ev is None:
+                    ev = asyncio.Event()
+                    self.ui_manager._render_event = ev
+                ev.clear()
+                if self.ui_manager.needs_render or getattr(self.display, 'has_active_marquee', False):
+                    continue
+                now_w = time.monotonic()
+                nw = getattr(self.display, 'next_marquee_wake', 0.0)
+                wait_s = max(0.002, min(0.25, nw - now_w)) if nw > now_w else 0.25
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=wait_s)
+                except asyncio.TimeoutError:
+                    pass
 
     async def _enforce_audio_routing(self):
         """Centralized preference-aware audio routing (Handles hotplug, boot, and UI)."""
@@ -996,21 +1010,23 @@ class OSKernel:
             await self.shutdown()
 
     async def _audio_sink_watchdog(self):
-        # Comment (invariant): WirePlumber can destroy alsa_output.platform-soc_ahub0_mach mid-session on transient hw:0 EBUSY; poll every 5s when I2S is active and self-heal automatically via _enforce_audio_routing().
+        # Comment (invariant): WirePlumber can destroy alsa_output.platform-soc_ahub0_mach mid-session on transient hw:0 EBUSY; poll every 15s via runuser (no sudo PAM churn) when I2S is active and self-heal automatically via _enforce_audio_routing().
         await asyncio.sleep(8.0)
         while self.is_running:
             try:
-                await asyncio.sleep(5.0)
+                await asyncio.sleep(15.0)
                 if getattr(self.ui_manager, 'i2s_manually_killed', False):
                     continue
                 preference = self.db.get_setting("active_dac", "usb")
                 usb_present = bool(self.ui_manager.active_hardware_dac)
                 if preference == "usb" and usb_present:
                     continue
-                proc = await asyncio.create_subprocess_shell(
-                    "sudo -u vipxpert XDG_RUNTIME_DIR=/run/user/1000 pactl list short sinks",
+                proc = await asyncio.create_subprocess_exec(
+                    "runuser", "-u", "vipxpert", "--",
+                    "env", "XDG_RUNTIME_DIR=/run/user/1000",
+                    "pactl", "list", "short", "sinks",
                     stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.DEVNULL
+                    stderr=asyncio.subprocess.DEVNULL,
                 )
                 stdout, _ = await proc.communicate()
                 if "alsa_output.platform-soc_ahub0" not in stdout.decode("utf-8", errors="ignore"):

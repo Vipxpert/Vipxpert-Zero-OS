@@ -44,6 +44,8 @@ class UIManager:
 
         # Compositor V-Sync State (Apply hardware I2C0 clock profile & marquee speed immediately on boot)
         self.needs_render = True
+        self._render_event = asyncio.Event()
+        self._render_event.set()
         self.last_render_time = 0.0
         oled_fps = max(10, min(120, int(self.db.get_setting("oled_fps", "20"))))
         self.frame_interval = 1.0 / oled_fps
@@ -1255,9 +1257,20 @@ class UIManager:
 
         self.request_render()
 
+    def _signal_render(self):
+        ev = getattr(self, "_render_event", None)
+        if ev is None:
+            try:
+                ev = asyncio.Event()
+                self._render_event = ev
+            except Exception:
+                return
+        ev.set()
+
     def request_render(self):
         """Flags the compositor that a visual state change occurred."""
         self.needs_render = True
+        self._signal_render()
 
     # Stage: Universal DRY Pill & Compositor Toast Engine (Shared across all menus, IR/Wi-Fi/BT blocking tasks, and Lock Screen scene HUDs)
     _BAYER_4X4 = ((0, 8, 2, 10), (12, 4, 14, 6), (3, 11, 1, 9), (15, 7, 13, 5))
@@ -1271,6 +1284,7 @@ class UIManager:
         self._toast_blocking = bool(blocking)
         self._toast_owner = (owner if owner is not None else self.current_app) if blocking else None
         self.needs_render = True
+        self._signal_render()
 
     def clear_toast(self):
         if self._toast_message is not None:
@@ -1278,6 +1292,7 @@ class UIManager:
             self._toast_blocking = False
             self._toast_owner = None
             self.needs_render = True
+            self._signal_render()
 
     def draw_fx_pill(
         self,
