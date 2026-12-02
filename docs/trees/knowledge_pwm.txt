@@ -1,0 +1,26 @@
+# /vipxpert_minimal_os/docs/trees/knowledge_pwm.txt
+└── /vipxpert_minimal_os (SH1106 155.18 FPS / 51.73 Hz 3-Phase Solid Hardware PWM Knowledge & Isolation Map)
+    ├── # 1. Silicon & Allwinner H618 TWI0 Register Invariants
+        ├── TWI0_CCR (0x05002014 = 0x90: CLK_M=2, CLK_N=0, 40% duty Fast Mode+ ~750 kHz physical SCL with zero SH1106 NACKs)
+        ├── SH1106_0xD5 (0xF0: Locked max internal RC oscillator frequency +50% mode, divide ratio 1, initialized directly inside OLED_Compositor)
+        ├── SH1106_0xD9 (0x11: 1-DCLK phase-1 discharge, 1-DCLK phase-2 pre-charge = 52 DCLKs/row -> ~155.18 Hz frame scan)
+        └── SH1106_0xA8 (0x3F: Full 64MUX continuous scan; dynamic 0xA8=0x0F multi-page parking is excluded due to row-0..15 striping)
+    ├── # 2. 3-Phase Solid Sub-Frame Timing & Invariants
+        ├── Cycle Carrier (19.332 ms period = 3 x 6.443948 ms = 155.18 Hardware FPS / 51.73 Hz 3-phase PWM carrier, 33.5% duty)
+        ├── Phase 0 -> Phase 1 ON Dwell (step_dt = base_dt + 35us [6.478948 ms]: Caps ON [pages_hi] to Caps OFF [pages_lo])
+        ├── Phase 1 -> Phase 2 OFF Window A (step_dt = base_dt - 35us [6.408948 ms]: Caps remain OFF; maintains continuous 155.18 Hz scan resonance)
+        ├── Phase 2 -> Phase 0 OFF Window B (step_dt = base_dt [6.443948 ms]: Flushes Marquee Pages 0+1 and bar bodies while particles remain OFF)
+        ├── Single-Ioctl Zero-Jitter Spin (Eliminates time.sleep granularity jitter; Core 1 uses pure SCHED_OTHER nice(-20) deadline spinning)
+        └── Full-Screen MV 0x90 8-Msg Wire Budget (At TWI0_CCR=0x90 with <=8-msg chunked I2C_RDWR ioctls, the 6.452ms sub-frame ceiling is ~220-240B; standalone 0x88 unchunked tuners fit 339B but cause Errno 110 lockups in live OS; 4-step triangle (0,1,2,1) drops full cycle rate to 38.80 Hz below flicker fusion, leaving 3-phase 51.73 Hz with tightened thresholds or 2-phase 77.6 Hz as the two viable N001 modes)
+    ├── # 3. Concurrency, CPU-1 Isolation & Bus Lock Invariants
+        ├── OLED_Compositor Process (Pinned to CPU Core 1 via os.sched_setaffinity(0, {1}), SCHED_OTHER nice(-20), cyclic gc.disable(); never SCHED_FIFO because CONFIG_RT_GROUP_SCHED=y blocks sched_rt_runtime_us=-1 and triggers 51..58ms RT-throttling freezes)
+        ├── I2C_BUS_LOCK Critical Section (Held continuously across Phase 2 -> Phase 0 -> Phase 1 and released only after Phase 1 completes)
+        └── Shared Memory IPC (12KB file-backed /dev/shm/vipxpert_oled_shm double-buffer; [20:24] single-cycle hw_tick on Phase 2, [24:32] live base_dt float64)
+    ├── # 4. Live In-Service Binary Bisection Calibration & Thermal Drift
+        ├── The Blind Master Boundary (4-pin I2C lacks VSYNC/FR feedback; software logs only record master I2C writes, not slave physical COM row scans)
+        ├── In-App PWM Sync Calibrator (Settings -> Display & UI -> PWM Sync Cal: renders 16-bar resting Page-5 geometry with 4/6 binary bisection, 2/8 step scaling, C save to SQLite oled_pwm_dt, D cancel)
+        ├── Silicon Thermal Drift (On-glass uncompensated analog RC oscillator exhibits -0.05%/C to -0.10%/C thermal coefficient; live-tunable via PWM Sync Cal)
+        └── Spatial Phase Dispersion Trade-Off (Interleaving odd/even bar phase_id breaks row-43 coherence permanently, but introduces subtle saccadic zipper artifacts during rapid eye motion)
+    └── # 5. Telemetry Harnesses & Diagnostic Subsystems
+        ├── diag_pwm.py (Live non-intrusive OLED hardware & visualizer PWM telemetry harness)
+        └── Verified Subsystem Baseline (DatabaseManager + Display + UIManager.composite_frame + LockScreenApp music_split + SettingsApp PWM Sync Cal)
