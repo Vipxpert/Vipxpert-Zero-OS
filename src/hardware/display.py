@@ -848,7 +848,9 @@ class Display:
                 if pages_lo is not None and getattr(self, "_next_io_dl", 0.0) > next_dl:
                     next_dl = self._next_io_dl
                 t_done = getattr(self, "_last_viz_done_t", time.monotonic())
-                if not hasattr(self, "_pwm_hw_log") or os.path.exists("/tmp/oled_diag_reset_hw"):
+                _rst_chk = (getattr(self, "_diag_rst_tick", 0) + 1) % 310
+                self._diag_rst_tick = _rst_chk
+                if not hasattr(self, "_pwm_hw_log") or (_rst_chk == 0 and os.path.exists("/tmp/oled_diag_reset_hw")):
                     self._pwm_hw_log = []
                     self._pwm_hw_t0 = t_start
                     try:

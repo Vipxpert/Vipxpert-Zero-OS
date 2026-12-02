@@ -406,32 +406,39 @@ class IconDockCarousel:
                     else:
                         draw_dock_vector_icon(d, cx, cy, entry.get("icon", "gear"))
 
-        # Comment (optimization): When grayscale icons are visible, composite side-card borders (gray=89 -> 1/3 PWM duty) and icon patches into a single 8192B fullscreen buffer without _pwm_rects so Display.draw_gray_frame() hits the zero-PIL Rust compile_gray_fullscreen fast path instead of 3-plane PIL copies every marquee frame.
+        # Comment (optimization): When grayscale icons are visible, composite side-card borders (gray=89 -> 1/3 PWM duty) and icon patches into a single 8192B fullscreen buffer without _pwm_rects so Display.draw_gray_frame() hits the zero-PIL Rust compile_gray_fullscreen fast path instead of 3-plane PIL copies every marquee frame, and cache the immutable 8192B bytes while the dock is stationary during title marquees.
         if gray_patches:
-            gbuf = self._gray_canvas
-            gbuf[:] = self._zero_8192
-            for x0, y0, x1, y1, _idx in side_boxes:
-                span = x1 - x0 + 1
-                row_gray = b"\x59" * span
-                gbuf[y0 * 128 + x0 : y0 * 128 + x1 + 1] = row_gray
-                gbuf[y1 * 128 + x0 : y1 * 128 + x1 + 1] = row_gray
-                for ry in range(y0 + 1, y1):
-                    r_off = ry * 128
-                    gbuf[r_off + x0] = 89
-                    gbuf[r_off + x1] = 89
-            for gx, gy, gw, gh, gbytes in gray_patches:
-                cx0 = max(0, gx)
-                cy0 = max(0, gy)
-                cx1 = min(128, gx + gw)
-                cy1 = min(64, gy + gh)
-                cw = cx1 - cx0
-                if cw > 0 and cy1 > cy0:
-                    sx0 = cx0 - gx
-                    for ry in range(cy0, cy1):
-                        s_off = (ry - gy) * gw + sx0
-                        d_off = ry * 128 + cx0
-                        gbuf[d_off : d_off + cw] = gbytes[s_off : s_off + cw]
-            self.display.draw_gray_frame(0, 0, 128, 64, bytes(gbuf))
+            dock_sig = (round(self._anim_pos, 3), self.cursor_index, n, id(self.entries))
+            cached_g = getattr(self, "_cached_gray_frame", None)
+            if cached_g is not None and cached_g[0] == dock_sig:
+                g_out = cached_g[1]
+            else:
+                gbuf = self._gray_canvas
+                gbuf[:] = self._zero_8192
+                for x0, y0, x1, y1, _idx in side_boxes:
+                    span = x1 - x0 + 1
+                    row_gray = b"\x59" * span
+                    gbuf[y0 * 128 + x0 : y0 * 128 + x1 + 1] = row_gray
+                    gbuf[y1 * 128 + x0 : y1 * 128 + x1 + 1] = row_gray
+                    for ry in range(y0 + 1, y1):
+                        r_off = ry * 128
+                        gbuf[r_off + x0] = 89
+                        gbuf[r_off + x1] = 89
+                for gx, gy, gw, gh, gbytes in gray_patches:
+                    cx0 = max(0, gx)
+                    cy0 = max(0, gy)
+                    cx1 = min(128, gx + gw)
+                    cy1 = min(64, gy + gh)
+                    cw = cx1 - cx0
+                    if cw > 0 and cy1 > cy0:
+                        sx0 = cx0 - gx
+                        for ry in range(cy0, cy1):
+                            s_off = (ry - gy) * gw + sx0
+                            d_off = ry * 128 + cx0
+                            gbuf[d_off : d_off + cw] = gbytes[s_off : s_off + cw]
+                g_out = bytes(gbuf)
+                self._cached_gray_frame = (dock_sig, g_out)
+            self.display.draw_gray_frame(0, 0, 128, 64, g_out)
 
         cur_entry = self.entries[self.cursor_index]
         sub = cur_entry.get("sub", "")
