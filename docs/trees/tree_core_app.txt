@@ -61,7 +61,7 @@
                     └── handle_key() / _on_select_app() / _toggle_style() / _draw_state() (Delegates dock navigation, style toggling, and rendering to IconDockCarousel)
             ├── voice_eyes_app.py (Offline Voice Eyes OLED companion & Voice Match calibration/MFCC speaker verification suite)
                 ├── -> VoiceSTTService (Core 0-2 isolated Vosk STT subprocess with SetGrammar wake-word locking, adaptive 45-60s chat window, Judge/Wake/Always modes, optional MFCC Voice Gate, llama-server KV-cache chat, and Piper TTS self-mute)
-                    └── start() / stop() / set_muted() / set_wake_grammar() / get_name() / get_mode() / get_noise_floor() / is_voice_gate_enabled() / _worker_loop() / _dispatch_voice_text() / _ask_llm_and_speak() / _speak_piper()
+                    └── start() / stop() / set_muted() / set_wake_grammar() / get_name() / get_mode() / get_noise_floor() / is_voice_gate_enabled() / _get_piper_rate() / _worker_loop() / _dispatch_voice_text() / _ask_llm_and_speak() / _speak_piper()
                 ├── -> VoiceEyesApp / VoiceEyesSettingsApp (Animated OLED eye companion with reactive mic bounce, mood expressions, and DRY ListMenuApp settings with TextInputModal name editor)
                     └── on_start() / on_stop() / handle_key() / update() / _draw_state() / _edit_name() / _cycle_mode() / _open_voice_match()
                 └── -> VoiceMatchApp / VoiceMatchTestApp (Room noise-floor calibrator, 3-phrase 12-dim Mel MFCC voiceprint enrollment, Voice Gate toggle, and real-time OLED cosine similarity test meter)
