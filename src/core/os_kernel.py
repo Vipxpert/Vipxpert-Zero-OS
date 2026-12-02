@@ -67,6 +67,9 @@ class OSKernel:
             'app_selector': lambda: __import__('src.apps.launcher_app', fromlist=['']).AppLauncherApp(self.display, self.ui_manager, self.db),
             'cartridges': lambda: __import__('src.apps.cartridge_app', fromlist=['']).CartridgeLauncherApp(self.display, self.ui_manager, self.db),
             'music_app': lambda: __import__('src.apps.music_app', fromlist=['']).OfflineMusicApp(self.display, self.ui_manager, self.db),
+            'voice_eyes': lambda: __import__('src.apps.voice_eyes_app', fromlist=['']).VoiceEyesApp(self.display, self.ui_manager, self.db),
+            'voice_eyes_settings': lambda: __import__('src.apps.voice_eyes_app', fromlist=['']).VoiceEyesSettingsApp(self.display, self.ui_manager, self.db),
+            'voice_match': lambda: __import__('src.apps.voice_eyes_app', fromlist=['']).VoiceMatchApp(self.display, self.ui_manager, self.db),
             'settings': lambda: SettingsApp(self.display, self.ui_manager, self.db),
             'audio_settings': lambda: AudioSettingsApp(self.display, self.ui_manager, self.db),
             'wifi_manager': lambda: WiFiManagerApp(self.display, self.ui_manager, self.db),
@@ -961,6 +964,12 @@ class OSKernel:
         
         # Dispatch the asynchronous boot state sync for Real-Time audio
         self.tasks.append(asyncio.create_task(self._apply_boot_audio_state()))
+        if self.db.get_setting("voice_boot_bg", "0") == "1":
+            async def _boot_voice_stt():
+                await asyncio.sleep(4.0)
+                from src.apps.voice_eyes_app import get_voice_stt_service
+                get_voice_stt_service(self.ui_manager, self.db).start(asyncio.get_running_loop())
+            self.tasks.append(asyncio.create_task(_boot_voice_stt()))
         
         # Mount the udev monitor to the active asyncio loop
         self.udev_monitor.start()
@@ -1028,6 +1037,8 @@ class OSKernel:
                             _p.kill()
                         except Exception:
                             pass
+            if hasattr(self, 'ui_manager') and getattr(self.ui_manager, '_voice_stt_service', None):
+                self.ui_manager._voice_stt_service.stop()
             if hasattr(self, 'ui_manager') and hasattr(self.ui_manager, 'stop_all_mix_streams'):
                 await self.ui_manager.stop_all_mix_streams()
         except Exception:

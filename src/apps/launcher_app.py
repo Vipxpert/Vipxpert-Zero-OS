@@ -19,6 +19,8 @@ class AppLauncherApp(BaseApp):
         {"name": "Bluetooth", "sub": "LDAC / Devices", "action": "bluetooth_manager", "icon": "bt"},
         {"name": "Wi-Fi Hub", "sub": "Networks & Scan", "action": "wifi_manager", "icon": "wifi"},
         {"name": "IR Remote", "sub": "Learn & Blast", "action": "ir_remote", "icon": "ir"},
+        {"name": "Voice Eyes", "sub": "OLED Companion", "action": "voice_eyes", "icon": "audio"},
+        {"name": "Voice Match", "sub": "Calibrate & Test", "action": "voice_match", "icon": "audio"},
         {"name": "Recent Apps", "sub": "Resume / Kill", "action": "recent_tab", "icon": "tasks"},
         {"name": "Settings", "sub": "System & OLED", "action": "settings", "icon": "gear"},
     ]
