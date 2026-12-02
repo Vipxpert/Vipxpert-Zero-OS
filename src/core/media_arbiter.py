@@ -298,6 +298,18 @@ class MediaArbiter:
             await self.ui_manager.sync_exclusive_volumes(force=True)
             return
 
+        # Comment (optimization): Fast-path cached bt_stream_id via UIManager._set_wpctl_volume (1 subprocess instead of pactl list + set-sink-input-volume) and skip scanning entirely when no BT transport is active.
+        cached_bt = getattr(self.ui_manager, 'bt_stream_id', None)
+        if cached_bt and hasattr(self.ui_manager, '_set_wpctl_volume'):
+            await self.ui_manager._set_wpctl_volume(cached_bt, 0.0, limit="3.0", force=True)
+            if getattr(self.ui_manager, 'bt_stream_id', None) == cached_bt:
+                self.ui_manager.last_synced_volumes.pop(cached_bt, None)
+                return
+
+        bt_ms = getattr(getattr(self, 'bt_daemon', None), 'media_state', None) or {}
+        if not cached_bt and bt_ms.get('transport_state') != 'active' and bt_ms.get('status') != 'playing' and not bt_ms.get('transport_path'):
+            return
+
         # Comment (invariant): vipxpert_os.service runs as root while PipeWire runs under user vipxpert (/run/user/1000); invoke pactl as vipxpert so BT crossover ducking actually reaches PipeWire.
         env = os.environ.copy()
         if os.geteuid() == 0:
@@ -322,6 +334,7 @@ class MediaArbiter:
                     break
             
             if stream_id:
+                self.ui_manager.bt_stream_id = stream_id
                 if os.geteuid() == 0:
                     vol_cmd = ['runuser', '-u', 'vipxpert', '--', 'env', 'XDG_RUNTIME_DIR=/run/user/1000', 'pactl', 'set-sink-input-volume', stream_id, '0%']
                 else:
@@ -348,20 +361,53 @@ class MediaArbiter:
         if not mute:
             await self.ui_manager.sync_exclusive_volumes(force=True)
             return
-        cmd = (
-            "sudo -u vipxpert XDG_RUNTIME_DIR=/run/user/1000 python3 - << 'EOF'\n"
-            "import subprocess\n"
-            "out = subprocess.check_output(['pactl', 'list', 'sink-inputs']).decode('utf-8', errors='ignore')\n"
-            "for block in out.split('Sink Input #')[1:]:\n"
-            "    if 'vip_usb_out' in block:\n"
-            "        si_id = block.splitlines()[0].strip()\n"
-            "        subprocess.run(['pactl', 'set-sink-input-volume', si_id, '0%'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-            "EOF"
-        )
-        p = await asyncio.create_subprocess_shell(cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
-        await p.communicate()
-        if getattr(self.ui_manager, 'usb_stream_id', None):
-            self.ui_manager.last_synced_volumes.pop(self.ui_manager.usb_stream_id, None)
+
+        # Comment (optimization): Fast-path cached usb_stream_id via wpctl and return in 0 subprocesses when no vip_usb_out loopback is active instead of forking a child python3 interpreter on every crossover.
+        cached_usb = getattr(self.ui_manager, 'usb_stream_id', None)
+        if cached_usb and hasattr(self.ui_manager, '_set_wpctl_volume'):
+            await self.ui_manager._set_wpctl_volume(cached_usb, 0.0, limit="3.0", force=True)
+            if getattr(self.ui_manager, 'usb_stream_id', None) == cached_usb:
+                self.ui_manager.last_synced_volumes.pop(cached_usb, None)
+                return
+
+        if not cached_usb and not getattr(self, '_usb_source_node', None) and not getattr(self, '_usb_loop_proc', None):
+            return
+
+        env = os.environ.copy()
+        if os.geteuid() == 0:
+            list_cmd = ['runuser', '-u', 'vipxpert', '--', 'env', 'XDG_RUNTIME_DIR=/run/user/1000', 'pactl', 'list', 'sink-inputs']
+        else:
+            if 'XDG_RUNTIME_DIR' not in env:
+                env['XDG_RUNTIME_DIR'] = f"/run/user/{os.getuid()}"
+            list_cmd = ['pactl', 'list', 'sink-inputs']
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *list_cmd,
+                env=env,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            stdout, _ = await proc.communicate()
+            for block in stdout.decode('utf-8', errors='ignore').split('Sink Input #')[1:]:
+                if 'vip_usb_out' in block:
+                    si_id = block.splitlines()[0].strip()
+                    self.ui_manager.usb_stream_id = si_id
+                    if os.geteuid() == 0:
+                        vol_cmd = ['runuser', '-u', 'vipxpert', '--', 'env', 'XDG_RUNTIME_DIR=/run/user/1000', 'pactl', 'set-sink-input-volume', si_id, '0%']
+                    else:
+                        vol_cmd = ['pactl', 'set-sink-input-volume', si_id, '0%']
+                    p2 = await asyncio.create_subprocess_exec(
+                        *vol_cmd,
+                        env=env,
+                        stdout=asyncio.subprocess.DEVNULL,
+                        stderr=asyncio.subprocess.DEVNULL,
+                    )
+                    await p2.communicate()
+            if getattr(self.ui_manager, 'usb_stream_id', None):
+                self.ui_manager.last_synced_volumes.pop(self.ui_manager.usb_stream_id, None)
+        except Exception:
+            pass
 
     async def _discover_usb_capture_node(self) -> str:
         """Finds any PipeWire USB audio capture node (alsa_input.usb-*) attached via the USB-C Host hub."""
