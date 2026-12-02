@@ -234,9 +234,9 @@ class DashboardApp(BaseApp):
         bt_str = f"{int((bt_vol_raw / 127) * 100)}%" if bt_vol_raw is not None else "N/A"
         pi_str = getattr(self.ui, 'pi_volume_str', 'N/A')
         
-        # Combine and scroll the volume string (11 chars in 12pt fusion-pixel = ~84px, fitting cleanly inside 94px column)
+        # Comment (optimization): Fit standard 14-15 char Vol/IP strings statically inside the ~97px main column (123px - ~26px label) so idle Dashboard frames do not keep has_active_marquee=True and block VRR backoff.
         vol_combined = f"Pi:{pi_str} BT:{bt_str}"
-        display_vol = scroll_text(vol_combined, max_chars=11)
+        display_vol = scroll_text(vol_combined, max_chars=15)
         
         # Safely extract the active codec
         raw_codec = self.ui.bt_daemon.media_state.get('codec', 'N/A')
@@ -249,15 +249,15 @@ class DashboardApp(BaseApp):
             full_body.append(("RAM: ", f"{self.ram_usage}", ""))
         
         # Display IPv4, IPv6, and ZeroTier IP in separate scrollable rows
-        display_ip4 = scroll_text(self.ip4_address, max_chars=12)
+        display_ip4 = scroll_text(self.ip4_address, max_chars=15)
         full_body.append(("IP4: ", display_ip4, ""))
         
         if getattr(self, 'ip6_address', None):
-            display_ip6 = scroll_text(self.ip6_address, max_chars=12)
+            display_ip6 = scroll_text(self.ip6_address, max_chars=15)
             full_body.append(("IP6: ", display_ip6, ""))
 
         if getattr(self, 'zt_ip_address', None):
-            display_zt = scroll_text(self.zt_ip_address, max_chars=12)
+            display_zt = scroll_text(self.zt_ip_address, max_chars=15)
             full_body.append(("ZT: ", display_zt, ""))
             
         if self.ui._is_i2s_effectively_active():
@@ -318,5 +318,69 @@ class DashboardApp(BaseApp):
 
     def _draw_state(self):
         """Compositor hook to compile time-driven marquee slices and paint the dashboard layout to RAM."""
+        import time as _tm
+        now_t = getattr(self.display, "_frame_now", _tm.monotonic())
+        media = self.ui.media_arbiter.get_now_playing()
+        raw_title = media.get('title', 'No Media')
+        title_s = str(raw_title.value if hasattr(raw_title, 'value') else raw_title)
+        raw_artist = media.get('artist', '')
+        artist_v = raw_artist.value if hasattr(raw_artist, 'value') else raw_artist
+        artist_s = ", ".join(str(a) for a in artist_v) if isinstance(artist_v, list) else str(artist_v)
+        raw_status = media.get('status', 'stopped')
+        status_s = str(raw_status.value if hasattr(raw_status, 'value') else raw_status)
+        raw_codec = self.ui.bt_daemon.media_state.get('codec', 'N/A')
+        codec_s = str(raw_codec.value if hasattr(raw_codec, 'value') else raw_codec)
+
+        state_key = (
+            title_s,
+            artist_s,
+            status_s,
+            getattr(self.ui, 'pi_volume_str', 'N/A'),
+            self.ui.bt_daemon.media_state.get('bt_volume'),
+            getattr(self, 'cpu_temp', None),
+            getattr(self, 'ram_usage', 'N/A'),
+            getattr(self, 'ip4_address', None),
+            getattr(self, 'ip6_address', None),
+            getattr(self, 'zt_ip_address', None),
+            codec_s,
+            getattr(self.ui, 'active_hardware_dac', None),
+            getattr(self.ui, 'i2s_manually_killed', False),
+            getattr(self, 'scroll_offset', 0),
+            int(round(float(getattr(self, '_anim_scroll_px', 0.0)))),
+            int(now_t // 2),
+        )
+
+        # Comment (optimization): Reuse cached 128x64 PIL frame across stationary ticks and 1.2s marquee read-pauses instead of re-rasterizing TTF layout rows every frame.
+        cached_img = getattr(self, "_cached_frame_img", None)
+        cached_has_mq = bool(getattr(self, "_cached_has_marquee", False))
+        marquee_advancing = False
+        if cached_has_mq:
+            step_px = getattr(self.display, "_frame_px_step", 1)
+            if step_px > 0:
+                slots = getattr(self.display, "_marquee_slots", None) or {}
+                if not slots:
+                    marquee_advancing = True
+                else:
+                    for sl in slots.values():
+                        if now_t >= float(sl.get("pause_until", 0.0)):
+                            marquee_advancing = True
+                            break
+
+        if (
+            cached_img is not None
+            and getattr(self, "_cached_state_key", None) == state_key
+            and not marquee_advancing
+        ):
+            self.display.image.paste(cached_img, (0, 0))
+            if cached_has_mq:
+                self.display.has_active_marquee = True
+            return
+
         self._build_layout()
         self.layout.render()
+        self._cached_state_key = state_key
+        self._cached_has_marquee = bool(getattr(self.display, "has_active_marquee", False))
+        try:
+            self._cached_frame_img = self.display.image.copy()
+        except Exception:
+            self._cached_frame_img = None
