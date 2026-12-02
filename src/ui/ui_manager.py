@@ -1514,8 +1514,13 @@ class UIManager:
             leaving_id = self.current_app_id
             if leaving_id not in ('home', 'recent_tab', 'app_selector', 'task_mgr_root', 'task_mgr_list', 'confirm_modal', 'lock_screen'):
                 try:
+                    fast_gray = getattr(self.display, "_last_fast_gray_bytes", None)
                     planes = getattr(self.display, "_pwm_gray_planes", None)
-                    if planes and len(planes) >= 2 and planes[0] is not None and planes[1] is not None:
+                    if fast_gray and len(fast_gray) == 8192:
+                        # Comment (invariant): Zero-PIL fullscreen fast-path skips self.display.image during gameplay; materialize its 8192-byte L buffer here on suspend so Recent tab cards show the live game frame instead of black.
+                        from PIL import Image
+                        self.app_snapshots[leaving_id] = Image.frombytes("L", self.display.image.size, fast_gray)
+                    elif planes and len(planes) >= 2 and planes[0] is not None and planes[1] is not None:
                         # Comment (invariant): self.display.image only holds PWM phase-0 (where all gray >= t0 is white); reconstruct true 4-shade L luma from (ph0, ph1, lo) so Recent thumbnails preserve gray instead of turning white.
                         from PIL import Image
                         p0 = self.display.image.convert("L").tobytes()

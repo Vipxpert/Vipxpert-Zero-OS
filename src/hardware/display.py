@@ -939,6 +939,7 @@ class Display:
         self._last_p0_lit = -1
         self._pwm_rects = []
         self._pwm_gray_planes = None
+        self._last_fast_gray_bytes = None
         now = time.monotonic()
         import src.ui.components as ui_components
         ui_components.CURRENT_FRAME_TIME = now
@@ -1772,6 +1773,7 @@ class Display:
             rlib = self._get_rust_oled_lib()
             if rlib is not None and hasattr(rlib, "compile_gray_fullscreen"):
                 self._fast_gray_frame = (getattr(self, "_frame_seq", 0), gray_bytes, gm, bool(scaled_source))
+                self._last_fast_gray_bytes = gray_bytes
                 self.has_active_marquee = True
                 return
         g_img = Image.frombytes("L", (w, h), gray_bytes)
