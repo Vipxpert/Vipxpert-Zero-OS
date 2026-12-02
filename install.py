@@ -774,7 +774,68 @@ def step_enable_audio_services():
     """Enables the compiled Audiophile PipeWire audio engine."""
     if prompt("Enable Audiophile PipeWire Audio Services"):
         run_cmd("loginctl enable-linger " + SUDO_USER)
-        
+
+        # Comment (invariant): Grant user/audio RT limits and configure pipewire-pulse FIFO 83 (nice -11) + 2048/48000 buffer floor for ALSA plug-in [java] so Core-3 RT isolation and J2ME audio startup stay stutter-free on fresh installs.
+        rt_limits = (
+            "@audio   -  rtprio     95\n"
+            "@audio   -  nice      -19\n"
+            "@audio   -  memlock    unlimited\n"
+            f"{SUDO_USER} -  rtprio     95\n"
+            f"{SUDO_USER} -  nice      -19\n"
+            f"{SUDO_USER} -  memlock    unlimited"
+        )
+        write_file("/etc/security/limits.d/99-vipxpert-rt-audio.conf", rt_limits)
+
+        user_systemd_pwp = f"/home/{SUDO_USER}/.config/systemd/user/pipewire-pulse.service.d"
+        run_cmd(f"mkdir -p {user_systemd_pwp}", as_user=SUDO_USER)
+        pwp_rt_unit = (
+            "[Service]\n"
+            "LimitRTPRIO=95\n"
+            "LimitNICE=-19\n"
+            "LimitMEMLOCK=infinity"
+        )
+        pwp_unit_file = os.path.join(user_systemd_pwp, "rt.conf")
+        write_file(pwp_unit_file, pwp_rt_unit)
+        run_cmd(f"chown {SUDO_USER}:{SUDO_USER} {pwp_unit_file}")
+
+        pwp_conf_dir = f"/home/{SUDO_USER}/.config/pipewire/pipewire-pulse.conf.d"
+        run_cmd(f"mkdir -p {pwp_conf_dir}", as_user=SUDO_USER)
+        pwp_rt_conf = """context.modules = [
+    { name = libpipewire-module-rt
+        args = {
+            nice.level       = -11
+            rt.prio          = 83
+            rt.time.soft     = -1
+            rt.time.hard     = -1
+            rlimits.enabled  = true
+            rtportal.enabled = false
+            rtkit.enabled    = false
+        }
+        flags = [ ifexists nofail ]
+    }
+]
+
+pulse.rules = [
+    {
+        matches = [
+            { application.name = "~ALSA plug-in \\\\[java\\\\].*" }
+            { application.process.binary = "java" }
+        ]
+        actions = {
+            update-props = {
+                pulse.min.req         = 2048/48000
+                pulse.min.quantum     = 2048/48000
+                pulse.default.req     = 2048/48000
+                pulse.default.tlength = 4096/48000
+            }
+        }
+    }
+]"""
+        pwp_conf_file = os.path.join(pwp_conf_dir, "99-vipxpert-rt.conf")
+        write_file(pwp_conf_file, pwp_rt_conf)
+        run_cmd(f"chown {SUDO_USER}:{SUDO_USER} {pwp_conf_file}")
+        run_cmd("systemctl --user daemon-reload", as_user=SUDO_USER)
+
         # Enable and start the native services
         run_cmd("systemctl --user enable pipewire wireplumber pipewire-pulse", as_user=SUDO_USER)
         run_cmd("systemctl --user start pipewire wireplumber pipewire-pulse", as_user=SUDO_USER)
@@ -1144,6 +1205,42 @@ def step_python_requirements():
             run_cmd(f"{venv_path}/bin/pip install -r {req_path}", as_user=SUDO_USER)
         else:
             print(f"  -> [WARN] {req_path} not found. Skipping pip install.")
+
+        models_root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "models")
+        # Download fast offline Vosk US English small model (~40MB, real-time on Cortex-A53)
+        vosk_dir = os.path.join(models_root, "vosk-model-small-en-us-0.15")
+        if not os.path.isdir(vosk_dir):
+            print("  -> Downloading offline Vosk voice model (vosk-model-small-en-us-0.15, ~40MB)...")
+            run_cmd(
+                f"mkdir -p {models_root} && "
+                f"curl -sL https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip -o /tmp/vosk-small.zip && "
+                f"python3 -m zipfile -e /tmp/vosk-small.zip {models_root}/ && rm -f /tmp/vosk-small.zip",
+                as_user=SUDO_USER,
+            )
+
+        # Download offline Piper TTS voice model (en_US-lessac-low, ~60MB)
+        piper_dir = os.path.join(models_root, "piper")
+        piper_onnx = os.path.join(piper_dir, "en_US-lessac-low.onnx")
+        if not os.path.isfile(piper_onnx):
+            print("  -> Downloading offline Piper TTS voice (en_US-lessac-low)...")
+            base_url = "https://huggingface.co/rhasspy/piper-voices/resolve/main/en/en_US/lessac/low"
+            run_cmd(
+                f"mkdir -p {piper_dir} && "
+                f"curl -sL '{base_url}/en_US-lessac-low.onnx?download=true' -o {piper_onnx} && "
+                f"curl -sL '{base_url}/en_US-lessac-low.onnx.json?download=true' -o {piper_onnx}.json",
+                as_user=SUDO_USER,
+            )
+
+        # Download lightweight offline LLM (LFM2.5-350M-Q4_K_M, ~220MB) for llama-server
+        llm_dir = os.path.join(models_root, "llm")
+        llm_gguf = os.path.join(llm_dir, "LFM2.5-350M-Q4_K_M.gguf")
+        if not os.path.isfile(llm_gguf):
+            print("  -> Downloading lightweight offline LLM (LFM2.5-350M-Q4_K_M.gguf)...")
+            run_cmd(
+                f"mkdir -p {llm_dir} && "
+                f"curl -sL 'https://huggingface.co/LiquidAI/LFM2.5-350M-GGUF/resolve/main/LFM2.5-350M-Q4_K_M.gguf?download=true' -o {llm_gguf}",
+                as_user=SUDO_USER,
+            )
 
 def step_tplink_bluetooth():
     """
