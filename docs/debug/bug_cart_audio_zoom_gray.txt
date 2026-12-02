@@ -1,0 +1,26 @@
+# /vipxpert_minimal_os/docs/debug/bug_cart_audio_zoom_gray.txt
+# Stage: Symptom & Target Invariant
+1. Audio: Famidash via cart_libretro is silent despite sudo -u vipxpert pw-cat spawning. Target: audible NES chiptune audio routed to active PipeWire sink with zero xruns.
+2. Zoomed Gray: Hybrid PWM + dithering shows banded black/white artifacts and occasional flashing on zoom in Famidash. Target: stable, band-free grayscale at all zoom levels without blowing the 144B SH1106 Hybrid PWM budget.
+
+# Stage: Functionality & Prerequisite Checklist
+- [PASS] pw-cat accepts --playback --raw --rate 44100 --channels 2 --format s16 --latency 35ms --media-role Game when given a file (/dev/zero) [DPR-972].
+- [PASS] cart_libretro audio fixed (pw-cat trailing '-', --channel-map stereo, --latency 80ms, mono-L mirror, monotonic frame pacing) and user-verified [CR-974, CR-976].
+- [PASS] Active vipxpert_os.db gray settings: oled_gray_mode='hybrid', oled_dither_algo='bayer8', oled_dither_lo=36, oled_dither_hi=72, oled_dither_ramp=1, oled_pwm_dt=0.006451948 [DPR-973].
+- [PASS] DPR-982 proved CR-981 locked Display.show() cleanly in whole-frame dithering (0 PWM-DIAG lines in 2m = zero PWM switching).
+- [PASS] CR-983 exact fractional area-weighted box resampling improved zoom banding significantly once scale_mode=3 is active ('#').
+- [PASS] P-985/CR-986 defaulted _scale_mode=3 at launch (eliminated pre-'#' flicker).
+- [PASS] PR-988 proved bayer4 (row_stdev=2.57) and ign (3.02) reduce periodic zoom dot-banding vs bayer8 (4.10).
+- [PASS] Added 64x64 Blue-Noise aperiodic dither kernel ('bluenoise') to Display._apply_dither_img(), Display.__init__(), Display.set_gray_engine_config(), and SettingsApp menus/calibrator.
+
+# Stage: Eliminated Approaches & Touched Scopes
+- [CR-964] | /src/apps/cartridge_app.py (on_start) + cart_libretro.rs (cb_video_refresh) | XDG_RUNTIME_DIR under root + area-weighted zoom | Still muted; area blending inflated mid-gray and forced all-dither fallback.
+- [CR-967] | /rust_workers/src/bin/cart_libretro.rs (main, cb_video_refresh) | runuser -u vipxpert + point-sampled zoom | Still muted; partial gray banding/flashing remained.
+- [CR-970] | /rust_workers/src/bin/cart_libretro.rs (main, cb_video_refresh) | sudo -u vipxpert + bilinear zoom | Still muted; still flashing black/white and banding.
+- [CR-979] | /src/hardware/display.py (Display.show) | Whole-frame 8-bit dither promotion + 0.45s hold | Still banded/flashing/flickering; PR-980 showed 34 sub-frames/2.5s.
+- [CR-981] | /src/hardware/display.py (Display.show) | 65% Schmitt-trigger return + 1.5s hold | Still the same on live OLED.
+- [CR-983] | /rust_workers/src/bin/cart_libretro.rs (cb_video_refresh) | Area-weighted box resampling | Improved, but quick sweep/dither-dot banding remains on zoom.
+- [CR-986] | /src/apps/cartridge_app.py (__init__) | Default _scale_mode=3 at launch | Launch flicker eliminated; dither-dot banding still visible on zoom.
+
+# Stage: Isolation & Telemetry Plan
+Check pw-cat stdin ('-' vs omitted), pactl list sink-inputs / default sink, and read vipxpert_os.db gray/dither/pwm settings via python3 sqlite3.
