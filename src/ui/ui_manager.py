@@ -72,6 +72,7 @@ class UIManager:
         self._mic_sync_task = None
         self._dac_vol_sync_task = None
         self._vol_sync_task = None
+        self._vol_sync_lock = asyncio.Lock()
         self.last_synced_volumes = {}  # Caches volume to prevent wpctl terminal spam
         self.exclusive_audio = self.db.get_setting("exclusive_audio", "False") == "True"
         self.exclusive_volume_float = float(self.db.get_setting("exclusive_volume", "1.0"))
@@ -114,6 +115,9 @@ class UIManager:
         import json, asyncio, time
         now = time.monotonic()
         have_hw = bool(self.i2s_sink_id and self.i2s_source_id)
+        # Comment (optimization): Overlapping AVRCP and MPV property events can invoke force_streams=True within milliseconds; coalesce duplicate pw-dump full-graph scans inside a 0.20s window while keeping all 0.45s/0.75s settle passes fresh.
+        if force_streams and not force_i2s and have_hw and (now - getattr(self, '_last_force_stream_hunt_ts', 0.0) < 0.20):
+            return
         if not force_i2s and not force_streams and have_hw:
             bt_active = bool(
                 getattr(self, 'bt_daemon', None)
@@ -134,6 +138,8 @@ class UIManager:
             if now - getattr(self, '_last_stream_hunt_ts', 0.0) < 5.0:
                 return
         self._last_stream_hunt_ts = now
+        if force_streams:
+            self._last_force_stream_hunt_ts = now
 
         try:
             process = await asyncio.create_subprocess_shell(
@@ -733,32 +739,68 @@ class UIManager:
                 kernel.enforce_ahub0_24bit_i2s()
             await self.sync_exclusive_volumes()
 
+    async def _set_wpctl_volumes_batch(self, targets, force: bool = False):
+        """Batches sink and stream wpctl set-volume updates into a single subprocess with per-target failure detection."""
+        import asyncio, os, shlex
+        pending = []
+        for target_id, vol_float, limit in targets:
+            if not target_id:
+                continue
+            cache_key = f"{target_id}"
+            if not force and self.last_synced_volumes.get(cache_key) == vol_float:
+                continue
+            pending.append((cache_key, float(vol_float), str(limit)))
+
+        if not pending:
+            return
+
+        # Comment (optimization): Execute all pending wpctl set-volume commands in one runuser/sh invocation instead of up to 4 sequential sudo forks per pass, cutting subprocess overhead by ~75% while tracking per-target exit codes.
+        parts = []
+        for idx, (tid, vol, lim) in enumerate(pending):
+            q_lim = shlex.quote(lim)
+            q_tid = shlex.quote(tid)
+            q_vol = shlex.quote(f"{vol}")
+            parts.append(f"wpctl set-volume -l {q_lim} {q_tid} {q_vol} >/dev/null 2>&1 && printf 'OK:%d\\n' {idx} || printf 'ERR:%d\\n' {idx}")
+        shell_script = "; ".join(parts)
+
+        if os.geteuid() == 0:
+            argv = ["runuser", "-u", "vipxpert", "--", "env", "XDG_RUNTIME_DIR=/run/user/1000", "sh", "-c", shell_script]
+        else:
+            argv = ["sh", "-c", shell_script]
+
+        process = await asyncio.create_subprocess_exec(
+            *argv,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await process.communicate()
+        ok_indices = set()
+        for line in (stdout or b"").decode("utf-8", errors="ignore").splitlines():
+            if line.startswith("OK:"):
+                try:
+                    ok_indices.add(int(line[3:]))
+                except ValueError:
+                    pass
+
+        for idx, (cache_key, vol_float, _lim) in enumerate(pending):
+            if idx in ok_indices:
+                prev_v = self.last_synced_volumes.get(cache_key)
+                self.last_synced_volumes[cache_key] = vol_float
+                if prev_v != vol_float:
+                    print(f"[UIManager] Synced {cache_key} volume to {vol_float}", flush=True)
+            else:
+                print(f"[UIManager] wpctl crashed on {cache_key}. Wiping ID cache to force a re-hunt.", flush=True)
+                if self.mpv_stream_id == cache_key:
+                    self.mpv_stream_id = None
+                elif self.bt_stream_id == cache_key:
+                    self.bt_stream_id = None
+                elif self.usb_stream_id == cache_key:
+                    self.usb_stream_id = None
+                self.last_synced_volumes.pop(cache_key, None)
+
     async def _set_wpctl_volume(self, target_id: str, vol_float: float, limit: str = "3.0", force: bool = False):
         """Executes wpctl safely, skipping redundant sets unless force=True, and hunting dead IDs on crash."""
-        import asyncio
-        if not target_id:
-            return
-
-        # Prevent terminal spam and wasted CPU during rapid slider ticks, while allowing force=True to crush external WirePlumber restore-stream resets
-        cache_key = f"{target_id}"
-        if not force and self.last_synced_volumes.get(cache_key) == vol_float:
-            return
-
-        cmd = f"sudo -u vipxpert XDG_RUNTIME_DIR=/run/user/1000 wpctl set-volume -l {limit} {target_id} {vol_float}"
-        process = await asyncio.create_subprocess_shell(cmd)
-        await process.communicate()
-
-        if process.returncode == 0:
-            self.last_synced_volumes[cache_key] = vol_float
-            print(f"[UIManager] Synced {target_id} volume to {vol_float}", flush=True)
-        else:
-            # wpctl crashed (exit code > 0) meaning PipeWire restarted and the ID is dead
-            print(f"[UIManager] wpctl crashed on {target_id}. Wiping ID cache to force a re-hunt.", flush=True)
-            if self.mpv_stream_id == target_id:
-                self.mpv_stream_id = None
-            elif self.bt_stream_id == target_id:
-                self.bt_stream_id = None
-            self.last_synced_volumes.pop(cache_key, None)
+        await self._set_wpctl_volumes_batch([(target_id, vol_float, limit)], force=force)
 
     def _is_i2s_effectively_active(self) -> bool:
         """Returns True if internal I2S is the active audio path (explicitly selected or via USB fallback)."""
@@ -1071,82 +1113,90 @@ class UIManager:
     async def sync_exclusive_volumes(self, force: bool = False):
         """Applies stream math (Mode 1), sink math (Mode 2), or baseline locks (Mode 0) without waking a manually killed I2S DAC."""
         import asyncio
+        lock = getattr(self, '_vol_sync_lock', None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._vol_sync_lock = lock
 
-        # Auto-heal dead IDs (and refresh rotated track/transport IDs when force=True) before calculating math
-        await self._ensure_stream_ids(force_streams=force)
+        async with lock:
+            # Auto-heal dead IDs (and refresh rotated track/transport IDs when force=True) before calculating math
+            await self._ensure_stream_ids(force_streams=force)
 
-        # Safely read pure state directly from the Database to prevent reboot desyncs
-        raw_mode = self.db.get_setting("exclusive_audio", "0")
-        if raw_mode == "False": raw_mode = "0"
-        if raw_mode == "True": raw_mode = "1"
-        mode = int(raw_mode)
+            # Safely read pure state directly from the Database to prevent reboot desyncs
+            raw_mode = self.db.get_setting("exclusive_audio", "0")
+            if raw_mode == "False": raw_mode = "0"
+            if raw_mode == "True": raw_mode = "1"
+            mode = int(raw_mode)
 
-        MPV_BASE = 1.0
-        BT_BASE = 1.0
-        USB_BASE = 1.0
-        ui_float = float(self.db.get_setting("exclusive_volume", "1.0"))
+            MPV_BASE = 1.0
+            BT_BASE = 1.0
+            USB_BASE = 1.0
+            ui_float = float(self.db.get_setting("exclusive_volume", "1.0"))
 
-        arb = getattr(self, 'media_arbiter', None)
-        arb_src = str(getattr(arb, 'active_source', 'NONE')).upper() if arb else 'NONE'
-        usb_always_on = (self.db.get_setting("usb_audio_mode", "auto") == "on")
+            arb = getattr(self, 'media_arbiter', None)
+            arb_src = str(getattr(arb, 'active_source', 'NONE')).upper() if arb else 'NONE'
+            usb_always_on = (self.db.get_setting("usb_audio_mode", "auto") == "on")
 
-        if mode == 1:
-            # Mode 1 (Stream Scale): Master locked to 1.0, saved scale applied to active playback streams
-            await self._set_wpctl_volume("@DEFAULT_AUDIO_SINK@", 1.0, limit="3.0", force=force)
-            mpv_vol = ui_float * MPV_BASE
-            bt_vol = ui_float * BT_BASE
-            usb_vol = ui_float * USB_BASE
+            batch_targets = []
+            if mode == 1:
+                # Mode 1 (Stream Scale): Master locked to 1.0, saved scale applied to active playback streams
+                batch_targets.append(("@DEFAULT_AUDIO_SINK@", 1.0, "3.0"))
+                mpv_vol = ui_float * MPV_BASE
+                bt_vol = ui_float * BT_BASE
+                usb_vol = ui_float * USB_BASE
 
-        elif mode == 2:
-            # Mode 2 (Sink Scale): Streams wide open (1.0), calculate scale on the Master Sink dynamically
-            mpv_vol = 1.0
-            bt_vol = 1.0
-            usb_vol = 1.0
+            elif mode == 2:
+                # Mode 2 (Sink Scale): Streams wide open (1.0), calculate scale on the Master Sink dynamically
+                mpv_vol = 1.0
+                bt_vol = 1.0
+                usb_vol = 1.0
 
-            active_source = "local" if arb_src == "LOCAL" else "bluetooth"
-            try:
-                if active_source != "local" and arb:
-                    now_playing = arb.get_now_playing()
-                    if now_playing and str(now_playing.get('source', '')).lower() == 'local':
-                        active_source = "local"
-            except Exception:
-                pass
+                active_source = "local" if arb_src == "LOCAL" else "bluetooth"
+                try:
+                    if active_source != "local" and arb:
+                        now_playing = arb.get_now_playing()
+                        if now_playing and str(now_playing.get('source', '')).lower() == 'local':
+                            active_source = "local"
+                except Exception:
+                    pass
 
-            sink_target = (ui_float * MPV_BASE) if active_source == "local" else (ui_float * BT_BASE)
-            await self._set_wpctl_volume("@DEFAULT_AUDIO_SINK@", sink_target, limit="3.0", force=force)
+                sink_target = (ui_float * MPV_BASE) if active_source == "local" else (ui_float * BT_BASE)
+                batch_targets.append(("@DEFAULT_AUDIO_SINK@", sink_target, "3.0"))
 
-        else:
-            # Mode 0 (Standard): Master Sink controlled manually by UI, streams locked to pure baselines
-            mpv_vol = MPV_BASE
-            bt_vol = BT_BASE
-            usb_vol = USB_BASE
+            else:
+                # Mode 0 (Standard): Master Sink controlled manually by UI, streams locked to pure baselines
+                mpv_vol = MPV_BASE
+                bt_vol = BT_BASE
+                usb_vol = USB_BASE
 
-            # Restore standard Master Sink volume from DB so we don't get blasted by leftover Mode 2 math
-            std_vol = float(self.db.get_setting("standard_volume", "1.0"))
-            await self._set_wpctl_volume("@DEFAULT_AUDIO_SINK@", std_vol, limit="2.0", force=force)
+                # Restore standard Master Sink volume from DB so we don't get blasted by leftover Mode 2 math
+                std_vol = float(self.db.get_setting("standard_volume", "1.0"))
+                batch_targets.append(("@DEFAULT_AUDIO_SINK@", std_vol, "2.0"))
 
-        # Apply optional Music Ducking when Transparency Mode is active in this session
-        if getattr(self, 'transparency_enabled', False):
-            duck_mode = self.db.get_setting("transparency_duck", "off")
-            duck_map = {"off": 1.0, "6db": 0.5, "12db": 0.25, "mute": 0.0}
-            duck_mult = duck_map.get(duck_mode, 1.0)
-            mpv_vol = round(mpv_vol * duck_mult, 4)
-            bt_vol = round(bt_vol * duck_mult, 4)
-            usb_vol = round(usb_vol * duck_mult, 4)
+            # Apply optional Music Ducking when Transparency Mode is active in this session
+            if getattr(self, 'transparency_enabled', False):
+                duck_mode = self.db.get_setting("transparency_duck", "off")
+                duck_map = {"off": 1.0, "6db": 0.5, "12db": 0.25, "mute": 0.0}
+                duck_mult = duck_map.get(duck_mode, 1.0)
+                mpv_vol = round(mpv_vol * duck_mult, 4)
+                bt_vol = round(bt_vol * duck_mult, 4)
+                usb_vol = round(usb_vol * duck_mult, 4)
 
-        # Comment (invariant): Preserve MediaArbiter Last-Active Takeover ducking inside the single volume authority so syncing volumes never unmutes a ducked background BT/USB stream and unmuting never clobbers 150% down to 100%.
-        if arb_src in ("LOCAL", "USB"):
-            bt_vol = 0.0
-        if arb_src != "USB" and not usb_always_on:
-            usb_vol = 0.0
+            # Comment (invariant): Preserve MediaArbiter Last-Active Takeover ducking inside the single volume authority so syncing volumes never unmutes a ducked background BT/USB stream and unmuting never clobbers 150% down to 100%.
+            if arb_src in ("LOCAL", "USB"):
+                bt_vol = 0.0
+            if arb_src != "USB" and not usb_always_on:
+                usb_vol = 0.0
 
-        # Apply ceiling math to active streams via cached IDs without decimal truncation
-        if self.mpv_stream_id:
-            await self._set_wpctl_volume(self.mpv_stream_id, mpv_vol, limit="3.0", force=force)
-        if self.bt_stream_id:
-            await self._set_wpctl_volume(self.bt_stream_id, bt_vol, limit="3.0", force=force)
-        if self.usb_stream_id:
-            await self._set_wpctl_volume(self.usb_stream_id, usb_vol, limit="3.0", force=force)
+            # Apply ceiling math to active streams via cached IDs without decimal truncation
+            if self.mpv_stream_id:
+                batch_targets.append((self.mpv_stream_id, mpv_vol, "3.0"))
+            if self.bt_stream_id:
+                batch_targets.append((self.bt_stream_id, bt_vol, "3.0"))
+            if self.usb_stream_id:
+                batch_targets.append((self.usb_stream_id, usb_vol, "3.0"))
+
+            await self._set_wpctl_volumes_batch(batch_targets, force=force)
 
     async def adjust_pi_volume(self, delta: int):
         """Tracks volume globally, routing commands to streams or sinks depending on the 3-way Exclusive Mode state."""
