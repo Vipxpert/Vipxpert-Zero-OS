@@ -65,7 +65,7 @@
                 ├── -> LocalAudioDaemon (Headless MPV wrapper strictly tethered to the local virtual sink and controlled via native asyncio Unix sockets, injected with the UI Manager reference)
                     ├── start() (Spawns MPV in idle mode with pulse environments and enforces playlist loops, decoupled from OS-level volume enforcement)
                     ├── _listen_loop() (Persistent garbage-collector-shielded loop that connects to MPV's socket, live-updates the Python state dict, and triggers UIManager.trigger_volume_sync() on start, unpause, or track path transitions so rotated pipewire-pulse stream IDs keep exact exclusive/standard volume)
-                    ├── send_command() (Sends raw JSON commands natively via asyncio, explicitly awaiting replies to prevent "Broken Pipe" errors)
+                    ├── send_command() / sync_headroom_ceiling() (Sends raw JSON commands natively via asyncio and dynamically engages a 5ms lookahead 32-bit float peak ceiling only when effective gain > 1.0 so boosted >100% streams never brickwall-clip fixed-point S32LE ALSA sinks while keeping <=100% 100% bit-exact)
                     ├── get_now_playing() (Returns a unified, safe dictionary for the UI regardless of the active audio source)
                     └── send_action() (Routes Keypad transport commands securely to the currently active engine)
                 └── -> MediaArbiter (Master audio and visual router bridging the Bluetooth and Local engines, managing dynamic and manual USB DAC power states, and executing post-wake callbacks)
