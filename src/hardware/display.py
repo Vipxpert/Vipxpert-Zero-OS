@@ -385,10 +385,27 @@ class Display:
                             ctypes.c_char_p,
                         ]
                         lib.compile_1bit_pwm_planes.restype = None
+                    if hasattr(lib, "flush_i2c0_dirty_spans"):
+                        lib.flush_i2c0_dirty_spans.argtypes = [
+                            ctypes.c_int32, ctypes.c_uint16, ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.c_char_p, ctypes.c_char_p,
+                            ctypes.c_double,
+                            ctypes.POINTER(ctypes.c_double),
+                            ctypes.POINTER(ctypes.c_double),
+                            ctypes.POINTER(ctypes.c_uint8),
+                            ctypes.POINTER(ctypes.c_uint32),
+                            ctypes.POINTER(ctypes.c_uint32),
+                            ctypes.POINTER(ctypes.c_uint32),
+                        ]
+                        lib.flush_i2c0_dirty_spans.restype = ctypes.c_int32
                     self._rust_scope_rect_buf = (ctypes.c_int16 * (64 * 4))()
                     self._rust_bar_rect_buf = (ctypes.c_int16 * (64 * 5))()
                     self._rust_pwm_rect_in_buf = (ctypes.c_int16 * (128 * 5))()
                     self._rust_bar_any_high = ctypes.c_uint8(1)
+                    self._rust_flush_prev_buf = ctypes.create_string_buffer(1024)
+                    self._rust_flush_wake_c = ctypes.c_double(0.0)
+                    self._rust_flush_io_c = ctypes.c_double(0.0)
+                    self._rust_flush_nmsgs_c = ctypes.c_uint32(0)
                     self._rust_oled_lib = lib
             except Exception:
                 self._rust_oled_lib = None
@@ -473,6 +490,7 @@ class Display:
         is_fs_pwm = getattr(self, "_is_fullscreen_pwm", False)
         cache_hit = 0
         if is_fs_pwm and bus is not None and i2c_m is not None:
+            self._rust_flush_prev_valid = False
             # Stage: Verified S-293 Zero-Overrun Full-Screen Pure PWM Engine with Persistent Per-Page Span Cache
             fs_cache = getattr(self, "_fs_tx_cache", None)
             if fs_cache is None:
@@ -551,6 +569,98 @@ class Display:
         else:
             # Comment: For UI/Visualizer PWM (not is_fs_pwm), flush particle pages (3, 4, 5, 2) first using C-XOR multi-span gap splitting (not a single x0..x1 bounding box) so ph0/ph1 particle updates stay ~60B (~1.4ms constant time) and particle brightness never fluctuates when caps cross page boundaries; never inject 0xA8=0x0F scan-parking here as chunked multi-page flushes stripe rows 0..15.
             rlib = self._get_rust_oled_lib()
+            if bus is not None and rlib is not None and hasattr(rlib, "flush_i2c0_dirty_spans"):
+                import ctypes as _ct
+                p0_first = target_pages[0][0]
+                curr_flat = p0_first if (isinstance(p0_first, bytes) and len(p0_first) == 1024) else b"".join(tp[1] for tp in target_pages)
+                if prev_pages is None:
+                    has_prev_flag = 0
+                else:
+                    if not getattr(self, "_rust_flush_prev_valid", False):
+                        self._rust_flush_prev_buf.raw = b"".join(pp[1] for pp in prev_pages)
+                    has_prev_flag = 1
+                t_prep = time.monotonic()
+                dl = getattr(self, "_next_io_dl", 0.0)
+                t_wake = t_prep
+                if dl > 0.0:
+                    while time.monotonic() < dl:
+                        pass
+                    t_wake = time.monotonic()
+                    if (t_wake - dl) > 0.0030:
+                        self._next_io_dl = t_wake
+                shm_ref = getattr(self, "_shm", None)
+                if shm_ref is not None and struct.unpack("<I", shm_ref[12:16])[0] != 0:
+                    return 0, 0
+                with self.bus_lock:
+                    if shm_ref is not None and struct.unpack("<I", shm_ref[12:16])[0] != 0:
+                        return 0, 0
+                    target_ccr = getattr(self, "_overdrive_ccr", 0x90)
+                    self._write_twi0_ccr(target_ccr)
+                    t_ioctl0 = time.monotonic()
+                    rc = rlib.flush_i2c0_dirty_spans(
+                        int(bus.fd),
+                        int(addr),
+                        int(col_base),
+                        has_prev_flag,
+                        self._rust_flush_prev_buf,
+                        curr_flat,
+                        0.0,
+                        _ct.byref(self._rust_flush_wake_c),
+                        _ct.byref(self._rust_flush_io_c),
+                        _ct.byref(self._rust_span_mask),
+                        _ct.byref(self._rust_span_pages),
+                        _ct.byref(self._rust_span_bytes),
+                        _ct.byref(self._rust_flush_nmsgs_c),
+                    )
+                    if rc < 0:
+                        if getattr(self, "_twi_mmap", None) is not None:
+                            self._twi_mmap[0x1C:0x20] = struct.pack("<I", 0x01)
+                            time.sleep(0.0005)
+                        self._write_twi0_ccr(0x28)
+                        time.sleep(0.0003)
+                        rc = rlib.flush_i2c0_dirty_spans(
+                            int(bus.fd),
+                            int(addr),
+                            int(col_base),
+                            0,
+                            self._rust_flush_prev_buf,
+                            curr_flat,
+                            0.0,
+                            _ct.byref(self._rust_flush_wake_c),
+                            _ct.byref(self._rust_flush_io_c),
+                            _ct.byref(self._rust_span_mask),
+                            _ct.byref(self._rust_span_pages),
+                            _ct.byref(self._rust_span_bytes),
+                            _ct.byref(self._rust_flush_nmsgs_c),
+                        )
+                        self._write_twi0_ccr(target_ccr)
+                    t_ioctl1 = time.monotonic()
+                if rc == 0:
+                    self._rust_flush_prev_valid = True
+                    flushed_mask = int(self._rust_span_mask.value)
+                    d_pages = int(self._rust_span_pages.value)
+                    ph2_bytes = int(self._rust_span_bytes.value)
+                    for p in range(8):
+                        if flushed_mask & (1 << p):
+                            new_prev[p] = target_pages[p]
+                    self._last_viz_done_t = t_ioctl1
+                    prep_ms = round((t_prep - t_f0) * 1000.0, 2)
+                    late_ms = round((t_wake - dl) * 1000.0, 2) if dl > 0.0 else 0.0
+                    lock_ms = round((t_ioctl0 - t_wake) * 1000.0, 2)
+                    self._last_flush_meta = (
+                        int(self._rust_flush_nmsgs_c.value),
+                        round(float(self._rust_flush_io_c.value), 3),
+                        int(target_ccr),
+                        int(flushed_mask),
+                        0,
+                        prep_ms,
+                        late_ms,
+                        lock_ms,
+                        int(cur_ph),
+                    )
+                    self._prev_pages = new_prev
+                    return d_pages, ph2_bytes
+                self._rust_flush_prev_valid = False
             if bus is not None and rlib is not None and hasattr(rlib, "find_dirty_spans_1bit"):
                 import ctypes as _ct
                 p0_first = target_pages[0][0]

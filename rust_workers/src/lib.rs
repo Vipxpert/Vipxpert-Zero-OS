@@ -1220,3 +1220,215 @@ pub unsafe extern "C" fn compile_1bit_pwm_planes(
     pack_1bit_slice(&ph1_bits, d_ph1);
     pack_1bit_slice(&lo_bits, d_lo);
 }
+
+#[repr(C)]
+struct MonoTimespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone)]
+struct LinuxI2cMsg {
+    addr: u16,
+    flags: u16,
+    len: u16,
+    buf: *mut u8,
+}
+
+#[repr(C)]
+struct LinuxI2cRdwrData {
+    msgs: *mut LinuxI2cMsg,
+    nmsgs: u32,
+}
+
+extern "C" {
+    fn clock_gettime(clk_id: i32, tp: *mut MonoTimespec) -> i32;
+}
+
+#[inline]
+unsafe fn mono_now_sec() -> f64 {
+    let mut ts = MonoTimespec { tv_sec: 0, tv_nsec: 0 };
+    clock_gettime(1, &mut ts);
+    (ts.tv_sec as f64) + (ts.tv_nsec as f64) * 1e-9
+}
+
+// Comment (optimization): Zero-copy 155.18Hz Core-1 SH1106/SSD1306 dirty-span scanner + CLOCK_MONOTONIC deadline spin + <=4-msg chunked I2C_RDWR (0x0707) burst executor in Rust (N001, N006).
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn flush_i2c0_dirty_spans(
+    i2c_fd: i32,
+    addr: u16,
+    col_base: u8,
+    has_prev: u8,
+    prev_1024: *mut u8,
+    curr_1024: *const u8,
+    dl_sec: f64,
+    out_wake_sec: *mut f64,
+    out_ioctl_ms: *mut f64,
+    out_dirty_mask: *mut u8,
+    out_dirty_pages: *mut u32,
+    out_bytes: *mut u32,
+    out_nmsgs: *mut u32,
+) -> i32 {
+    if prev_1024.is_null() || curr_1024.is_null() {
+        return -1;
+    }
+    let prev = std::slice::from_raw_parts_mut(prev_1024, 1024);
+    let curr = std::slice::from_raw_parts(curr_1024, 1024);
+
+    const PAGE_ORDER: [usize; 8] = [3, 4, 5, 2, 0, 1, 6, 7];
+    let mut spans = [(0u8, 0u8, 0u8); 64];
+    let mut span_cnt = 0usize;
+    let mut dirty_mask = 0u8;
+    let mut d_pages = 0u32;
+    let mut total_bytes = 0u32;
+
+    if has_prev != 0 {
+        for &p in &PAGE_ORDER {
+            let off = p * 128;
+            let c_pg = &curr[off..off + 128];
+            let p_pg = &mut prev[off..off + 128];
+            if c_pg == p_pg {
+                continue;
+            }
+            dirty_mask |= 1u8 << p;
+            d_pages += 1;
+            let mut in_span = false;
+            let mut x0 = 0usize;
+            let mut last_nz = 0usize;
+            for x in 0..128usize {
+                if c_pg[x] != p_pg[x] {
+                    if !in_span {
+                        in_span = true;
+                        x0 = x;
+                        last_nz = x;
+                    } else if x - last_nz <= 10 {
+                        last_nz = x;
+                    } else {
+                        if span_cnt < 64 {
+                            spans[span_cnt] = (p as u8, x0 as u8, last_nz as u8);
+                            span_cnt += 1;
+                        }
+                        total_bytes += (last_nz - x0 + 1) as u32;
+                        x0 = x;
+                        last_nz = x;
+                    }
+                }
+            }
+            if in_span {
+                if span_cnt < 64 {
+                    spans[span_cnt] = (p as u8, x0 as u8, last_nz as u8);
+                    span_cnt += 1;
+                }
+                total_bytes += (last_nz - x0 + 1) as u32;
+            }
+        }
+    } else {
+        for &p in &PAGE_ORDER {
+            dirty_mask |= 1u8 << p;
+            d_pages += 1;
+            if span_cnt < 64 {
+                spans[span_cnt] = (p as u8, 0u8, 127u8);
+                span_cnt += 1;
+            }
+            total_bytes += 128;
+        }
+    }
+
+    if dl_sec > 0.0 {
+        while mono_now_sec() < dl_sec {
+            std::hint::spin_loop();
+        }
+    }
+    let t_wake = mono_now_sec();
+    if !out_wake_sec.is_null() {
+        *out_wake_sec = t_wake;
+    }
+
+    let mut ioctl_ms = 0.0f64;
+    let mut nmsgs_total = 0u32;
+    if i2c_fd >= 0 && span_cnt > 0 {
+        let t_io0 = mono_now_sec();
+        let mut cmd0: [u8; 4];
+        let mut cmd1: [u8; 4];
+        let mut dat0 = [0u8; 130];
+        let mut dat1 = [0u8; 130];
+        dat0[0] = 0x40;
+        dat1[0] = 0x40;
+
+        let mut idx = 0usize;
+        while idx < span_cnt {
+            let chunk_n = (span_cnt - idx).min(2);
+            let mut msgs = [LinuxI2cMsg {
+                addr,
+                flags: 0,
+                len: 0,
+                buf: std::ptr::null_mut(),
+            }; 4];
+
+            for ci in 0..chunk_n {
+                let (p, x0, x1) = spans[idx + ci];
+                let col = col_base.wrapping_add(x0);
+                let slen = (x1 as usize) - (x0 as usize) + 1;
+                let src_off = (p as usize) * 128 + (x0 as usize);
+                if ci == 0 {
+                    cmd0 = [0x00, 0xB0 + p, col & 0x0F, 0x10 | ((col >> 4) & 0x0F)];
+                    dat0[1..1 + slen].copy_from_slice(&curr[src_off..src_off + slen]);
+                    msgs[0].len = 4;
+                    msgs[0].buf = cmd0.as_mut_ptr();
+                    msgs[1].len = (1 + slen) as u16;
+                    msgs[1].buf = dat0.as_mut_ptr();
+                } else {
+                    cmd1 = [0x00, 0xB0 + p, col & 0x0F, 0x10 | ((col >> 4) & 0x0F)];
+                    dat1[1..1 + slen].copy_from_slice(&curr[src_off..src_off + slen]);
+                    msgs[2].len = 4;
+                    msgs[2].buf = cmd1.as_mut_ptr();
+                    msgs[3].len = (1 + slen) as u16;
+                    msgs[3].buf = dat1.as_mut_ptr();
+                }
+            }
+
+            let nm = (chunk_n * 2) as u32;
+            let mut rdwr = LinuxI2cRdwrData {
+                msgs: msgs.as_mut_ptr(),
+                nmsgs: nm,
+            };
+            if ioctl(i2c_fd, 0x0707, &mut rdwr as *mut LinuxI2cRdwrData) < 0 {
+                return -1;
+            }
+            nmsgs_total += nm;
+            idx += chunk_n;
+        }
+        ioctl_ms = (mono_now_sec() - t_io0) * 1000.0;
+    }
+
+    if has_prev != 0 {
+        for si in 0..span_cnt {
+            let (p, x0, x1) = spans[si];
+            let off = (p as usize) * 128;
+            let xa = x0 as usize;
+            let xb = x1 as usize;
+            prev[off + xa..=off + xb].copy_from_slice(&curr[off + xa..=off + xb]);
+        }
+    } else {
+        prev.copy_from_slice(curr);
+    }
+
+    if !out_ioctl_ms.is_null() {
+        *out_ioctl_ms = ioctl_ms;
+    }
+    if !out_dirty_mask.is_null() {
+        *out_dirty_mask = dirty_mask;
+    }
+    if !out_dirty_pages.is_null() {
+        *out_dirty_pages = d_pages;
+    }
+    if !out_bytes.is_null() {
+        *out_bytes = total_bytes;
+    }
+    if !out_nmsgs.is_null() {
+        *out_nmsgs = nmsgs_total;
+    }
+    0
+}

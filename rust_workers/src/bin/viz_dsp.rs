@@ -1522,20 +1522,21 @@ fn main() {
         norm_and_smooth_20(&mags_l, agc_peak_l, gate_v, &mut smooth_l, &mut out344[20..40]);
         norm_and_smooth_20(&mags_r, agc_peak_r, gate_v, &mut smooth_r, &mut out344[40..60]);
 
-        let (mut wl_m, mut wr_m) = (0.0f64, 0.0f64);
-        for i in 3072..4096 {
-            wl_m += ring_l[i];
-            wr_m += ring_r[i];
+        if !is_ext344 {
+            let (mut wl_m, mut wr_m) = (0.0f64, 0.0f64);
+            for i in 3072..4096 {
+                wl_m += ring_l[i];
+                wr_m += ring_r[i];
+            }
+            wl_m *= 1.0 / 1024.0;
+            wr_m *= 1.0 / 1024.0;
+            dc_est_l = dc_est_l * 0.995 + wl_m * 0.005;
+            dc_est_r = dc_est_r * 0.995 + wr_m * 0.005;
         }
-        wl_m *= 1.0 / 1024.0;
-        wr_m *= 1.0 / 1024.0;
-        dc_est_l = dc_est_l * 0.995 + wl_m * 0.005;
-        dc_est_r = dc_est_r * 0.995 + wr_m * 0.005;
         // Use exact 12..35Hz 4096-pt FFT magnitude (zero half-cycle throbbing!) instead of 21ms boxcar displacement:
         let sub_disp_l = sub_fft.0 * 2.0;
         let sub_disp_r = sub_fft.1 * 2.0;
 
-        let _ = (wl_m, wr_m);
         if is_ext344 {
             extract_dso_trace120(&scope_hist_l, scope_wr_l, &mut scope_dc_l, fixed_stride, &mut auto_st_l, &mut prev_dso_l, &mut wave_agc_l, &mut out344[60..180]);
             extract_dso_trace120(&scope_hist_r, scope_wr_r, &mut scope_dc_r, fixed_stride, &mut auto_st_r, &mut prev_dso_r, &mut wave_agc_r, &mut out344[180..300]);
