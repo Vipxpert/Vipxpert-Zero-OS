@@ -290,8 +290,16 @@ class IconDockCarousel:
         cached = self._side_icon_cache.get(idx)
         if cached is not None:
             return cached
-        im = Image.frombytes("L", (ICON_W, ICON_H), full_gray).resize((16, 12), Image.Resampling.BILINEAR)
-        dimmed = bytes(int(p * 0.58) for p in im.tobytes())
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
+        rlib = get_rust_scenes_lib()
+        if rlib is not None and hasattr(rlib, "dock_downsample_24x18_to_16x12"):
+            out_192 = ctypes.create_string_buffer(16 * 12)
+            rlib.dock_downsample_24x18_to_16x12(full_gray, out_192)
+            dimmed = out_192.raw
+        else:
+            im = Image.frombytes("L", (ICON_W, ICON_H), full_gray).resize((16, 12), Image.Resampling.BILINEAR)
+            dimmed = bytes(int(p * 0.58) for p in im.tobytes())
         self._side_icon_cache[idx] = dimmed
         return dimmed
 
@@ -339,7 +347,10 @@ class IconDockCarousel:
             elif diff < -n * 0.5:
                 diff += n
 
-        smooth_on = self.db.get_setting("ui_smooth_scroll", "1") != "0"
+        if now_t - getattr(self, "_smooth_cfg_ts", 0.0) > 1.0:
+            self._smooth_cfg_ts = now_t
+            self._smooth_cfg_on = (self.db.get_setting("ui_smooth_scroll", "1") != "0")
+        smooth_on = getattr(self, "_smooth_cfg_on", True)
         if smooth_on and abs(diff) > 0.01:
             step = diff * (1.0 - (2.718281828 ** (-22.0 * dt)))
             self._anim_pos = (self._anim_pos + step) % n if n > 2 else (self._anim_pos + step)
@@ -413,30 +424,52 @@ class IconDockCarousel:
             if cached_g is not None and cached_g[0] == dock_sig:
                 g_out = cached_g[1]
             else:
-                gbuf = self._gray_canvas
-                gbuf[:] = self._zero_8192
-                for x0, y0, x1, y1, _idx in side_boxes:
-                    span = x1 - x0 + 1
-                    row_gray = b"\x59" * span
-                    gbuf[y0 * 128 + x0 : y0 * 128 + x1 + 1] = row_gray
-                    gbuf[y1 * 128 + x0 : y1 * 128 + x1 + 1] = row_gray
-                    for ry in range(y0 + 1, y1):
-                        r_off = ry * 128
-                        gbuf[r_off + x0] = 89
-                        gbuf[r_off + x1] = 89
-                for gx, gy, gw, gh, gbytes in gray_patches:
-                    cx0 = max(0, gx)
-                    cy0 = max(0, gy)
-                    cx1 = min(128, gx + gw)
-                    cy1 = min(64, gy + gh)
-                    cw = cx1 - cx0
-                    if cw > 0 and cy1 > cy0:
-                        sx0 = cx0 - gx
-                        for ry in range(cy0, cy1):
-                            s_off = (ry - gy) * gw + sx0
-                            d_off = ry * 128 + cx0
-                            gbuf[d_off : d_off + cw] = gbytes[s_off : s_off + cw]
-                g_out = bytes(gbuf)
+                import ctypes
+                from src.scenes.savers import get_rust_scenes_lib
+                rlib = get_rust_scenes_lib()
+                if rlib is not None and hasattr(rlib, "dock_begin_gray_l8"):
+                    r_gbuf = getattr(self, "_rust_gbuf_8192", None)
+                    if r_gbuf is None:
+                        r_gbuf = ctypes.create_string_buffer(8192)
+                        self._rust_gbuf_8192 = r_gbuf
+                        self._rust_sboxes = (ctypes.c_int32 * (8 * 4))()
+                    n_sb = min(8, len(side_boxes))
+                    sb_arr = self._rust_sboxes
+                    for i_sb in range(n_sb):
+                        bx0, by0, bx1, by1, _ = side_boxes[i_sb]
+                        sb_arr[i_sb * 4] = bx0
+                        sb_arr[i_sb * 4 + 1] = by0
+                        sb_arr[i_sb * 4 + 2] = bx1
+                        sb_arr[i_sb * 4 + 3] = by1
+                    rlib.dock_begin_gray_l8(sb_arr, n_sb, r_gbuf)
+                    for gx, gy, gw, gh, gbytes in gray_patches:
+                        rlib.dock_blit_patch_l8(gx, gy, gw, gh, gbytes, r_gbuf)
+                    g_out = r_gbuf.raw
+                else:
+                    gbuf = self._gray_canvas
+                    gbuf[:] = self._zero_8192
+                    for x0, y0, x1, y1, _idx in side_boxes:
+                        span = x1 - x0 + 1
+                        row_gray = b"\x59" * span
+                        gbuf[y0 * 128 + x0 : y0 * 128 + x1 + 1] = row_gray
+                        gbuf[y1 * 128 + x0 : y1 * 128 + x1 + 1] = row_gray
+                        for ry in range(y0 + 1, y1):
+                            r_off = ry * 128
+                            gbuf[r_off + x0] = 89
+                            gbuf[r_off + x1] = 89
+                    for gx, gy, gw, gh, gbytes in gray_patches:
+                        cx0 = max(0, gx)
+                        cy0 = max(0, gy)
+                        cx1 = min(128, gx + gw)
+                        cy1 = min(64, gy + gh)
+                        cw = cx1 - cx0
+                        if cw > 0 and cy1 > cy0:
+                            sx0 = cx0 - gx
+                            for ry in range(cy0, cy1):
+                                s_off = (ry - gy) * gw + sx0
+                                d_off = ry * 128 + cx0
+                                gbuf[d_off : d_off + cw] = gbytes[s_off : s_off + cw]
+                    g_out = bytes(gbuf)
                 self._cached_gray_frame = (dock_sig, g_out)
             self.display.draw_gray_frame(0, 0, 128, 64, g_out)
 

@@ -47,6 +47,16 @@ def get_rust_scenes_lib():
             ctypes.c_double, ctypes.c_double, ctypes.c_uint64, ctypes.c_char_p,
         ]
         lib.render_rain_pond_l8.restype = None
+
+        if hasattr(lib, "dock_downsample_24x18_to_16x12"):
+            lib.dock_downsample_24x18_to_16x12.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+            lib.dock_downsample_24x18_to_16x12.restype = None
+            lib.dock_begin_gray_l8.argtypes = [ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_char_p]
+            lib.dock_begin_gray_l8.restype = None
+            lib.dock_blit_patch_l8.argtypes = [
+                ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p, ctypes.c_char_p,
+            ]
+            lib.dock_blit_patch_l8.restype = None
         _RUST_SCENES_LIB = lib
     except Exception:
         _RUST_SCENES_LIB = None

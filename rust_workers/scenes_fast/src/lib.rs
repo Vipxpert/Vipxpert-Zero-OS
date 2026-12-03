@@ -1100,3 +1100,99 @@ pub unsafe extern "C" fn render_rain_pond_l8(
     if !n_pebbles.is_null() { *n_pebbles = np; }
     if !n_dangers.is_null() { *n_dangers = nd; }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn dock_downsample_24x18_to_16x12(
+    src_432: *const u8,
+    dst_192: *mut u8,
+) {
+    if src_432.is_null() || dst_192.is_null() {
+        return;
+    }
+    let src = std::slice::from_raw_parts(src_432, 24 * 18);
+    let dst = std::slice::from_raw_parts_mut(dst_192, 16 * 12);
+    for dy in 0..12usize {
+        let sy = (((dy as f64) + 0.5) * 1.5 - 0.5).clamp(0.0, 17.0);
+        let y0 = sy.floor() as usize;
+        let y1 = (y0 + 1).min(17);
+        let fy = sy - (y0 as f64);
+        for dx in 0..16usize {
+            let sx = (((dx as f64) + 0.5) * 1.5 - 0.5).clamp(0.0, 23.0);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(23);
+            let fx = sx - (x0 as f64);
+            let v00 = src[y0 * 24 + x0] as f64;
+            let v10 = src[y0 * 24 + x1] as f64;
+            let v01 = src[y1 * 24 + x0] as f64;
+            let v11 = src[y1 * 24 + x1] as f64;
+            let top = v00 * (1.0 - fx) + v10 * fx;
+            let bot = v01 * (1.0 - fx) + v11 * fx;
+            let interp = (top * (1.0 - fy) + bot * fy).round();
+            dst[dy * 16 + dx] = ((interp * 0.58) as i32).clamp(0, 255) as u8;
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dock_begin_gray_l8(
+    side_boxes_i32: *const i32,
+    n_side: usize,
+    out_l8_8192: *mut u8,
+) {
+    if out_l8_8192.is_null() {
+        return;
+    }
+    let out = std::slice::from_raw_parts_mut(out_l8_8192, 8192);
+    out.fill(0);
+    if !side_boxes_i32.is_null() && n_side > 0 {
+        let sb = std::slice::from_raw_parts(side_boxes_i32, n_side * 4);
+        for i in 0..n_side {
+            let b = i * 4;
+            let x0 = sb[b].clamp(0, 127) as usize;
+            let y0 = sb[b + 1].clamp(0, 63) as usize;
+            let x1 = sb[b + 2].clamp(0, 127) as usize;
+            let y1 = sb[b + 3].clamp(0, 63) as usize;
+            if x1 >= x0 && y1 >= y0 {
+                out[y0 * 128 + x0..=y0 * 128 + x1].fill(89);
+                out[y1 * 128 + x0..=y1 * 128 + x1].fill(89);
+                for ry in (y0 + 1)..y1 {
+                    let r_off = ry * 128;
+                    out[r_off + x0] = 89;
+                    out[r_off + x1] = 89;
+                }
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dock_blit_patch_l8(
+    gx: i32,
+    gy: i32,
+    gw: i32,
+    gh: i32,
+    patch_ptr: *const u8,
+    out_l8_8192: *mut u8,
+) {
+    if patch_ptr.is_null() || out_l8_8192.is_null() || gw <= 0 || gh <= 0 {
+        return;
+    }
+    let cx0 = gx.max(0);
+    let cy0 = gy.max(0);
+    let cx1 = (gx + gw).min(128);
+    let cy1 = (gy + gh).min(64);
+    let cw = cx1 - cx0;
+    if cw <= 0 || cy1 <= cy0 {
+        return;
+    }
+    let out = std::slice::from_raw_parts_mut(out_l8_8192, 8192);
+    let patch = std::slice::from_raw_parts(patch_ptr, (gw * gh) as usize);
+    let sx0 = (cx0 - gx) as usize;
+    let uw = gw as usize;
+    let ucw = cw as usize;
+    for ry in cy0..cy1 {
+        let s_off = ((ry - gy) as usize) * uw + sx0;
+        let d_off = (ry as usize) * 128 + (cx0 as usize);
+        out[d_off..d_off + ucw].copy_from_slice(&patch[s_off..s_off + ucw]);
+    }
+}
