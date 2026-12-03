@@ -1,4 +1,4 @@
-<!-- llm_harness_notes_next_id: 24 -->
+<!-- llm_harness_notes_next_id: 25 -->
 - [N001] [I2C0/PWM Invariants] Keep TWI0_CCR=0x90 (800kHz) with <=8-msg chunked i2c_rdwr bursts and 0x1C=0x01 (TWI0_SRST) recovery; never use 0x88 (1.2MHz) or unchunked bursts in live OS (causes Errno 110 6.2s lockups and PCM5122/BT audio loss), never inject 0xA8=0x0F into multi-page chunked flushes, and never overwrite user-calibrated oled_pwm_dt (0.006451948) in vipxpert_os.db.
 - [N002] | [MV Bug Tracker: RESOLVED / Unprioritized] || Bug A (VISUALLY RESOLVED, unprioritized): Bad Apple MV gray looks fine with deterministic Hybrid PWM + shm[36:40] fix (R-830: 1238/1238 zero-slip steady sub-frames, lock=0.02..0.06ms; rare ph=2 heavy scene-cut ov when mot>cap unprioritized). Bug B (RESOLVED): Core-1 audio/IRQ isolation. Bug C (RESOLVED): removed AVRCP Duration clamp.
 - [N003] | [Todo & Backlog] || 1) Reclaim +200MB extra RAM (pipewire 353.8MB RSS / leaked nodes); 2) Enforce mutual audio takeover between Games (Cartridges/J2ME) and Music streams (BT/LOCAL/USB); 3) Fix MPV 150% offline playback clipping in 32-bit pipeline; 4) Fix audio visualizer frame drops.
@@ -11,3 +11,4 @@
 - [N019] pin | [UI Architecture: DRY] All UI solutions must be DRY — never duplicate UI widgets, layout logic, menus, or interaction patterns across apps/scenes; always extract and reuse shared components.
 - [N020] [own: ui_ir_ux_readme] | Post-work OLED tests: (1) Voice Eyes Wake "Hello Echo" + >20-char marquee scroll, (2) Judge mode 1-liners, (3) Voice Match noise cal + 3x MFCC enroll + Live Match Test + Voice Gate
 - [N023] [own: cart_launcher_icons] | Visualizer frame-drop debug || Fix remaining Lock Screen audio visualizer frame drops after capturing live SHM / viz_diag / hw_diag telemetry.
+- [N024] [own: hybrid_gray_m2] Todo: Implement H-1 (Smooth-Midtone), H-2 (Per-Page Spread), and H-3 (Checkerboard Interleave) 16x8-tile hybrid modes alongside hybrid across rust_workers/src/lib.rs, src/hardware/display.py, and src/apps/settings_app.py; waiting on scope release from cart_launcher_icons.
