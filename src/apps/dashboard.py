@@ -385,7 +385,7 @@ class DashboardApp(BaseApp):
         ):
             self.display.image.paste(cached_img, (0, 0))
             if cached_has_mq:
-                # Comment (invariant): Display.clear() evicts _marquee_slots entries with (now - last_seen) > 0.6s; sleep via next_marquee_wake capped at +0.45s during 1.2s read-pauses so slots stay alive without spinning at 33+ FPS.
+                # Comment (invariant): Display.clear() evicts _marquee_slots entries with (now - last_seen) > 0.6s; refreshing last_seen and sleeping via next_marquee_wake capped at +0.45s prevents 1.2s read-pauses from resetting to px_shift=0 forever (P-1691) without spinning at 33+ FPS.
                 for sl in (getattr(self.display, "_marquee_slots", None) or {}).values():
                     sl["last_seen"] = now_t
                 if earliest_pause_until > now_t:
