@@ -374,8 +374,20 @@ class Display:
                     self._rust_span_mask = ctypes.c_uint8(0)
                     self._rust_span_pages = ctypes.c_uint32(0)
                     self._rust_span_bytes = ctypes.c_uint32(0)
+                    if hasattr(lib, "compile_1bit_pwm_planes"):
+                        lib.compile_1bit_pwm_planes.argtypes = [
+                            ctypes.c_char_p,
+                            ctypes.c_uint8,
+                            ctypes.POINTER(ctypes.c_int16),
+                            ctypes.c_uint32,
+                            ctypes.c_char_p,
+                            ctypes.c_char_p,
+                            ctypes.c_char_p,
+                        ]
+                        lib.compile_1bit_pwm_planes.restype = None
                     self._rust_scope_rect_buf = (ctypes.c_int16 * (64 * 4))()
                     self._rust_bar_rect_buf = (ctypes.c_int16 * (64 * 5))()
+                    self._rust_pwm_rect_in_buf = (ctypes.c_int16 * (128 * 5))()
                     self._rust_bar_any_high = ctypes.c_uint8(1)
                     self._rust_oled_lib = lib
             except Exception:
@@ -541,8 +553,26 @@ class Display:
             rlib = self._get_rust_oled_lib()
             if bus is not None and rlib is not None and hasattr(rlib, "find_dirty_spans_1bit"):
                 import ctypes as _ct
-                curr_flat = b"".join(tp[1] for tp in target_pages)
-                prev_flat = b"".join(pp[1] for pp in prev_pages) if prev_pages is not None else None
+                p0_first = target_pages[0][0]
+                curr_flat = p0_first if (isinstance(p0_first, bytes) and len(p0_first) == 1024) else b"".join(tp[1] for tp in target_pages)
+                prev_ba = getattr(self, "_prev_flat_buf", None)
+                if prev_pages is None:
+                    prev_flat = None
+                    prev_ba = bytearray(curr_flat)
+                    self._prev_flat_buf = prev_ba
+                else:
+                    if prev_ba is None or len(prev_ba) != 1024:
+                        prev_ba = bytearray().join(pp[1] for pp in prev_pages)
+                        self._prev_flat_buf = prev_ba
+                    prev_flat = bytes(prev_ba)
+                hdr_tbl = getattr(self, "_col_hdr_tbl", None)
+                if hdr_tbl is None or getattr(self, "_col_hdr_base", None) != col_base:
+                    hdr_tbl = tuple(
+                        tuple(bytes((0x00, 0xB0 + _p, (col_base + _x) & 0x0F, 0x10 | (((col_base + _x) >> 4) & 0x0F))) for _x in range(128))
+                        for _p in range(8)
+                    )
+                    self._col_hdr_tbl = hdr_tbl
+                    self._col_hdr_base = col_base
                 n_sp = rlib.find_dirty_spans_1bit(
                     prev_flat,
                     curr_flat,
@@ -561,8 +591,12 @@ class Display:
                     p = sp_raw[b_off]
                     x0 = sp_raw[b_off + 1]
                     x1 = sp_raw[b_off + 2]
-                    col = col_base + x0
-                    tx_msgs.append((bytes((0x00, 0xB0 + p, col & 0x0F, 0x10 | ((col >> 4) & 0x0F))), target_pages[p][1][x0 : x1 + 1]))
+                    sl0 = p * 128 + x0
+                    sl1 = p * 128 + x1 + 1
+                    chunk_b = curr_flat[sl0:sl1]
+                    tx_msgs.append((hdr_tbl[p][x0], chunk_b))
+                    if prev_flat is not None:
+                        prev_ba[sl0:sl1] = chunk_b
                     new_prev[p] = target_pages[p]
             else:
                 span_re = getattr(self, "_span_gap10_re", None)
@@ -927,7 +961,7 @@ class Display:
                         now_rel_ms = round((t_done - self._pwm_hw_t0) * 1000.0, 2)
                         prev_rel_ms = self._pwm_hw_log[-1][0] if self._pwm_hw_log else now_rel_ms
                         dt_hw_ms = now_rel_ms - prev_rel_ms
-                        spike_info = f"pmask=0x{f_meta[3]:02x} io0_dt={io0_dt_ms}ms ioctl={f_meta[1]}ms"
+                        spike_info = ""
                         if dt_hw_ms > 12.0:
                             try:
                                 import sys as _sys
@@ -1382,6 +1416,45 @@ class Display:
             return
         self._last_frame_bytes = raw_bytes
         self._last_pwm_sig = pwm_sig
+
+        rlib_pwm = self._get_rust_oled_lib() if (pwm_rects and not gray_planes and len(raw_bytes) == 1024) else None
+        if rlib_pwm is not None and hasattr(rlib_pwm, "compile_1bit_pwm_planes"):
+            r_in = self._rust_pwm_rect_in_buf
+            n_r = min(128, len(pwm_rects))
+            for ri in range(n_r):
+                rx1, ry1, rx2, ry2, rsh = pwm_rects[ri]
+                ro = ri * 5
+                r_in[ro] = int(rx1)
+                r_in[ro + 1] = int(ry1)
+                r_in[ro + 2] = int(rx2)
+                r_in[ro + 3] = int(ry2)
+                r_in[ro + 4] = int(round(float(rsh) * 100.0))
+            rlib_pwm.compile_1bit_pwm_planes(
+                raw_bytes,
+                1 if self.invert_mode else 0,
+                r_in,
+                n_r,
+                self._rust_hi_buf,
+                self._rust_ph1_buf,
+                self._rust_lo_buf,
+            )
+            hi_raw = self._rust_hi_buf.raw
+            ph1_raw = self._rust_ph1_buf.raw
+            lo_raw = self._rust_lo_buf.raw
+            self._ui_pages_hi = [(raw_bytes[p * 128 : (p + 1) * 128], hi_raw[p * 128 : (p + 1) * 128]) for p in range(8)]
+            shm = getattr(self, "_shm", None)
+            if shm is not None:
+                w_slot = getattr(self, "_shm_write_slot", 0) ^ 1
+                self._shm_write_slot = w_slot
+                base_off = 64 if w_slot == 0 else 3136
+                shm[base_off : base_off + 1024] = hi_raw
+                shm[base_off + 1024 : base_off + 2048] = ph1_raw
+                shm[base_off + 2048 : base_off + 3072] = lo_raw
+                ver = (struct.unpack("<I", shm[0:4])[0] + 1) & 0x7FFFFFFF
+                if ver == 0:
+                    ver = 1
+                shm[0:20] = struct.pack("<IIIII", ver, getattr(self, "_frame_seq", 0), 1, 1 if self.is_asleep else 0, w_slot)
+            return
 
         hi_img = ImageOps.invert(self.image.convert("L")).convert("1") if self.invert_mode else self.image
         c_hi = self._compile_page_buffers(hi_img, getattr(self, "_ui_pages_hi", None))

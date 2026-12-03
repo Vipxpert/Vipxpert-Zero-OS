@@ -1,13 +1,8 @@
 // /vipxpert_minimal_os/rust_workers/src/lib.rs
 // Zero-IPC native Rust SH1106/SSD1306 vertical-page bit-packer loaded via ctypes in Display.
 
-#[no_mangle]
-pub unsafe extern "C" fn pack_1bit_pages(raw_1bit: *const u8, out_pages: *mut u8) {
-    if raw_1bit.is_null() || out_pages.is_null() {
-        return;
-    }
-    let src = std::slice::from_raw_parts(raw_1bit, 1024);
-    let dst = std::slice::from_raw_parts_mut(out_pages, 1024);
+#[inline]
+fn pack_1bit_slice(src: &[u8; 1024], dst: &mut [u8]) {
     for p in 0..8usize {
         let p_dst = &mut dst[p * 128..(p + 1) * 128];
         let y_base = p * 8;
@@ -31,6 +26,16 @@ pub unsafe extern "C" fn pack_1bit_pages(raw_1bit: *const u8, out_pages: *mut u8
             p_dst[x_base..x_base + 8].copy_from_slice(&cols);
         }
     }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn pack_1bit_pages(raw_1bit: *const u8, out_pages: *mut u8) {
+    if raw_1bit.is_null() || out_pages.is_null() {
+        return;
+    }
+    let src = &*(raw_1bit as *const [u8; 1024]);
+    let dst = std::slice::from_raw_parts_mut(out_pages, 1024);
+    pack_1bit_slice(src, dst);
 }
 
 #[no_mangle]
@@ -1142,4 +1147,76 @@ pub unsafe extern "C" fn render_spectrum_bars_1bit(
     }
 
     rect_cnt
+}
+
+#[inline]
+fn clear_rect_1bit_buf(fb: &mut [u8; 1024], x1: i32, y1: i32, x2: i32, y2: i32) {
+    let xa = x1.max(0);
+    let xb = x2.min(127);
+    let ya = y1.max(0);
+    let yb = y2.min(63);
+    if xa > xb || ya > yb {
+        return;
+    }
+    for y in ya..=yb {
+        let row = (y as usize) * 16;
+        for x in xa..=xb {
+            let xu = x as usize;
+            fb[row + (xu >> 3)] &= !(0x80u8 >> (xu & 7));
+        }
+    }
+}
+
+// Comment (optimization): Zero-copy 3-phase UI/visualizer PWM plane compiler in Rust (N006), replacing 2x PIL image.copy(), 2x ImageDraw.Draw(), per-rect Python calls, and 2x pack_1bit_pages() roundtrips in Display.show().
+#[no_mangle]
+pub unsafe extern "C" fn compile_1bit_pwm_planes(
+    raw_1bit: *const u8,
+    invert: u8,
+    rects: *const i16,
+    n_rects: u32,
+    out_hi: *mut u8,
+    out_ph1: *mut u8,
+    out_lo: *mut u8,
+) {
+    if raw_1bit.is_null() || out_hi.is_null() || out_ph1.is_null() || out_lo.is_null() {
+        return;
+    }
+    let src = std::slice::from_raw_parts(raw_1bit, 1024);
+    let mut hi_bits = [0u8; 1024];
+    let mut ph1_bits = [0u8; 1024];
+    let mut lo_bits = [0u8; 1024];
+    hi_bits.copy_from_slice(src);
+    ph1_bits.copy_from_slice(src);
+    lo_bits.copy_from_slice(src);
+
+    if !rects.is_null() && n_rects > 0 {
+        let r_slice = std::slice::from_raw_parts(rects, (n_rects as usize) * 5);
+        for ri in 0..(n_rects as usize) {
+            let base = ri * 5;
+            let rx1 = r_slice[base] as i32;
+            let ry1 = r_slice[base + 1] as i32;
+            let rx2 = r_slice[base + 2] as i32;
+            let ry2 = r_slice[base + 3] as i32;
+            let sh_q100 = r_slice[base + 4];
+            clear_rect_1bit_buf(&mut lo_bits, rx1, ry1, rx2, ry2);
+            if sh_q100 <= 55 {
+                clear_rect_1bit_buf(&mut ph1_bits, rx1, ry1, rx2, ry2);
+            }
+        }
+    }
+
+    if invert != 0 {
+        for i in 0..1024usize {
+            hi_bits[i] = !hi_bits[i];
+            ph1_bits[i] = !ph1_bits[i];
+            lo_bits[i] = !lo_bits[i];
+        }
+    }
+
+    let d_hi = std::slice::from_raw_parts_mut(out_hi, 1024);
+    let d_ph1 = std::slice::from_raw_parts_mut(out_ph1, 1024);
+    let d_lo = std::slice::from_raw_parts_mut(out_lo, 1024);
+    pack_1bit_slice(&hi_bits, d_hi);
+    pack_1bit_slice(&ph1_bits, d_ph1);
+    pack_1bit_slice(&lo_bits, d_lo);
 }

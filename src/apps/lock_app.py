@@ -2012,8 +2012,14 @@ finally:
         """
         sc_id = self._get_active_scene_id()
         show_live = (active or sc_id in ("ambient_hud", "amb_music_hybrid")) and self._viz_running
-        bar_style = self._get_effective_bar_style(sc_id)
-        scope_algo = self.ui.db.get_setting("lock_viz_scope_algo", "triggered_pcm")
+        now_s_cfg = getattr(self.display, "_frame_now", None) or time.monotonic()
+        if now_s_cfg - getattr(self, "_scope_cfg_ts", 0.0) > 0.5 or getattr(self, "_scope_cfg_sc", None) != sc_id:
+            self._scope_cfg_ts = now_s_cfg
+            self._scope_cfg_sc = sc_id
+            self._scope_cached_bar = self._get_effective_bar_style(sc_id)
+            self._scope_cached_algo = self.ui.db.get_setting("lock_viz_scope_algo", "triggered_pcm")
+        bar_style = self._scope_cached_bar
+        scope_algo = self._scope_cached_algo
 
         # Comment (invariant): Unstretched 1:1 Pixel-Pitch Oscilloscope Viewport (N008 + user Stereo invariant): NEVER squeeze 120 points into 58px Stereo viewports! Both Mono (120px) and Stereo L|R (58px) map 1.0 point per pixel centered around pts120[60] (the Rust rising-edge trigger anchor), while Key '3' switches the actual Rust 48kHz capture timebase (Auto / 20ms / 10ms / 5ms / 2.5ms)!
         mid_y = (y_top + y_bot) * 0.5
