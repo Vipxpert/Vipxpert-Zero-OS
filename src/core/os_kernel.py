@@ -194,12 +194,11 @@ class OSKernel:
 
             has_marquee = getattr(self.display, 'has_active_marquee', False)
             if self.ui_manager.needs_render or has_marquee:
-                import struct as _stm
                 shm_m = getattr(self.display, '_shm', None)
-                pwm_m = _stm.unpack("<I", shm_m[8:12])[0] if shm_m is not None else 0
+                pwm_m = int.from_bytes(shm_m[8:12], "little") if shm_m is not None else 0
                 if pwm_m in (1, 2) and shm_m is not None:
                     # Comment (invariant): When 3-phase PWM is active (pwm_m in (1, 2)), Core-1 latches shm_ver strictly on pwm_phase==2 (incrementing shm[20:24] every 19.33ms); triggering composite_frame immediately after shm[20:24] increments guarantees shm_ver lands ~13ms BEFORE the next 19.33ms latch instead of falling back to the 20Hz frame_interval timer.
-                    hw_tk = _stm.unpack("<I", shm_m[20:24])[0]
+                    hw_tk = int.from_bytes(shm_m[20:24], "little")
                     last_tk = getattr(self, '_last_vsync_hw_tk', -1)
                     if hw_tk != last_tk or (current_time - self.ui_manager.last_render_time) >= 0.025:
                         self._last_vsync_hw_tk = hw_tk
@@ -218,8 +217,9 @@ class OSKernel:
                         else:
                             self.ui_manager.last_render_time += frame_interval
                         await self.ui_manager.composite_frame()
+                    # Comment (optimization): Sleep directly to the next frame deadline (rem - 0.25ms) instead of rem * 0.85, avoiding 3-4 spurious asyncio wakeups per frame (~400Hz churn at 120 FPS).
                     rem = frame_interval - (time.monotonic() - self.ui_manager.last_render_time)
-                    await asyncio.sleep(max(0.0008, min(0.015, rem * 0.85)))
+                    await asyncio.sleep(max(0.0006, min(0.015, rem - 0.00025)))
             else:
                 # Comment (optimization): Wait on _render_event (bounded by next_marquee_wake or 0.25s) instead of polling at 66.7Hz when the screen is static, preserving 0ms wakeup latency on input/render requests.
                 ev = getattr(self.ui_manager, '_render_event', None)

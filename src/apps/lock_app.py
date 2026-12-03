@@ -997,63 +997,73 @@ finally:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0, start_new_session=True)
             self._viz_proc = proc
             p_fd = proc.stdout.fileno()
+            # Comment (optimization): Precompute 256-entry float LUTs and reuse a single pkt_len bytearray via os.readinto() to eliminate per-packet buffer allocations and 320 float divisions at 46.9Hz.
+            norm255 = tuple(i / 255.0 for i in range(256))
+            wave124 = tuple((i - 128) / 124.0 for i in range(256))
+            f0_lut = tuple(0.0 if i == 0 else (18.0 * ((1500.0 / 18.0) ** ((i - 1) / 254.0))) for i in range(256))
+            pkt_buf = bytearray(pkt_len)
+            pkt_mv = memoryview(pkt_buf)
 
-            def _read_exact(n_req: int) -> bytes:
-                buf = bytearray()
-                while len(buf) < n_req:
-                    ch = os.read(p_fd, n_req - len(buf))
-                    if not ch:
-                        return b""
-                    buf.extend(ch)
-                return bytes(buf)
+            def _read_exact_into() -> bool:
+                got = 0
+                while got < pkt_len:
+                    n_rd = os.readv(p_fd, [pkt_mv[got:]])
+                    if not n_rd:
+                        return False
+                    got += n_rd
+                return True
 
             while self._viz_running and self._viz_source == mode_curve_amb:
                 if getattr(self.ui, "is_screen_off", False):
                     break
-                pkt = _read_exact(pkt_len)
-                if not pkt:
+                if not _read_exact_into():
                     break
                 # Drain any queued complete packets so UI always latches the freshest 0.0ms real-time audio frame!
                 while _sel.select([p_fd], [], [], 0.0)[0]:
-                    newer = _read_exact(pkt_len)
-                    if not newer:
+                    if not _read_exact_into():
+                        pkt_buf = None
                         break
-                    pkt = newer
-                self.viz_bins = [b / 255.0 for b in pkt[0:20]]
+                if pkt_buf is None:
+                    break
+                self.viz_bins = [norm255[pkt_buf[i]] for i in range(20)]
                 if pkt_len == 344:
-                    self.viz_bins_l = [b / 255.0 for b in pkt[20:40]]
-                    self.viz_bins_r = [b / 255.0 for b in pkt[40:60]]
-                    wl = [(b - 128) / 124.0 for b in pkt[60:180]]
-                    wr = [(b - 128) / 124.0 for b in pkt[180:300]]
+                    self.viz_bins_l = [norm255[pkt_buf[i]] for i in range(20, 40)]
+                    self.viz_bins_r = [norm255[pkt_buf[i]] for i in range(40, 60)]
+                    wl = [wave124[pkt_buf[i]] for i in range(60, 180)]
+                    wr = [wave124[pkt_buf[i]] for i in range(180, 300)]
                     wm = [(wl[k] + wr[k]) * 0.5 for k in range(120)]
-                    fl = [b / 255.0 for b in pkt[304:324]]
-                    fr = [b / 255.0 for b in pkt[324:344]]
+                    fl = [norm255[pkt_buf[i]] for i in range(304, 324)]
+                    fr = [norm255[pkt_buf[i]] for i in range(324, 344)]
                     self.viz_wave_l = wl
                     self.viz_wave_r = wr
                     self.viz_wave = wm
                     self.viz_fast_l = fl
                     self.viz_fast_r = fr
-                    self.viz_fast_m = [max(fl[i], fr[i]) for i in range(20)]
-                    f0_l = (18.0 * ((1500.0 / 18.0) ** ((pkt[302] - 1) / 254.0))) if pkt[302] > 0 else 0.0
-                    f0_r = (18.0 * ((1500.0 / 18.0) ** ((pkt[303] - 1) / 254.0))) if pkt[303] > 0 else 0.0
+                    self.viz_fast_m = [fl[i] if fl[i] >= fr[i] else fr[i] for i in range(20)]
+                    b302 = pkt_buf[302]
+                    b303 = pkt_buf[303]
+                    f0_l = f0_lut[b302]
+                    f0_r = f0_lut[b303]
                     self.viz_f0_l = f0_l
                     self.viz_f0_r = f0_r
                     self.viz_f0_m = f0_l if (f0_l > 0.0 and (f0_r <= 0.0 or max(fl) >= max(fr))) else f0_r
-                    self.viz_env = (pkt[300] / 255.0, pkt[301] / 255.0, pkt[302] / 255.0, pkt[303] / 255.0)
+                    self.viz_env = (norm255[pkt_buf[300]], norm255[pkt_buf[301]], norm255[b302], norm255[b303])
                 else:
                     self.viz_bins_l = self.viz_bins
                     self.viz_bins_r = self.viz_bins
-                    self.viz_fast_m = [max(0.0, b - 0.05) for b in self.viz_bins]
+                    self.viz_fast_m = [b - 0.05 if b > 0.05 else 0.0 for b in self.viz_bins]
                     self.viz_fast_l = self.viz_fast_m
                     self.viz_fast_r = self.viz_fast_m
                 # Wake event-driven compositor in 0ms from AudioVizIPC thread via call_soon_threadsafe
+                was_pending = self.ui.needs_render
                 self.ui.needs_render = True
-                ev = getattr(self.ui, "_render_event", None)
-                if ev is not None:
-                    try:
-                        ev._loop.call_soon_threadsafe(ev.set)
-                    except Exception:
-                        pass
+                if not was_pending:
+                    ev = getattr(self.ui, "_render_event", None)
+                    if ev is not None:
+                        try:
+                            ev._loop.call_soon_threadsafe(ev.set)
+                        except Exception:
+                            pass
         except Exception:
             pass
         finally:
@@ -2046,6 +2056,60 @@ finally:
             start_pt = (119.0 - span_pts) * 0.5
             i_lo = max(0, int(start_pt))
             i_hi = min(120, int(start_pt + span_pts) + 2)
+
+            rlib = self.display._get_rust_oled_lib() if hasattr(self.display, "_get_rust_oled_lib") else None
+            if rlib is not None and hasattr(rlib, "render_dso_scope_1bit") and getattr(self.display.image, "size", None) == (128, 64) and getattr(self.display.image, "mode", None) == "1":
+                import ctypes as _ct
+                if not hasattr(self, "_rust_scope_pts_buf"):
+                    self._rust_scope_pts_buf = (_ct.c_float * 120)()
+                    self._rust_scope_disp_bufs = {}
+                pts_c = self._rust_scope_pts_buf
+                pts_c[:] = pts120[:120]
+                disp_c = self._rust_scope_disp_bufs.get(phase_tag)
+                init_d = 0
+                if disp_c is None:
+                    disp_c = (_ct.c_float * 120)()
+                    self._rust_scope_disp_bufs[phase_tag] = disp_c
+                    init_d = 1
+                self._wave_disp_state[phase_tag] = disp_c
+                b_style_id = 1 if bar_style == "led" else (2 if bar_style == "shaded" else 0)
+                g_mode = self.display._resolve_gray_mode(None, allow_off_fallback=True) if hasattr(self.display, "_resolve_gray_mode") else "pwm"
+                s_mode_id = 0 if g_mode == "pwm" else (1 if g_mode == "temporal" else 2)
+                parity_v = getattr(self.display, "_frame_seq", 0) & 1
+                fb_buf = getattr(self.display, "_rust_oled_out", None)
+                if fb_buf is None:
+                    fb_buf = _ct.create_string_buffer(1024)
+                    self.display._rust_oled_out = fb_buf
+                fb_buf.raw = self.display.image.tobytes()
+                rect_buf = self.display._rust_scope_rect_buf
+                n_rects = rlib.render_dso_scope_1bit(
+                    fb_buf,
+                    pts_c,
+                    disp_c,
+                    init_d,
+                    float(a_atk),
+                    float(a_rel),
+                    int(x1),
+                    int(y_top),
+                    int(x2),
+                    int(y_bot),
+                    b_style_id,
+                    s_mode_id,
+                    parity_v,
+                    rect_buf,
+                    64,
+                )
+                self.display.image.frombytes(fb_buf.raw)
+                if b_style_id == 2 and s_mode_id == 0 and n_rects > 0:
+                    self.display.has_active_marquee = True
+                    self.display._last_p0_lit = 1
+                    if not hasattr(self.display, "_pwm_rects"):
+                        self.display._pwm_rects = []
+                    p_rects = self.display._pwm_rects
+                    for ri in range(int(n_rects)):
+                        ro = ri * 4
+                        p_rects.append((int(rect_buf[ro]), int(rect_buf[ro + 1]), int(rect_buf[ro + 2]), int(rect_buf[ro + 3]), 0.5))
+                return
 
             disp120 = self._wave_disp_state.get(phase_tag)
             if disp120 is None or len(disp120) != 120:

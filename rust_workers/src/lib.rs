@@ -525,3 +525,268 @@ pub unsafe extern "C" fn keypad_close(handle: *mut std::ffi::c_void) {
     close(kp.rows_fd);
     close(kp.cols_fd);
 }
+
+#[inline]
+fn set_1bit_px(fb: &mut [u8], x: i32, y: i32) {
+    if (0..128).contains(&x) && (0..64).contains(&y) {
+        let idx = (y as usize) * 16 + ((x as usize) >> 3);
+        fb[idx] |= 0x80u8 >> ((x as usize) & 7);
+    }
+}
+
+#[inline]
+fn draw_vseg_1bit(fb: &mut [u8], x: i32, y0: i32, y1: i32) {
+    let (ya, yb) = if y0 <= y1 { (y0, y1) } else { (y1, y0) };
+    for y in ya..=yb {
+        set_1bit_px(fb, x, y);
+    }
+}
+
+// Comment (optimization): Native Rust 1:1 pixel-pitch oscilloscope phosphor filter + 1-bit MSB-first framebuffer rasterizer (N006) replacing Python per-column loops in LockScreenApp._draw_sine_visualizer.
+#[no_mangle]
+pub unsafe extern "C" fn render_dso_scope_1bit(
+    fb_1bit: *mut u8,
+    pts120: *const f32,
+    disp120: *mut f32,
+    init_disp: u8,
+    a_atk: f32,
+    a_rel: f32,
+    x1: i32,
+    y_top: i32,
+    x2: i32,
+    y_bot: i32,
+    bar_style: u8,   // 0 = solid, 1 = led, 2 = shaded
+    shade_mode: u8,  // 0 = pwm, 1 = temporal, 2 = spatial
+    parity: u8,
+    out_rects: *mut i16,
+    max_rects: u32,
+) -> u32 {
+    if fb_1bit.is_null() || pts120.is_null() || disp120.is_null() {
+        return 0;
+    }
+    let fb = std::slice::from_raw_parts_mut(fb_1bit, 1024);
+    let pts = std::slice::from_raw_parts(pts120, 120);
+    let disp = std::slice::from_raw_parts_mut(disp120, 120);
+
+    let w_cols = (x2 - x1).max(12);
+    let mid_y = (y_top + y_bot) as f32 * 0.5;
+    let half_h = ((y_bot - y_top) as f32 * 0.48).max(3.0);
+    let mid_yi = (mid_y + 0.5) as i32;
+
+    let span_pts = (if w_cols >= 119 { 119 } else { w_cols }) as f32;
+    let start_pt = (119.0f32 - span_pts) * 0.5;
+    let i_lo = (start_pt as usize).min(119);
+    let i_hi = ((start_pt + span_pts) as usize + 2).min(120);
+
+    if init_disp != 0 {
+        disp.copy_from_slice(pts);
+    } else {
+        for i in i_lo..i_hi {
+            let pv = pts[i];
+            let dv = disp[i];
+            let a = if pv.abs() > dv.abs() { a_atk } else { a_rel };
+            disp[i] = dv + (pv - dv) * a;
+        }
+    }
+
+    const BAYER4: [[u8; 4]; 4] = [
+        [0, 128, 32, 160],
+        [192, 64, 224, 96],
+        [48, 176, 16, 144],
+        [240, 112, 208, 80],
+    ];
+
+    let inv_w = span_pts / (w_cols as f32);
+    let mut rect_cnt = 0u32;
+    let mut prev_y: Option<i32> = None;
+
+    for col_i in 0..=w_cols {
+        let pos = start_pt + (col_i as f32) * inv_w;
+        let idx = (pos as i32).clamp(0, 118) as usize;
+        let frac = pos - (idx as f32);
+        let d0 = disp[idx];
+        let sig = d0 + (disp[idx + 1] - d0) * frac;
+        let px = x1 + col_i;
+        let y_f = mid_y - sig * half_h;
+        let y_cur = if y_f <= (y_top as f32) {
+            y_top
+        } else if y_f >= (y_bot as f32) {
+            y_bot
+        } else {
+            (y_f + 0.5) as i32
+        };
+
+        if bar_style == 2 && (col_i & 1) == 0 {
+            let (ya, yb) = if y_cur <= mid_yi { (y_cur, mid_yi) } else { (mid_yi, y_cur) };
+            if yb - ya >= 2 {
+                let rx1 = px.clamp(0, 127);
+                let rx2 = (px + 1).min(x2).clamp(0, 127);
+                let ry1 = ya.clamp(0, 63);
+                let ry2 = yb.clamp(0, 63);
+                if rx1 <= rx2 && ry1 <= ry2 {
+                    match shade_mode {
+                        0 => {
+                            for sy in ry1..=ry2 {
+                                for sx in rx1..=rx2 {
+                                    set_1bit_px(fb, sx, sy);
+                                }
+                            }
+                            if !out_rects.is_null() && rect_cnt < max_rects {
+                                let base = (rect_cnt as usize) * 4;
+                                *out_rects.add(base) = rx1 as i16;
+                                *out_rects.add(base + 1) = ry1 as i16;
+                                *out_rects.add(base + 2) = rx2 as i16;
+                                *out_rects.add(base + 3) = ry2 as i16;
+                                rect_cnt += 1;
+                            }
+                        }
+                        1 => {
+                            let par = (parity & 1) as i32;
+                            for sy in ry1..=ry2 {
+                                for sx in rx1..=rx2 {
+                                    if ((sx + sy + par) & 1) == 0 {
+                                        set_1bit_px(fb, sx, sy);
+                                    }
+                                }
+                            }
+                        }
+                        _ => {
+                            for sy in ry1..=ry2 {
+                                let brow = &BAYER4[(sy as usize) & 3];
+                                for sx in rx1..=rx2 {
+                                    if 128u8 > brow[(sx as usize) & 3] {
+                                        set_1bit_px(fb, sx, sy);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if bar_style == 1 {
+            if (col_i & 1) == 0 {
+                set_1bit_px(fb, px, y_cur);
+            }
+        } else if let Some(py) = prev_y {
+            let dy = y_cur - py;
+            if dy > 6 || dy < -6 {
+                let ym = (py + y_cur) >> 1;
+                draw_vseg_1bit(fb, px - 1, py, ym);
+                draw_vseg_1bit(fb, px, ym, y_cur);
+            } else if dy >= 0 {
+                let hs = dy >> 1;
+                draw_vseg_1bit(fb, px - 1, py, py + hs);
+                draw_vseg_1bit(fb, px, py + hs + 1, y_cur);
+            } else {
+                let hs = (-dy) >> 1;
+                draw_vseg_1bit(fb, px - 1, py - hs, py);
+                draw_vseg_1bit(fb, px, y_cur, py - hs - 1);
+            }
+        } else {
+            set_1bit_px(fb, px, y_cur);
+        }
+        prev_y = Some(y_cur);
+    }
+
+    rect_cnt
+}
+
+// Comment (optimization): Zero-alloc 8-page SH1106 dirty-span scanner with 10-byte gap coalescing (exact parity with regex [^\x00]+(?:\x00{1,9}[^\x00]+)*) for OLED_Compositor on Core 1.
+#[no_mangle]
+pub unsafe extern "C" fn find_dirty_spans_1bit(
+    prev_pages: *const u8,
+    curr_pages: *const u8,
+    out_spans: *mut u8,
+    max_spans: u32,
+    out_dirty_mask: *mut u8,
+    out_dirty_pages: *mut u32,
+    out_bytes: *mut u32,
+) -> u32 {
+    if curr_pages.is_null() || out_spans.is_null() {
+        return 0;
+    }
+    let curr = std::slice::from_raw_parts(curr_pages, 1024);
+    let prev_opt = if prev_pages.is_null() {
+        None
+    } else {
+        Some(std::slice::from_raw_parts(prev_pages, 1024))
+    };
+
+    const PAGE_ORDER: [usize; 8] = [3, 4, 5, 2, 0, 1, 6, 7];
+    let mut span_cnt = 0u32;
+    let mut dirty_mask = 0u8;
+    let mut d_pages = 0u32;
+    let mut total_bytes = 0u32;
+
+    for &p in &PAGE_ORDER {
+        let off = p * 128;
+        let c_pg = &curr[off..off + 128];
+        if let Some(prev) = prev_opt {
+            let p_pg = &prev[off..off + 128];
+            if c_pg == p_pg {
+                continue;
+            }
+            dirty_mask |= 1u8 << p;
+            d_pages += 1;
+            let mut in_span = false;
+            let mut x0 = 0usize;
+            let mut last_nz = 0usize;
+            for x in 0..128usize {
+                if c_pg[x] != p_pg[x] {
+                    if !in_span {
+                        in_span = true;
+                        x0 = x;
+                        last_nz = x;
+                    } else if x - last_nz <= 10 {
+                        last_nz = x;
+                    } else {
+                        if span_cnt < max_spans {
+                            let b = (span_cnt as usize) * 3;
+                            *out_spans.add(b) = p as u8;
+                            *out_spans.add(b + 1) = x0 as u8;
+                            *out_spans.add(b + 2) = last_nz as u8;
+                            span_cnt += 1;
+                        }
+                        total_bytes += (last_nz - x0 + 1) as u32;
+                        x0 = x;
+                        last_nz = x;
+                    }
+                }
+            }
+            if in_span {
+                if span_cnt < max_spans {
+                    let b = (span_cnt as usize) * 3;
+                    *out_spans.add(b) = p as u8;
+                    *out_spans.add(b + 1) = x0 as u8;
+                    *out_spans.add(b + 2) = last_nz as u8;
+                    span_cnt += 1;
+                }
+                total_bytes += (last_nz - x0 + 1) as u32;
+            }
+        } else {
+            dirty_mask |= 1u8 << p;
+            d_pages += 1;
+            if span_cnt < max_spans {
+                let b = (span_cnt as usize) * 3;
+                *out_spans.add(b) = p as u8;
+                *out_spans.add(b + 1) = 0u8;
+                *out_spans.add(b + 2) = 127u8;
+                span_cnt += 1;
+            }
+            total_bytes += 128;
+        }
+    }
+
+    if !out_dirty_mask.is_null() {
+        *out_dirty_mask = dirty_mask;
+    }
+    if !out_dirty_pages.is_null() {
+        *out_dirty_pages = d_pages;
+    }
+    if !out_bytes.is_null() {
+        *out_bytes = total_bytes;
+    }
+    span_cnt
+}

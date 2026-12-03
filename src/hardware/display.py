@@ -329,10 +329,36 @@ class Display:
                             ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
                         ]
                         lib.compile_gray_fullscreen.restype = ctypes.c_uint32
+                    if hasattr(lib, "render_dso_scope_1bit"):
+                        lib.render_dso_scope_1bit.argtypes = [
+                            ctypes.c_char_p,
+                            ctypes.POINTER(ctypes.c_float),
+                            ctypes.POINTER(ctypes.c_float),
+                            ctypes.c_uint8,
+                            ctypes.c_float, ctypes.c_float,
+                            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                            ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.POINTER(ctypes.c_int16), ctypes.c_uint32,
+                        ]
+                        lib.render_dso_scope_1bit.restype = ctypes.c_uint32
+                    if hasattr(lib, "find_dirty_spans_1bit"):
+                        lib.find_dirty_spans_1bit.argtypes = [
+                            ctypes.c_char_p, ctypes.c_char_p,
+                            ctypes.c_char_p, ctypes.c_uint32,
+                            ctypes.POINTER(ctypes.c_uint8),
+                            ctypes.POINTER(ctypes.c_uint32),
+                            ctypes.POINTER(ctypes.c_uint32),
+                        ]
+                        lib.find_dirty_spans_1bit.restype = ctypes.c_uint32
                     self._rust_oled_out = ctypes.create_string_buffer(1024)
                     self._rust_hi_buf = ctypes.create_string_buffer(1024)
                     self._rust_ph1_buf = ctypes.create_string_buffer(1024)
                     self._rust_lo_buf = ctypes.create_string_buffer(1024)
+                    self._rust_span_buf = ctypes.create_string_buffer(64 * 3)
+                    self._rust_span_mask = ctypes.c_uint8(0)
+                    self._rust_span_pages = ctypes.c_uint32(0)
+                    self._rust_span_bytes = ctypes.c_uint32(0)
+                    self._rust_scope_rect_buf = (ctypes.c_int16 * (64 * 4))()
                     self._rust_oled_lib = lib
             except Exception:
                 self._rust_oled_lib = None
@@ -494,37 +520,64 @@ class Display:
                     fs_cache[cache_key] = (tx_msgs, flushed_mask, d_pages, ph2_bytes, new_prev)
         else:
             # Comment: For UI/Visualizer PWM (not is_fs_pwm), flush particle pages (3, 4, 5, 2) first using C-XOR multi-span gap splitting (not a single x0..x1 bounding box) so ph0/ph1 particle updates stay ~60B (~1.4ms constant time) and particle brightness never fluctuates when caps cross page boundaries; never inject 0xA8=0x0F scan-parking here as chunked multi-page flushes stripe rows 0..15.
-            span_re = getattr(self, "_span_gap10_re", None)
-            if span_re is None:
-                span_re = re.compile(rb"[^\x00]+(?:\x00{1,9}[^\x00]+)*")
-                self._span_gap10_re = span_re
-            # Comment (invariant): Never hard-skip pages (0, 1, 6, 7) on ph0/ph1; has_new_shm latches strictly on ph2 so non-PWM marquee/bar pages already match prev_pages[p][1] and skip in O(1), while 2D PWM gray on y<16 or y>=48 (e.g. Gray Calib) must flush on ph0/ph1 or it blacks out.
-            for p in (3, 4, 5, 2, 0, 1, 6, 7):
-                if prev_pages is not None and prev_pages[p][1] == target_pages[p][1]:
-                    continue
-                d_pages += 1
-                flushed_mask |= (1 << p)
-                page_buf = target_pages[p][1]
-                if prev_pages is not None:
-                    old_buf = prev_pages[p][1]
-                    xor_b = (int.from_bytes(page_buf, "little") ^ int.from_bytes(old_buf, "little")).to_bytes(128, "little")
-                    for m in span_re.finditer(xor_b):
-                        x0, x1 = m.start(), m.end() - 1
-                        col = col_base + x0
-                        ph2_bytes += (x1 - x0 + 1)
-                        if bus is not None:
-                            tx_msgs.append((bytes((0x00, 0xB0 + p, col & 0x0F, 0x10 | ((col >> 4) & 0x0F))), page_buf[x0 : x1 + 1]))
-                        else:
-                            self.device.command(0xB0 + p, col & 0x0F, 0x10 | ((col >> 4) & 0x0F))
-                            self.device.data(list(page_buf[x0 : x1 + 1]))
-                else:
-                    ph2_bytes += 128
-                    if bus is not None:
-                        tx_msgs.append((bytes((0x00, 0xB0 + p, col_base & 0x0F, 0x10)), page_buf))
+            rlib = self._get_rust_oled_lib()
+            if bus is not None and rlib is not None and hasattr(rlib, "find_dirty_spans_1bit"):
+                import ctypes as _ct
+                curr_flat = b"".join(tp[1] for tp in target_pages)
+                prev_flat = b"".join(pp[1] for pp in prev_pages) if prev_pages is not None else None
+                n_sp = rlib.find_dirty_spans_1bit(
+                    prev_flat,
+                    curr_flat,
+                    self._rust_span_buf,
+                    64,
+                    _ct.byref(self._rust_span_mask),
+                    _ct.byref(self._rust_span_pages),
+                    _ct.byref(self._rust_span_bytes),
+                )
+                flushed_mask = int(self._rust_span_mask.value)
+                d_pages = int(self._rust_span_pages.value)
+                ph2_bytes = int(self._rust_span_bytes.value)
+                sp_raw = self._rust_span_buf.raw
+                for si in range(int(n_sp)):
+                    b_off = si * 3
+                    p = sp_raw[b_off]
+                    x0 = sp_raw[b_off + 1]
+                    x1 = sp_raw[b_off + 2]
+                    col = col_base + x0
+                    tx_msgs.append((bytes((0x00, 0xB0 + p, col & 0x0F, 0x10 | ((col >> 4) & 0x0F))), target_pages[p][1][x0 : x1 + 1]))
+                    new_prev[p] = target_pages[p]
+            else:
+                span_re = getattr(self, "_span_gap10_re", None)
+                if span_re is None:
+                    span_re = re.compile(rb"[^\x00]+(?:\x00{1,9}[^\x00]+)*")
+                    self._span_gap10_re = span_re
+                # Comment (invariant): Never hard-skip pages (0, 1, 6, 7) on ph0/ph1; has_new_shm latches strictly on ph2 so non-PWM marquee/bar pages already match prev_pages[p][1] and skip in O(1), while 2D PWM gray on y<16 or y>=48 (e.g. Gray Calib) must flush on ph0/ph1 or it blacks out.
+                for p in (3, 4, 5, 2, 0, 1, 6, 7):
+                    if prev_pages is not None and prev_pages[p][1] == target_pages[p][1]:
+                        continue
+                    d_pages += 1
+                    flushed_mask |= (1 << p)
+                    page_buf = target_pages[p][1]
+                    if prev_pages is not None:
+                        old_buf = prev_pages[p][1]
+                        xor_b = (int.from_bytes(page_buf, "little") ^ int.from_bytes(old_buf, "little")).to_bytes(128, "little")
+                        for m in span_re.finditer(xor_b):
+                            x0, x1 = m.start(), m.end() - 1
+                            col = col_base + x0
+                            ph2_bytes += (x1 - x0 + 1)
+                            if bus is not None:
+                                tx_msgs.append((bytes((0x00, 0xB0 + p, col & 0x0F, 0x10 | ((col >> 4) & 0x0F))), page_buf[x0 : x1 + 1]))
+                            else:
+                                self.device.command(0xB0 + p, col & 0x0F, 0x10 | ((col >> 4) & 0x0F))
+                                self.device.data(list(page_buf[x0 : x1 + 1]))
                     else:
-                        self.device.command(0xB0 + p, col_base & 0x0F, 0x10)
-                        self.device.data(list(page_buf))
-                new_prev[p] = target_pages[p]
+                        ph2_bytes += 128
+                        if bus is not None:
+                            tx_msgs.append((bytes((0x00, 0xB0 + p, col_base & 0x0F, 0x10)), page_buf))
+                        else:
+                            self.device.command(0xB0 + p, col_base & 0x0F, 0x10)
+                            self.device.data(list(page_buf))
+                    new_prev[p] = target_pages[p]
         t_prep = time.monotonic()
         dl = getattr(self, "_next_io_dl", 0.0)
         t_wake = t_prep
@@ -1318,19 +1371,24 @@ class Display:
         c_ph1 = c_hi
         c_lo = None
         if pwm_rects or gray_planes:
-            ph1_copy = gray_planes[0].copy() if gray_planes else self.image.copy()
+            has_ph1_rects = bool(pwm_rects) and any(rsh <= 0.55 for _, _, _, _, rsh in pwm_rects)
+            need_ph1 = bool(gray_planes) or has_ph1_rects
+            ph1_copy = (gray_planes[0].copy() if gray_planes else self.image.copy()) if need_ph1 else None
             lo_copy = gray_planes[1].copy() if gray_planes else self.image.copy()
             if pwm_rects:
-                ph1_draw = ImageDraw.Draw(ph1_copy)
+                ph1_draw = ImageDraw.Draw(ph1_copy) if ph1_copy is not None else None
                 lo_draw = ImageDraw.Draw(lo_copy)
                 # Comment: lock_app.py draws 'pwm' particle caps with shade=0.50 and 'shaded'/'trail' bars with shade=0.65; clearing ph1_draw when rsh <= 0.55 gives 0.50 particles a 1/3 duty cycle (33.3% true gray, ON only in ph0) while preserving a 2/3 duty cycle (66.7% light gray, ON in ph0+ph1) for 0.65 bars.
                 for rx1, ry1, rx2, ry2, rsh in pwm_rects:
                     lo_draw.rectangle((rx1, ry1, rx2, ry2), fill=0)
-                    if rsh <= 0.55:
+                    if ph1_draw is not None and rsh <= 0.55:
                         ph1_draw.rectangle((rx1, ry1, rx2, ry2), fill=0)
-            i_ph1 = ImageOps.invert(ph1_copy.convert("L")).convert("1") if self.invert_mode else ph1_copy
+            if ph1_copy is not None:
+                i_ph1 = ImageOps.invert(ph1_copy.convert("L")).convert("1") if self.invert_mode else ph1_copy
+                c_ph1 = self._compile_page_buffers(i_ph1, c_hi)
+            else:
+                c_ph1 = c_hi
             i_lo = ImageOps.invert(lo_copy.convert("L")).convert("1") if self.invert_mode else lo_copy
-            c_ph1 = self._compile_page_buffers(i_ph1, c_hi)
             c_lo = self._compile_page_buffers(i_lo, c_ph1)
             # Comment (invariant): Enforce the closed-loop hardware-adaptive Hybrid PWM-vs-Dither budget (read from shm[36:40]); keep per-page Hybrid PWM active when pwm_budget >= 80 so _hardware_render_loop scales up to full bus capacity (~250-290B), and promote to whole-frame dither only under extreme motion saturation (pwm_budget < 80) with a 1.0s hold and 224B probe recovery.
             _force_pwm = getattr(self, "_gray_force_pwm", False)
@@ -1410,9 +1468,10 @@ class Display:
             w_slot = getattr(self, "_shm_write_slot", 0) ^ 1
             self._shm_write_slot = w_slot
             base_off = 64 if w_slot == 0 else 3136
-            shm[base_off : base_off + 1024] = b"".join(p[1] for p in c_hi)
+            hi_bytes = b"".join(p[1] for p in c_hi)
+            shm[base_off : base_off + 1024] = hi_bytes
             if c_ph1 is not None and c_lo is not None:
-                shm[base_off + 1024 : base_off + 2048] = b"".join(p[1] for p in c_ph1)
+                shm[base_off + 1024 : base_off + 2048] = hi_bytes if c_ph1 is c_hi else b"".join(p[1] for p in c_ph1)
                 shm[base_off + 2048 : base_off + 3072] = b"".join(p[1] for p in c_lo)
             ver = (struct.unpack("<I", shm[0:4])[0] + 1) & 0x7FFFFFFF
             if ver == 0:

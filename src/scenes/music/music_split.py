@@ -25,16 +25,29 @@ class MusicSplitScene(ScenePlugin):
             self.app._prof_txt_ms = 0.0
             self.app._prof_bars_ms = round((tm2 - tm1) * 1000.0, 2)
             return
-        icon = "►" if playing else "||"
-        m, s = divmod(int(pos), 60)
-        dm, ds = divmod(int(dur), 60)
-        time_str = f"{m:02d}:{s:02d}/{dm:02d}:{ds:02d}" if dur > 0.0 else f"{m:02d}:{s:02d}"
-        full_t = f"{title_str} - {artist_str}" if (artist_str and title_str and title_str != "No Media") else title_str
-        d_full = scroll_text(full_t, max_chars=18) if full_t and full_t != "No Media" else full_t
+        t_key = (title_str, artist_str)
+        if getattr(self, "_cached_t_key", None) != t_key:
+            full_t = f"{title_str} - {artist_str}" if (artist_str and title_str and title_str != "No Media") else title_str
+            d_full = scroll_text(full_t, max_chars=18) if full_t and full_t != "No Media" else full_t
+            self._cached_t_key = t_key
+            self._cached_top_line = f"♫ {d_full}"
+        pos_i = int(pos)
+        dur_i = int(dur)
+        tm_key = (playing, pos_i, dur_i)
+        if getattr(self, "_cached_tm_key", None) != tm_key:
+            icon = "►" if playing else "||"
+            m, s = divmod(pos_i, 60)
+            if dur_i > 0:
+                dm, ds = divmod(dur_i, 60)
+                time_str = f"{icon} {m:02d}:{s:02d}/{dm:02d}:{ds:02d}"
+            else:
+                time_str = f"{icon} {m:02d}:{s:02d}"
+            self._cached_tm_key = tm_key
+            self._cached_tm_line = time_str
         tm0 = time.monotonic()
-        self.display.draw_text(2, 0, f"♫ {d_full}")
+        self.display.draw_text(2, 0, self._cached_top_line)
         self.app._draw_music_top_right_battery()
-        self.display.draw_text(2, 12, f"{icon} {time_str}")
+        self.display.draw_text(2, 12, self._cached_tm_line)
         vol_str = getattr(self.ui, "pi_volume_str", "N/A")
         self.display.draw_text(2, 52, f"Pi:{vol_str}")
         self.app._draw_right_aligned_text(126, 52, f"BT:{bt_str}")
