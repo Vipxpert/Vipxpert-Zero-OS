@@ -2292,13 +2292,26 @@ finally:
         else:
             dt_ticks = 0.0
             live_bins = getattr(self, lb_attr)
-        import os as _os
-        if not hasattr(self, "_viz_diag") or _os.path.exists("/tmp/oled_diag_reset_viz"):
+        if not hasattr(self, "_viz_diag"):
             self._viz_diag = []
-            try:
-                _os.remove("/tmp/oled_diag_reset_viz")
-            except Exception:
-                pass
+        if now_v - getattr(self, "_viz_diag_chk_t", 0.0) >= 0.25:
+            import os
+            self._viz_diag_chk_t = now_v
+            if os.path.exists("/tmp/oled_diag_reset_viz"):
+                self._viz_diag = []
+                try:
+                    os.remove("/tmp/oled_diag_reset_viz")
+                except Exception:
+                    pass
+            if os.path.exists("/tmp/oled_diag_dump_viz"):
+                try:
+                    os.remove("/tmp/oled_diag_dump_viz")
+                    import json as _j
+                    with open("/tmp/oled_viz_diag.json.tmp", "w") as vf:
+                        _j.dump(self._viz_diag[:-4] if len(self._viz_diag) > 8 else self._viz_diag, vf)
+                    os.replace("/tmp/oled_viz_diag.json.tmp", "/tmp/oled_viz_diag.json")
+                except Exception:
+                    pass
         self._viz_diag.append((
             round(raw_dt * 1000.0, 2),
             int(getattr(self.display, "_frame_seq", 0)),
@@ -2317,15 +2330,102 @@ finally:
         ))
         if len(self._viz_diag) > 300:
             self._viz_diag = self._viz_diag[-300:]
-        if _os.path.exists("/tmp/oled_diag_dump_viz"):
-            try:
-                _os.remove("/tmp/oled_diag_dump_viz")
-                import json as _j
-                with open("/tmp/oled_viz_diag.json.tmp", "w") as vf:
-                    _j.dump(self._viz_diag[:-4] if len(self._viz_diag) > 8 else self._viz_diag, vf)
-                _os.replace("/tmp/oled_viz_diag.json.tmp", "/tmp/oled_viz_diag.json")
-            except Exception:
-                pass
+
+        rlib = self.display._get_rust_oled_lib() if hasattr(self.display, "_get_rust_oled_lib") else None
+        if (
+            rlib is not None
+            and hasattr(rlib, "render_spectrum_bars_1bit")
+            and getattr(self.display.image, "size", None) == (128, 64)
+            and getattr(self.display.image, "mode", None) == "1"
+        ):
+            import ctypes as _ct
+            if not hasattr(self, "_rust_bar_states"):
+                self._rust_bar_live_buf = (_ct.c_float * 20)()
+                self._rust_bar_states = {}
+            st_tuple = self._rust_bar_states.get(chan_key)
+            init_st = 0
+            if st_tuple is None:
+                st_tuple = (
+                    (_ct.c_float * 20)(),
+                    (_ct.c_float * 20)(),
+                    (_ct.c_float * 20)(),
+                    (_ct.c_float * 20)(),
+                )
+                self._rust_bar_states[chan_key] = st_tuple
+                init_st = 1
+            env_c, pks_c, holds_c, falls_c = st_tuple
+            live_c = self._rust_bar_live_buf
+            if step_bars_now:
+                if len(live_bins) >= 20:
+                    live_c[:] = live_bins[:20]
+                else:
+                    for _bi in range(20):
+                        live_c[_bi] = float(live_bins[_bi]) if _bi < len(live_bins) else 0.05
+            b_style_id = {"solid": 0, "led": 1, "shaded": 2, "hollow": 3}.get(bar_style, 0)
+            c_style_id = {"off": 0, "line": 1, "pwm": 2, "faint": 3, "trail": 4, "dot": 5}.get(cap_style, 1)
+            g_mode = self.display._resolve_gray_mode(None, allow_off_fallback=True) if hasattr(self.display, "_resolve_gray_mode") else "pwm"
+            s_mode_id = 0 if g_mode == "pwm" else (1 if g_mode == "temporal" else 2)
+            parity_v = getattr(self.display, "_frame_seq", 0) & 1
+            fb_buf = getattr(self.display, "_rust_oled_out", None)
+            if fb_buf is None:
+                fb_buf = _ct.create_string_buffer(1024)
+                self.display._rust_oled_out = fb_buf
+            fb_buf.raw = self.display.image.tobytes()
+            rect_buf = self.display._rust_bar_rect_buf
+            any_high_c = self.display._rust_bar_any_high
+            n_rects = rlib.render_spectrum_bars_1bit(
+                fb_buf,
+                live_c,
+                env_c,
+                pks_c,
+                holds_c,
+                falls_c,
+                init_st,
+                1 if step_bars_now else 0,
+                1 if show_live else 0,
+                float(dt_ticks),
+                float(hold_frames),
+                float(exp_p),
+                float(v0_drift),
+                float(g_coeff),
+                int(x1),
+                int(y_top),
+                int(x2),
+                int(y_bot),
+                int(bars),
+                b_style_id,
+                c_style_id,
+                s_mode_id,
+                parity_v,
+                _ct.byref(any_high_c),
+                rect_buf,
+                64,
+            )
+            self.display.image.frombytes(fb_buf.raw)
+            if step_bars_now:
+                setattr(self, lb_attr, [float(env_c[_bi]) for _bi in range(20)])
+                if not show_live and chan_key == "M":
+                    self.viz_bins = list(getattr(self, lb_attr))
+            if any_high_c.value:
+                self.display.has_active_marquee = True
+            if s_mode_id == 0 and n_rects > 0:
+                self.display.has_active_marquee = True
+                self.display._last_p0_lit = 1
+                if not hasattr(self.display, "_pwm_rects"):
+                    self.display._pwm_rects = []
+                p_rects = self.display._pwm_rects
+                _sh_map = (0.35, 0.45, 0.50, 0.65)
+                for ri in range(int(n_rects)):
+                    ro = ri * 5
+                    sc_idx = int(rect_buf[ro + 4])
+                    p_rects.append((
+                        int(rect_buf[ro]),
+                        int(rect_buf[ro + 1]),
+                        int(rect_buf[ro + 2]),
+                        int(rect_buf[ro + 3]),
+                        _sh_map[sc_idx] if 0 <= sc_idx < 4 else 0.50,
+                    ))
+            return
 
         span_w = max(1, x2 - x1)
         step_x = max(2, span_w // bars)

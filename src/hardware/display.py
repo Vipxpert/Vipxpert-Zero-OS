@@ -350,6 +350,22 @@ class Display:
                             ctypes.POINTER(ctypes.c_uint32),
                         ]
                         lib.find_dirty_spans_1bit.restype = ctypes.c_uint32
+                    if hasattr(lib, "render_spectrum_bars_1bit"):
+                        lib.render_spectrum_bars_1bit.argtypes = [
+                            ctypes.c_char_p,
+                            ctypes.POINTER(ctypes.c_float),
+                            ctypes.POINTER(ctypes.c_float),
+                            ctypes.POINTER(ctypes.c_float),
+                            ctypes.POINTER(ctypes.c_float),
+                            ctypes.POINTER(ctypes.c_float),
+                            ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                            ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.POINTER(ctypes.c_uint8),
+                            ctypes.POINTER(ctypes.c_int16), ctypes.c_uint32,
+                        ]
+                        lib.render_spectrum_bars_1bit.restype = ctypes.c_uint32
                     self._rust_oled_out = ctypes.create_string_buffer(1024)
                     self._rust_hi_buf = ctypes.create_string_buffer(1024)
                     self._rust_ph1_buf = ctypes.create_string_buffer(1024)
@@ -359,6 +375,8 @@ class Display:
                     self._rust_span_pages = ctypes.c_uint32(0)
                     self._rust_span_bytes = ctypes.c_uint32(0)
                     self._rust_scope_rect_buf = (ctypes.c_int16 * (64 * 4))()
+                    self._rust_bar_rect_buf = (ctypes.c_int16 * (64 * 5))()
+                    self._rust_bar_any_high = ctypes.c_uint8(1)
                     self._rust_oled_lib = lib
             except Exception:
                 self._rust_oled_lib = None

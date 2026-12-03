@@ -790,3 +790,356 @@ pub unsafe extern "C" fn find_dirty_spans_1bit(
     }
     span_cnt
 }
+
+#[inline]
+fn fill_rect_1bit(fb: &mut [u8], x1: i32, y1: i32, x2: i32, y2: i32) {
+    let xa = x1.max(0);
+    let xb = x2.min(127);
+    let ya = y1.max(0);
+    let yb = y2.min(63);
+    if xa > xb || ya > yb {
+        return;
+    }
+    for y in ya..=yb {
+        for x in xa..=xb {
+            set_1bit_px(fb, x, y);
+        }
+    }
+}
+
+#[inline]
+fn clear_hline_1bit(fb: &mut [u8], x1: i32, x2: i32, y: i32) {
+    if !(0..64).contains(&y) {
+        return;
+    }
+    let xa = x1.max(0);
+    let xb = x2.min(127);
+    if xa > xb {
+        return;
+    }
+    let row = (y as usize) * 16;
+    for x in xa..=xb {
+        let xu = x as usize;
+        fb[row + (xu >> 3)] &= !(0x80u8 >> (xu & 7));
+    }
+}
+
+#[inline]
+fn draw_rect_outline_1bit(fb: &mut [u8], x1: i32, y1: i32, x2: i32, y2: i32) {
+    let xa = x1.max(0);
+    let xb = x2.min(127);
+    let ya = y1.max(0);
+    let yb = y2.min(63);
+    if xa > xb || ya > yb {
+        return;
+    }
+    for x in xa..=xb {
+        set_1bit_px(fb, x, ya);
+        set_1bit_px(fb, x, yb);
+    }
+    for y in ya..=yb {
+        set_1bit_px(fb, xa, y);
+        set_1bit_px(fb, xb, y);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn fill_shaded_rect_1bit(
+    fb: &mut [u8],
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    shade_code: i16, // 0=0.35, 1=0.45, 2=0.50, 3=0.65
+    shade_mode: u8,  // 0=pwm, 1=temporal, 2=spatial
+    parity: u8,
+    out_rects: *mut i16,
+    max_rects: u32,
+    rect_cnt: &mut u32,
+) {
+    let rx1 = x1.max(0);
+    let rx2 = x2.min(127);
+    let ry1 = y1.max(0);
+    let ry2 = y2.min(63);
+    if rx1 > rx2 || ry1 > ry2 {
+        return;
+    }
+    const BAYER4: [[u8; 4]; 4] = [
+        [0, 128, 32, 160],
+        [192, 64, 224, 96],
+        [48, 176, 16, 144],
+        [240, 112, 208, 80],
+    ];
+    match shade_mode {
+        0 => {
+            for sy in ry1..=ry2 {
+                for sx in rx1..=rx2 {
+                    set_1bit_px(fb, sx, sy);
+                }
+            }
+            if !out_rects.is_null() && *rect_cnt < max_rects {
+                let base = (*rect_cnt as usize) * 5;
+                unsafe {
+                    *out_rects.add(base) = rx1 as i16;
+                    *out_rects.add(base + 1) = ry1 as i16;
+                    *out_rects.add(base + 2) = rx2 as i16;
+                    *out_rects.add(base + 3) = ry2 as i16;
+                    *out_rects.add(base + 4) = shade_code;
+                }
+                *rect_cnt += 1;
+            }
+        }
+        1 => {
+            let par = (parity & 1) as i32;
+            for sy in ry1..=ry2 {
+                for sx in rx1..=rx2 {
+                    if ((sx + sy + par) & 1) == 0 {
+                        set_1bit_px(fb, sx, sy);
+                    }
+                }
+            }
+        }
+        _ => {
+            let thresh: u8 = match shade_code {
+                0 => 89,
+                1 => 115,
+                2 => 128,
+                _ => 166,
+            };
+            for sy in ry1..=ry2 {
+                let brow = &BAYER4[(sy as usize) & 3];
+                for sx in rx1..=rx2 {
+                    if thresh > brow[(sx as usize) & 3] {
+                        set_1bit_px(fb, sx, sy);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Comment (optimization): Native Rust 20-band ballistic spectrum bar & peak-hold particle engine + 1-bit MSB-first framebuffer rasterizer (N006) replacing Python per-bar loops in LockScreenApp._draw_spectrum_bars.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn render_spectrum_bars_1bit(
+    fb_1bit: *mut u8,
+    live_bins: *const f32,
+    bar_env: *mut f32,
+    peaks: *mut f32,
+    peak_holds: *mut f32,
+    fall_ticks: *mut f32,
+    init_state: u8,
+    step_now: u8,
+    show_live: u8,
+    dt_ticks: f32,
+    hold_frames: f32,
+    exp_p: f32,
+    v0_drift: f32,
+    g_coeff: f32,
+    x1: i32,
+    y_top: i32,
+    x2: i32,
+    y_bot: i32,
+    bars: i32,
+    bar_style: u8,  // 0=solid, 1=led, 2=shaded, 3=hollow
+    cap_style: u8,  // 0=off, 1=line, 2=pwm, 3=faint, 4=trail, 5=dot
+    shade_mode: u8, // 0=pwm, 1=temporal, 2=spatial
+    parity: u8,
+    out_any_high: *mut u8,
+    out_rects: *mut i16,
+    max_rects: u32,
+) -> u32 {
+    if fb_1bit.is_null()
+        || live_bins.is_null()
+        || bar_env.is_null()
+        || peaks.is_null()
+        || peak_holds.is_null()
+        || fall_ticks.is_null()
+    {
+        return 0;
+    }
+    let fb = std::slice::from_raw_parts_mut(fb_1bit, 1024);
+    let live = std::slice::from_raw_parts(live_bins, 20);
+    let env = std::slice::from_raw_parts_mut(bar_env, 20);
+    let pks = std::slice::from_raw_parts_mut(peaks, 20);
+    let holds = std::slice::from_raw_parts_mut(peak_holds, 20);
+    let falls = std::slice::from_raw_parts_mut(fall_ticks, 20);
+
+    if init_state != 0 {
+        env.copy_from_slice(live);
+        pks.fill(0.05);
+        holds.fill(0.0);
+        falls.fill(0.0);
+    }
+
+    let mut any_high = show_live != 0;
+    if step_now != 0 {
+        if show_live == 0 {
+            any_high = false;
+            let dec_k = 0.72f32.powf(dt_ticks);
+            for idx in 0..20usize {
+                let nv = (env[idx] * dec_k).max(0.05);
+                env[idx] = nv;
+                falls[idx] += dt_ticks;
+                let t_norm = (falls[idx] / 25.0).min(2.5);
+                let grav = if exp_p > 0.0 { g_coeff * t_norm.powf(exp_p) } else { 0.0 };
+                let step_d = (v0_drift + grav) * dt_ticks;
+                pks[idx] = nv.max(pks[idx] - step_d);
+                holds[idx] = 0.0;
+                if nv > 0.06 || pks[idx] > 0.065 {
+                    any_high = true;
+                }
+            }
+        } else {
+            any_high = true;
+            let rel_k = 0.58f32.powf(dt_ticks);
+            for idx in 0..20usize {
+                let v = live[idx];
+                let bv = if v >= env[idx] {
+                    v
+                } else {
+                    (v + (env[idx] - v) * rel_k).max(0.05)
+                };
+                env[idx] = bv;
+                if bv >= pks[idx] {
+                    pks[idx] = bv;
+                    holds[idx] = hold_frames * 0.5;
+                    falls[idx] = 0.0;
+                } else if holds[idx] > 0.0 {
+                    holds[idx] = (holds[idx] - dt_ticks).max(0.0);
+                    falls[idx] = 0.0;
+                } else {
+                    falls[idx] += dt_ticks;
+                    let t_norm = (falls[idx] / 25.0).min(2.8);
+                    let grav = if exp_p > 0.0 { g_coeff * t_norm.powf(exp_p) } else { 0.0 };
+                    let step_d = (v0_drift + grav) * dt_ticks;
+                    pks[idx] = bv.max(pks[idx] - step_d);
+                }
+            }
+        }
+    }
+
+    if !out_any_high.is_null() {
+        *out_any_high = if any_high { 1 } else { 0 };
+    }
+
+    let bars_n = bars.max(1);
+    let span_w = (x2 - x1).max(1);
+    let step_x = (span_w / bars_n).max(2);
+    let bar_w = (step_x - 2).max(1);
+    let used_w = (bars_n - 1) * step_x + (bar_w + 1);
+    let start_x = x1 + ((span_w - used_w) / 2).max(0);
+    let max_h = (y_bot - y_top).max(4);
+    let mut rect_cnt = 0u32;
+
+    for i in 0..bars_n {
+        let bx = start_x + i * step_x;
+        if bx + bar_w > x2 {
+            break;
+        }
+        let b0 = ((i * 20) / bars_n).min(19) as usize;
+        let mut b1 = (((((i + 1) * 20) as f32) / (bars_n as f32)).round() as usize)
+            .max(b0 + 1)
+            .min(20);
+        if i == bars_n - 1 {
+            b1 = 20;
+        }
+        let mut lvl = 0.0f32;
+        let mut pk_lvl = 0.0f32;
+        for b in b0..b1 {
+            if env[b] > lvl {
+                lvl = env[b];
+            }
+            if pks[b] > pk_lvl {
+                pk_lvl = pks[b];
+            }
+        }
+        let bh = if show_live != 0 || lvl > 0.06 {
+            ((lvl * (max_h as f32)).round() as i32).max(2)
+        } else {
+            2
+        };
+        let pk_h = ((pk_lvl * (max_h as f32)).round() as i32).max(bh);
+        let by0 = (y_bot - bh).max(y_top);
+
+        match bar_style {
+            1 => {
+                fill_rect_1bit(fb, bx, by0, bx + bar_w, y_bot);
+                let mut gy = y_bot - 2;
+                while gy > by0 {
+                    clear_hline_1bit(fb, bx, bx + bar_w, gy);
+                    gy -= 3;
+                }
+            }
+            2 => {
+                if bh > 2 {
+                    fill_shaded_rect_1bit(
+                        fb, bx, by0 + 2, bx + bar_w, y_bot, 3, shade_mode, parity, out_rects, max_rects, &mut rect_cnt,
+                    );
+                }
+                fill_rect_1bit(fb, bx, by0, bx + bar_w, y_bot.min(by0 + 1));
+            }
+            3 => {
+                if bh <= 3 || bar_w < 2 {
+                    fill_rect_1bit(fb, bx, by0, bx + bar_w, y_bot);
+                } else {
+                    draw_rect_outline_1bit(fb, bx, by0, bx + bar_w, y_bot);
+                }
+            }
+            _ => {
+                fill_rect_1bit(fb, bx, by0, bx + bar_w, y_bot);
+            }
+        }
+
+        if cap_style != 0 {
+            let eff_pk_h = if pk_h >= bh + 2 { pk_h } else { bh + 4 };
+            let py = (y_bot - eff_pk_h - 1).max(y_top);
+            if py < by0 - 1 {
+                match cap_style {
+                    2 => {
+                        fill_shaded_rect_1bit(
+                            fb, bx, py, bx + bar_w, py, 2, shade_mode, parity, out_rects, max_rects, &mut rect_cnt,
+                        );
+                    }
+                    3 => {
+                        fill_shaded_rect_1bit(
+                            fb, bx, py, bx + bar_w, py, 0, shade_mode, parity, out_rects, max_rects, &mut rect_cnt,
+                        );
+                    }
+                    4 => {
+                        fill_shaded_rect_1bit(
+                            fb, bx, py, bx + bar_w, py, 3, shade_mode, parity, out_rects, max_rects, &mut rect_cnt,
+                        );
+                        if py - 2 >= y_top {
+                            fill_shaded_rect_1bit(
+                                fb, bx, py - 2, bx + bar_w, py - 2, 0, shade_mode, parity, out_rects, max_rects, &mut rect_cnt,
+                            );
+                        }
+                    }
+                    5 => {
+                        let mx = bx + ((bar_w - 1) >> 1).max(0);
+                        fill_shaded_rect_1bit(
+                            fb,
+                            mx,
+                            (py - 1).max(y_top),
+                            (bx + bar_w).min(mx + 1),
+                            py,
+                            1,
+                            shade_mode,
+                            parity,
+                            out_rects,
+                            max_rects,
+                            &mut rect_cnt,
+                        );
+                    }
+                    _ => {
+                        fill_rect_1bit(fb, bx, py, bx + bar_w, py);
+                    }
+                }
+            }
+        }
+    }
+
+    rect_cnt
+}
