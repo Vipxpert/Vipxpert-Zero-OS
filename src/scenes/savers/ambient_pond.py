@@ -62,6 +62,15 @@ class AmbientPondScene(ScenePlugin):
             if out_l8 is None:
                 out_l8 = ctypes.create_string_buffer(8192)
                 self._rust_out_l8 = out_l8
+                self._rust_r_arr = (ctypes.c_double * (3 * 5))()
+                self._rust_pb_arr = (ctypes.c_double * (3 * 5))()
+                self._rust_dg_arr = (ctypes.c_double * (4 * 4))()
+                self._rust_n_r = ctypes.c_size_t(0)
+                self._rust_n_pb = ctypes.c_size_t(0)
+                self._rust_n_dg = ctypes.c_size_t(0)
+                self._rust_w_c = ctypes.c_double(0.12)
+                self._rust_wt_c = ctypes.c_double(0.12)
+                self._rust_wcd_c = ctypes.c_double(0.0)
             wind_val = getattr(self.app, "pond_wind", 0.12)
             for d in self.app.pond_drops:
                 if len(d) != 7 or not isinstance(d[0], (int, float)):
@@ -69,7 +78,10 @@ class AmbientPondScene(ScenePlugin):
 
             koi_l = self.app.pond_koi_solid
             n_k = len(koi_l)
-            k_arr = (ctypes.c_double * max(12, n_k * 12))()
+            k_arr = getattr(self, "_rust_k_arr", None)
+            if k_arr is None or len(k_arr) < max(12, n_k * 12):
+                k_arr = (ctypes.c_double * max(12, n_k * 12))()
+                self._rust_k_arr = k_arr
             for idx, k in enumerate(koi_l):
                 while len(k) < 12:
                     k.append(0.0)
@@ -77,15 +89,19 @@ class AmbientPondScene(ScenePlugin):
                     k_arr[idx * 12 + j] = float(k[j])
 
             rip_l = [rp if len(rp) >= 5 else [float(rp[0]), float(rp[1]), float(rp[2]), float(rp[3]), 1.0] for rp in self.app.pond_ripples if rp and isinstance(rp[0], (int, float))][-3:]
-            n_r = ctypes.c_size_t(len(rip_l))
-            r_arr = (ctypes.c_double * (3 * 5))()
+            n_r = self._rust_n_r
+            n_r.value = len(rip_l)
+            r_arr = self._rust_r_arr
             for idx, rp in enumerate(rip_l):
                 for j in range(5):
                     r_arr[idx * 5 + j] = float(rp[j])
 
             pad_l = self.app.pond_pads_subpx
             n_p = len(pad_l)
-            p_arr = (ctypes.c_double * max(10, n_p * 10))()
+            p_arr = getattr(self, "_rust_p_arr", None)
+            if p_arr is None or len(p_arr) < max(10, n_p * 10):
+                p_arr = (ctypes.c_double * max(10, n_p * 10))()
+                self._rust_p_arr = p_arr
             for idx, lf in enumerate(pad_l):
                 while len(lf) < 10:
                     lf.append(0.0)
@@ -93,29 +109,37 @@ class AmbientPondScene(ScenePlugin):
                     p_arr[idx * 10 + j] = float(1.0 if (j == 7 and lf[j]) else (0.0 if j == 7 else lf[j]))
 
             peb_l = [pb for pb in self.app.pond_pebbles if len(pb) == 5][-3:]
-            n_pb = ctypes.c_size_t(len(peb_l))
-            pb_arr = (ctypes.c_double * (3 * 5))()
+            n_pb = self._rust_n_pb
+            n_pb.value = len(peb_l)
+            pb_arr = self._rust_pb_arr
             for idx, pb in enumerate(peb_l):
                 for j in range(5):
                     pb_arr[idx * 5 + j] = float(pb[j])
 
             dng_l = self.app.pond_danger_zones[-4:]
-            n_dg = ctypes.c_size_t(len(dng_l))
-            dg_arr = (ctypes.c_double * (4 * 4))()
+            n_dg = self._rust_n_dg
+            n_dg.value = len(dng_l)
+            dg_arr = self._rust_dg_arr
             for idx, dz in enumerate(dng_l):
                 for j in range(4):
                     dg_arr[idx * 4 + j] = float(dz[j])
 
             drp_l = self.app.pond_drops
             n_dr = len(drp_l)
-            dr_arr = (ctypes.c_double * max(7, n_dr * 7))()
+            dr_arr = getattr(self, "_rust_dr_arr", None)
+            if dr_arr is None or len(dr_arr) < max(7, n_dr * 7):
+                dr_arr = (ctypes.c_double * max(7, n_dr * 7))()
+                self._rust_dr_arr = dr_arr
             for idx, d in enumerate(drp_l):
                 for j in range(7):
                     dr_arr[idx * 7 + j] = float(d[j])
 
-            w_c = ctypes.c_double(float(wind_val))
-            wt_c = ctypes.c_double(float(getattr(self.app, "pond_wind_target", 0.12)))
-            wcd_c = ctypes.c_double(float(getattr(self.app, "pond_wind_cd", 0.0)))
+            w_c = self._rust_w_c
+            wt_c = self._rust_wt_c
+            wcd_c = self._rust_wcd_c
+            w_c.value = float(wind_val)
+            wt_c.value = float(getattr(self.app, "pond_wind_target", 0.12))
+            wcd_c.value = float(getattr(self.app, "pond_wind_cd", 0.0))
             r_spd = getattr(self.app, "pond_ripple_spd", 1.80) * 0.78 * dt
 
             rlib.render_rain_pond_l8(
