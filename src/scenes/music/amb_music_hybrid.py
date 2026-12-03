@@ -1,6 +1,5 @@
 # /vipxpert_minimal_os/src/scenes/music/amb_music_hybrid.py
 from src.ui.scene_manager import ScenePlugin
-from src.ui.components import scroll_text
 
 
 class AmbMusicHybridScene(ScenePlugin):
@@ -25,10 +24,9 @@ class AmbMusicHybridScene(ScenePlugin):
         dm, ds = divmod(int(dur), 60)
         time_str = f"{m:02d}:{s:02d}/{dm:02d}:{ds:02d}" if dur > 0.0 else f"{m:02d}:{s:02d}"
         full_t = f"{title_str} - {artist_str}" if (artist_str and title_str and title_str != "No Media") else title_str
-        d_title = scroll_text(full_t, max_chars=18) if full_t and full_t != "No Media" else full_t
         gain = self.ui.db.get_setting("mic_gain_db", "46")
         t_vol = self.ui.db.get_setting("transparency_vol_pct", "100")
-        self.display.draw_text(2, 0, f"♫ {d_title}")
+        self.display.draw_text(2, 0, self.app.format_music_top_title("♫ ", full_t))
         self.app._draw_music_top_right_battery()
         self.display.draw_text(2, 12, f"{icon} {time_str}")
         self.app._draw_right_aligned_text(126, 12, f"AMB:{t_vol}%")

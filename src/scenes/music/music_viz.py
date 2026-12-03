@@ -1,6 +1,5 @@
 # /vipxpert_minimal_os/src/scenes/music/music_viz.py
 from src.ui.scene_manager import ScenePlugin
-from src.ui.components import scroll_text
 
 
 class MusicVizScene(ScenePlugin):
@@ -21,8 +20,7 @@ class MusicVizScene(ScenePlugin):
             return
         icon = "►" if playing else "||"
         full_t = f"{title_str} - {artist_str}" if (artist_str and title_str and title_str != "No Media") else title_str
-        d_full = scroll_text(full_t, max_chars=18) if full_t and full_t != "No Media" else full_t
-        self.display.draw_text(2, 0, f"{icon} {d_full}")
+        self.display.draw_text(2, 0, self.app.format_music_top_title(f"{icon} ", full_t))
         self.app._draw_music_top_right_battery()
         vol_str = getattr(self.ui, "pi_volume_str", "N/A")
         self.display.draw_text(2, 53, f"Pi:{vol_str}")

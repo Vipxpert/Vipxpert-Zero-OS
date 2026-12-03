@@ -1928,9 +1928,48 @@ finally:
         tx = max(0, right_x - tw)
         self.display.draw_text(tx, y, text_s)
 
+    def _get_music_top_bat_badge(self) -> str:
+        """Returns the exact top-right battery badge string ('88%' or '+88%') when enabled and online, else ''."""
+        now_b = time.monotonic()
+        if now_b - getattr(self, "_top_bat_cfg_ts", 0.0) > 0.5:
+            self._top_bat_cfg_ts = now_b
+            self._top_bat_cfg_on = (self.ui.db.get_setting("music_top_bat_overlay", "1") != "0")
+        if not getattr(self, "_top_bat_cfg_on", True):
+            return ""
+        pwr = getattr(self.ui, "power_state", {})
+        if pwr.get("error", True) and float(pwr.get("voltage", 0.0)) <= 0.5:
+            return ""
+        pct = max(0, min(100, int(round(float(pwr.get("percent", 0.0))))))
+        prefix = "+" if pwr.get("is_charging", False) else ""
+        return f"{prefix}{pct}%"
+
+    def format_music_top_title(self, prefix: str, title_text: str, start_x: int = 2) -> str:
+        """Single-source DRY top-line music marquee formatter reserving exact pixel width for the top-right battery badge."""
+        if not title_text or title_text == "No Media":
+            return f"{prefix}{title_text or ''}"
+        font = getattr(self.display, "font_small", None)
+        pre_w = int(round(font.getlength(prefix))) if (prefix and hasattr(font, "getlength")) else len(prefix) * 6
+        txt_w = int(round(font.getlength(title_text))) if hasattr(font, "getlength") else len(title_text) * 6
+        badge = self._get_music_top_bat_badge()
+        if badge:
+            bat_w = int(round(font.getlength(badge))) if hasattr(font, "getlength") else len(badge) * 6
+            bx = max(76, 126 - bat_w)
+            # Comment (invariant): UIManager.draw_top_right_battery() masks (bx - 3, 0, 127, 11); stop marquee at bx - 5 so scrolling text never collides with or hides under the battery badge.
+            right_limit = bx - 5
+        else:
+            right_limit = 122
+        avail_w = max(24, right_limit - (start_x + pre_w))
+        if txt_w <= avail_w:
+            return f"{prefix}{title_text}"
+        from src.ui.components import DEFAULT_MARQUEE_SPEED
+        max_ch = max(4, avail_w // 7)
+        gap_size = max(4, max_ch // 2)
+        cycle_text = title_text + (" " * gap_size)
+        return f"{prefix}\x1f{DEFAULT_MARQUEE_SPEED:.1f}:{max_ch}:1200:0\x1f{cycle_text}\x1f"
+
     def _draw_music_top_right_battery(self):
         """Delegates fixed top-right battery percentage badge to single-source UIManager.draw_top_right_battery()."""
-        if self.ui.db.get_setting("music_top_bat_overlay", "1") == "0":
+        if not self._get_music_top_bat_badge():
             return
         self.ui.draw_top_right_battery()
 

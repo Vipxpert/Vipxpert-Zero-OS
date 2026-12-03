@@ -26,9 +26,8 @@ class MusicClassicScene(ScenePlugin):
         m, s = divmod(int(pos), 60)
         dm, ds = divmod(int(dur), 60)
         time_str = f"{m:02d}:{s:02d}/{dm:02d}:{ds:02d}" if dur > 0.0 else f"{m:02d}:{s:02d}"
-        d_title = scroll_text(title_str, max_chars=18) if title_str and title_str != "No Media" else title_str
         d_artist = scroll_text(artist_str, max_chars=18) if artist_str else ""
-        self.display.draw_text(2, 0, f"♫ {d_title}")
+        self.display.draw_text(2, 0, self.app.format_music_top_title("♫ ", title_str))
         self.app._draw_music_top_right_battery()
         self.display.draw_text(14, 12, d_artist)
         self.display.draw_text(2, 24, f"{icon} {time_str}")

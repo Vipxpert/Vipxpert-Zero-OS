@@ -1,7 +1,6 @@
 # /vipxpert_minimal_os/src/scenes/music/music_split.py
 import time
 from src.ui.scene_manager import ScenePlugin
-from src.ui.components import scroll_text
 
 
 class MusicSplitScene(ScenePlugin):
@@ -25,12 +24,12 @@ class MusicSplitScene(ScenePlugin):
             self.app._prof_txt_ms = 0.0
             self.app._prof_bars_ms = round((tm2 - tm1) * 1000.0, 2)
             return
-        t_key = (title_str, artist_str)
+        bat_badge = self.app._get_music_top_bat_badge()
+        t_key = (title_str, artist_str, bat_badge)
         if getattr(self, "_cached_t_key", None) != t_key:
             full_t = f"{title_str} - {artist_str}" if (artist_str and title_str and title_str != "No Media") else title_str
-            d_full = scroll_text(full_t, max_chars=18) if full_t and full_t != "No Media" else full_t
             self._cached_t_key = t_key
-            self._cached_top_line = f"♫ {d_full}"
+            self._cached_top_line = self.app.format_music_top_title("♫ ", full_t)
         pos_i = int(pos)
         dur_i = int(dur)
         tm_key = (playing, pos_i, dur_i)
