@@ -1,5 +1,6 @@
 # /vipxpert_minimal_os/src/core/os_kernel.py
 import asyncio
+import os
 import subprocess
 import pyudev
 import time
@@ -723,7 +724,8 @@ class OSKernel:
         self._enforce_h618_i2s_pulldowns()
         from src.core.bluetooth_daemon import BluetoothDaemon
         sco_val = "60:12" if BluetoothDaemon.read_mic_mode() == "msbc" else "48:12"
-        subprocess.run(['sudo', 'hciconfig', 'hci0', 'scomtu', sco_val], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Comment (optimization): Offload synchronous boot subprocess/RT-affinity sweeps to a worker thread so MainThread never stalls for ~900ms during startup (PR-1717).
+        await asyncio.to_thread(subprocess.run, ['sudo', 'hciconfig', 'hci0', 'scomtu', sco_val], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
         # 0b. Smart Defibrillator: Wake ONLY the USB DAC (supports multi-interface & deconfigured DACs).
         try:
@@ -731,7 +733,7 @@ class OSKernel:
             if hasattr(self, 'media_arbiter') and hasattr(self.media_arbiter, '_get_usb_audio_path'):
                 dac_path = await self.media_arbiter._get_usb_audio_path()
             if dac_path:
-                subprocess.run(['sudo', '/usr/local/bin/toggle_dac.sh', dac_path, '1'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                await asyncio.to_thread(subprocess.run, ['sudo', '/usr/local/bin/toggle_dac.sh', dac_path, '1'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         except Exception:
             pass
             
@@ -775,14 +777,15 @@ class OSKernel:
 
         # 1. Enforce Active Audio Output (Preference-Aware) & lock PipeWire 1024-sample quantum floor
         await self._enforce_audio_routing()
-        subprocess.run(
+        await asyncio.to_thread(
+            subprocess.run,
             "sudo -u vipxpert env XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/pw-metadata -n settings 0 clock.min-quantum 1024 >/dev/null 2>&1; "
             "sudo -u vipxpert env XDG_RUNTIME_DIR=/run/user/1000 /usr/local/bin/pw-metadata -n settings 0 clock.quantum 1024 >/dev/null 2>&1",
             shell=True, check=False
         )
 
         rt_state = self.db.get_setting("rt_cpu_audio", "0")
-        self.apply_rt_cpu_state(rt_state == "1")
+        await asyncio.to_thread(self.apply_rt_cpu_state, rt_state == "1")
 
         # 3. Force absolute volume math enforcement before any audio is allowed to play
         try:
