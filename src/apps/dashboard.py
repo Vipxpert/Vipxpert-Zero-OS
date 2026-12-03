@@ -263,10 +263,17 @@ class DashboardApp(BaseApp):
             display_zt = scroll_text(self.zt_ip_address, max_chars=15)
             full_body.append(("ZT: ", display_zt, ""))
             
+        import time as _tm
+        now_t = _tm.monotonic()
+        if now_t - getattr(self, "_dash_cfg_ts", 0.0) > 1.0:
+            self._dash_cfg_ts = now_t
+            self._dash_active_dac = self.ui.db.get_setting("active_dac", "usb")
+            self._dash_smooth_on = (self.ui.db.get_setting("ui_smooth_scroll", "1") != "0")
+
         if self.ui._is_i2s_effectively_active():
             if getattr(self.ui, 'i2s_manually_killed', False):
                 dac_label = "I2S (Killed)"
-            elif self.ui.db.get_setting("active_dac", "usb") == "usb":
+            elif getattr(self, "_dash_active_dac", "usb") == "usb":
                 dac_label = "PCM5122 (Auto)"
             else:
                 dac_label = "PCM5122 I2S"
@@ -291,13 +298,11 @@ class DashboardApp(BaseApp):
         else:
             self.layout.footer_text = "[*] Lock   [C] Apps"
 
-        import time as _tm
         font_h = self.layout.font_h
         target_px = float(self.scroll_offset * font_h)
-        now_t = _tm.monotonic()
         dt = max(0.004, min(0.08, now_t - getattr(self, "_last_scroll_t", now_t - 0.016)))
         self._last_scroll_t = now_t
-        smooth_on = self.ui.db.get_setting("ui_smooth_scroll", "1") != "0"
+        smooth_on = getattr(self, "_dash_smooth_on", True)
         cur_px = float(getattr(self, "_anim_scroll_px", target_px))
         cur_px = max(0.0, min(float(max_scroll * font_h), cur_px))
         if smooth_on and abs(target_px - cur_px) > 0.35:
@@ -357,6 +362,7 @@ class DashboardApp(BaseApp):
         cached_img = getattr(self, "_cached_frame_img", None)
         cached_has_mq = bool(getattr(self, "_cached_has_marquee", False))
         marquee_advancing = False
+        earliest_pause_until = 0.0
         if cached_has_mq:
             step_px = getattr(self.display, "_frame_px_step", 1)
             if step_px > 0:
@@ -365,9 +371,12 @@ class DashboardApp(BaseApp):
                     marquee_advancing = True
                 else:
                     for sl in slots.values():
-                        if now_t >= float(sl.get("pause_until", 0.0)):
+                        pu = float(sl.get("pause_until", 0.0))
+                        if now_t >= pu:
                             marquee_advancing = True
                             break
+                        if earliest_pause_until == 0.0 or pu < earliest_pause_until:
+                            earliest_pause_until = pu
 
         if (
             cached_img is not None
@@ -376,10 +385,13 @@ class DashboardApp(BaseApp):
         ):
             self.display.image.paste(cached_img, (0, 0))
             if cached_has_mq:
-                self.display.has_active_marquee = True
-                # Comment (invariant): Display.clear() evicts _marquee_slots entries with (now - last_seen) > 0.6s; refreshing last_seen here prevents 1.2s read-pauses from resetting to px_shift=0 forever (P-1691).
+                # Comment (invariant): Display.clear() evicts _marquee_slots entries with (now - last_seen) > 0.6s; sleep via next_marquee_wake capped at +0.45s during 1.2s read-pauses so slots stay alive without spinning at 33+ FPS.
                 for sl in (getattr(self.display, "_marquee_slots", None) or {}).values():
                     sl["last_seen"] = now_t
+                if earliest_pause_until > now_t:
+                    self.display.next_marquee_wake = min(earliest_pause_until, now_t + 0.45)
+                else:
+                    self.display.has_active_marquee = True
             return
 
         self._build_layout()

@@ -44,13 +44,22 @@ class LayoutEngine:
             end_y = footer_y - 2
 
         font = getattr(self.display, "font_small", None)
+        w_cache = getattr(self.display, "_text_w_cache", None)
+        if w_cache is None:
+            w_cache = {}
+            self.display._text_w_cache = w_cache
 
         def _px_w(txt: str) -> int:
             if not txt:
                 return 0
-            if font is not None and hasattr(font, "getlength"):
-                return int(round(font.getlength(txt)))
-            return len(txt) * 6
+            cached_w = w_cache.get(txt)
+            if cached_w is not None:
+                return cached_w
+            w_val = int(round(font.getlength(txt))) if (font is not None and hasattr(font, "getlength")) else len(txt) * 6
+            if len(w_cache) > 256:
+                w_cache.clear()
+            w_cache[txt] = w_val
+            return w_val
 
         def _draw_row_2col(y_pos: int, text_left: str, text_main: str, text_right: str):
             right_edge = (self.screen_w - 5) if self.scrollbar else (self.screen_w - 2)
