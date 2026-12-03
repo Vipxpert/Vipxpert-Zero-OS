@@ -1,1 +1,53 @@
 # /vipxpert_minimal_os/src/scenes/savers/__init__.py
+import ctypes
+import os
+
+_RUST_SCENES_LIB = None
+_RUST_SCENES_PROBED = False
+
+
+def get_rust_scenes_lib():
+    """Single-source DRY loader for bin/libvip_scenes_fast.so (Rust 3D, Rain Pond, Grass & Starfield engines)."""
+    global _RUST_SCENES_LIB, _RUST_SCENES_PROBED
+    if _RUST_SCENES_PROBED:
+        return _RUST_SCENES_LIB
+    _RUST_SCENES_PROBED = True
+    so_path = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", "..", "bin", "libvip_scenes_fast.so"))
+    if not os.path.exists(so_path):
+        return None
+    try:
+        lib = ctypes.CDLL(so_path)
+        lib.render_cube3d_1bit.argtypes = [
+            ctypes.c_int32, ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_uint8, ctypes.c_char_p,
+        ]
+        lib.render_cube3d_1bit.restype = None
+
+        lib.render_windy_grass_1bit.argtypes = [
+            ctypes.c_double, ctypes.c_double, ctypes.c_int32,
+            ctypes.POINTER(ctypes.c_double), ctypes.c_size_t, ctypes.c_double, ctypes.c_char_p,
+        ]
+        lib.render_windy_grass_1bit.restype = None
+
+        lib.render_starfield_1bit.argtypes = [
+            ctypes.POINTER(ctypes.c_double), ctypes.c_size_t,
+            ctypes.c_double, ctypes.c_double, ctypes.c_double,
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
+            ctypes.c_double, ctypes.c_double, ctypes.c_uint64, ctypes.c_char_p,
+        ]
+        lib.render_starfield_1bit.restype = None
+
+        lib.render_rain_pond_l8.argtypes = [
+            ctypes.POINTER(ctypes.c_double), ctypes.c_size_t, ctypes.c_uint8,
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t, ctypes.c_double,
+            ctypes.POINTER(ctypes.c_double), ctypes.c_size_t, ctypes.c_uint8,
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_size_t), ctypes.c_size_t,
+            ctypes.POINTER(ctypes.c_double), ctypes.c_size_t, ctypes.c_uint8,
+            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+            ctypes.c_double, ctypes.c_double, ctypes.c_uint64, ctypes.c_char_p,
+        ]
+        lib.render_rain_pond_l8.restype = None
+        _RUST_SCENES_LIB = lib
+    except Exception:
+        _RUST_SCENES_LIB = None
+    return _RUST_SCENES_LIB

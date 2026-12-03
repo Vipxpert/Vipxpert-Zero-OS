@@ -1,0 +1,1107 @@
+// /vipxpert_minimal_os/rust_workers/scenes_fast/src/lib.rs
+// Native Rust 1-bit & 8-bit grayscale rasterizers + physics engines for Lock Screen saver scenes (N005, N006).
+
+#[inline]
+fn set_px_1bit(buf: &mut [u8], x: i32, y: i32) {
+    if (0..128).contains(&x) && (0..64).contains(&y) {
+        let ux = x as usize;
+        let uy = y as usize;
+        buf[uy * 16 + (ux >> 3)] |= 0x80u8 >> (ux & 7);
+    }
+}
+
+fn draw_line_1bit(buf: &mut [u8], mut x0: i32, mut y0: i32, x1: i32, y1: i32) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        set_px_1bit(buf, x0, y0);
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = err << 1;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+fn draw_rect_1bit(buf: &mut [u8], x0: i32, y0: i32, x1: i32, y1: i32) {
+    let xa = x0.max(0);
+    let xb = x1.min(127);
+    let ya = y0.max(0);
+    let yb = y1.min(63);
+    for y in ya..=yb {
+        for x in xa..=xb {
+            set_px_1bit(buf, x, y);
+        }
+    }
+}
+
+#[inline]
+fn set_px_l8(buf: &mut [u8], x: i32, y: i32, val: u8) {
+    if (0..128).contains(&x) && (0..64).contains(&y) {
+        buf[(y as usize) * 128 + (x as usize)] = val;
+    }
+}
+
+fn draw_line_l8(buf: &mut [u8], mut x0: i32, mut y0: i32, x1: i32, y1: i32, val: u8) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        set_px_l8(buf, x0, y0, val);
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = err << 1;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+fn fill_ellipse_l8(buf: &mut [u8], cx: f64, cy: f64, rx: f64, ry: f64, val: u8) {
+    if rx <= 0.05 || ry <= 0.05 {
+        return;
+    }
+    let x0 = ((cx - rx).floor() as i32).max(0);
+    let x1 = ((cx + rx).ceil() as i32).min(127);
+    let y0 = ((cy - ry).floor() as i32).max(0);
+    let y1 = ((cy + ry).ceil() as i32).min(63);
+    let inv_rx2 = 1.0 / (rx * rx);
+    let inv_ry2 = 1.0 / (ry * ry);
+    for y in y0..=y1 {
+        let dy = (y as f64) - cy;
+        let dy2 = dy * dy * inv_ry2;
+        if dy2 > 1.0 {
+            continue;
+        }
+        for x in x0..=x1 {
+            let dx = (x as f64) - cx;
+            if dx * dx * inv_rx2 + dy2 <= 1.0 {
+                buf[(y as usize) * 128 + (x as usize)] = val;
+            }
+        }
+    }
+}
+
+fn stroke_ellipse_arc_l8(
+    buf: &mut [u8],
+    cx: f64,
+    cy: f64,
+    rx: f64,
+    ry: f64,
+    deg0: f64,
+    deg1: f64,
+    val: u8,
+) {
+    if rx <= 0.2 || ry <= 0.2 || deg1 <= deg0 {
+        return;
+    }
+    let span_rad = (deg1 - deg0).to_radians();
+    let r_max = rx.max(ry);
+    let steps = ((r_max * span_rad * 1.45).ceil() as usize).max(4);
+    let mut prev_x = (cx + rx * deg0.to_radians().cos()).round() as i32;
+    let mut prev_y = (cy + ry * deg0.to_radians().sin()).round() as i32;
+    for s in 1..=steps {
+        let a = (deg0 + (deg1 - deg0) * (s as f64) / (steps as f64)).to_radians();
+        let nx = (cx + rx * a.cos()).round() as i32;
+        let ny = (cy + ry * a.sin()).round() as i32;
+        draw_line_l8(buf, prev_x, prev_y, nx, ny, val);
+        prev_x = nx;
+        prev_y = ny;
+    }
+}
+
+#[derive(Clone, Copy)]
+struct XorShift64(u64);
+
+impl XorShift64 {
+    fn new(seed: u64) -> Self {
+        Self(if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed })
+    }
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    #[inline]
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+    #[inline]
+    fn uniform(&mut self, lo: f64, hi: f64) -> f64 {
+        lo + (hi - lo) * self.next_f64()
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn render_cube3d_1bit(
+    mesh_type: i32,
+    ax: f64,
+    ay: f64,
+    scale: f64,
+    use_shade: u8,
+    out_1bit_1024: *mut u8,
+) {
+    if out_1bit_1024.is_null() {
+        return;
+    }
+    let out = std::slice::from_raw_parts_mut(out_1bit_1024, 1024);
+    out.fill(0);
+
+    let cx = 64.0f64;
+    let cy = 31.0f64;
+    let sc = scale.max(8.0);
+    let dist = 3.5f64;
+    let (sx_a, cx_a) = ax.sin_cos();
+    let (sy_a, cy_a) = ay.sin_cos();
+
+    let cube_verts: [(f64, f64, f64); 8] = [
+        (-1.0, -1.0, -1.0),
+        (1.0, -1.0, -1.0),
+        (1.0, 1.0, -1.0),
+        (-1.0, 1.0, -1.0),
+        (-1.0, -1.0, 1.0),
+        (1.0, -1.0, 1.0),
+        (1.0, 1.0, 1.0),
+        (-1.0, 1.0, 1.0),
+    ];
+    let oct_verts: [(f64, f64, f64); 6] = [
+        (0.0, 1.3, 0.0),
+        (0.0, -1.3, 0.0),
+        (1.3, 0.0, 0.0),
+        (-1.3, 0.0, 0.0),
+        (0.0, 0.0, 1.3),
+        (0.0, 0.0, -1.3),
+    ];
+    let verts: &[(f64, f64, f64)] = if mesh_type == 0 { &cube_verts } else { &oct_verts };
+
+    let mut rot_v = [(0.0f64, 0.0f64, 0.0f64); 8];
+    let mut proj = [(0i32, 0i32); 8];
+    for (idx, &(vx, vy, vz)) in verts.iter().enumerate() {
+        let y1 = vy * cx_a - vz * sx_a;
+        let z1 = vy * sx_a + vz * cx_a;
+        let x2 = vx * cy_a + z1 * sy_a;
+        let z2 = -vx * sy_a + z1 * cy_a;
+        rot_v[idx] = (x2, y1, z2);
+        let fov = dist / (dist - z2 * 0.45).max(1.8);
+        proj[idx] = (
+            (cx + x2 * sc * fov).round() as i32,
+            (cy + y1 * sc * fov).round() as i32,
+        );
+    }
+
+    const BAYER: [[u8; 4]; 4] = [
+        [0, 8, 2, 10],
+        [12, 4, 14, 6],
+        [3, 11, 1, 9],
+        [15, 7, 13, 5],
+    ];
+
+    let cube_faces: [([usize; 4], usize); 6] = [
+        ([4, 5, 6, 7], 4),
+        ([1, 0, 3, 2], 4),
+        ([0, 4, 7, 3], 4),
+        ([5, 1, 2, 6], 4),
+        ([3, 7, 6, 2], 4),
+        ([0, 1, 5, 4], 4),
+    ];
+    let oct_faces: [([usize; 4], usize); 8] = [
+        ([0, 4, 2, 0], 3),
+        ([0, 3, 4, 0], 3),
+        ([0, 5, 3, 0], 3),
+        ([0, 2, 5, 0], 3),
+        ([1, 2, 4, 0], 3),
+        ([1, 4, 3, 0], 3),
+        ([1, 3, 5, 0], 3),
+        ([1, 5, 2, 0], 3),
+    ];
+    let faces: &[([usize; 4], usize)] = if mesh_type == 0 { &cube_faces } else { &oct_faces };
+
+    let mut vis = [(0.0f64, [0usize; 4], 0usize, 0u8); 8];
+    let mut n_vis = 0usize;
+    for &(fv, fn_len) in faces {
+        let p0 = proj[fv[0]];
+        let p1 = proj[fv[1]];
+        let p2 = proj[fv[2]];
+        if (p1.0 - p0.0) * (p2.1 - p0.1) - (p1.1 - p0.1) * (p2.0 - p0.0) <= 0 {
+            continue;
+        }
+        let v0 = rot_v[fv[0]];
+        let v1 = rot_v[fv[1]];
+        let v2 = rot_v[fv[2]];
+        let (ux, uy, uz) = (v1.0 - v0.0, v1.1 - v0.1, v1.2 - v0.2);
+        let (wx, wy, wz) = (v2.0 - v0.0, v2.1 - v0.1, v2.2 - v0.2);
+        let (nx, ny, nz) = (uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx);
+        let nl = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+        let lum = ((nx * -0.35 + ny * -0.45 + nz * 0.82) / nl).max(0.0);
+        let mut z_sum = 0.0;
+        for &vi in &fv[..fn_len] {
+            z_sum += rot_v[vi].2;
+        }
+        let avg_z = z_sum / (fn_len as f64);
+        let thresh = (1.0 + lum * 10.0).clamp(1.0, 11.0) as u8;
+        vis[n_vis] = (avg_z, fv, fn_len, thresh);
+        n_vis += 1;
+    }
+
+    vis[..n_vis].sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+    for &( _, fv, fn_len, thresh ) in &vis[..n_vis] {
+        let mut min_y = 63i32;
+        let mut max_y = 0i32;
+        for &vi in &fv[..fn_len] {
+            let py = proj[vi].1;
+            if py < min_y {
+                min_y = py;
+            }
+            if py > max_y {
+                max_y = py;
+            }
+        }
+        min_y = min_y.max(0);
+        max_y = max_y.min(63);
+        for y in min_y..=max_y {
+            let mut nodes = [0i32; 8];
+            let mut nn = 0usize;
+            let mut j = fn_len - 1;
+            for i in 0..fn_len {
+                let (xi, yi) = proj[fv[i]];
+                let (xj, yj) = proj[fv[j]];
+                if ((yi < y && y <= yj) || (yj < y && y <= yi)) && nn < 8 {
+                    nodes[nn] = xi + (((y - yi) * (xj - xi)) as f64 / ((yj - yi) as f64)) as i32;
+                    nn += 1;
+                }
+                j = i;
+            }
+            nodes[..nn].sort_unstable();
+            let brow = BAYER[(y as usize) & 3];
+            let mut k = 0usize;
+            while k + 1 < nn {
+                let sx0 = nodes[k].max(0);
+                let sx1 = nodes[k + 1].min(127);
+                for x in sx0..=sx1 {
+                    let ux = x as usize;
+                    let uy = y as usize;
+                    let byte_idx = uy * 16 + (ux >> 3);
+                    let mask = 0x80u8 >> (ux & 7);
+                    if use_shade != 0 && brow[ux & 3] < thresh {
+                        out[byte_idx] |= mask;
+                    } else {
+                        out[byte_idx] &= !mask;
+                    }
+                }
+                k += 2;
+            }
+        }
+        for i in 0..fn_len {
+            let p_a = proj[fv[i]];
+            let p_b = proj[fv[(i + 1) % fn_len]];
+            draw_line_1bit(out, p_a.0, p_a.1, p_b.0, p_b.1);
+        }
+    }
+
+    if n_vis == 0 {
+        let edges: [(usize, usize); 12] = if mesh_type == 0 {
+            [
+                (0, 1), (1, 2), (2, 3), (3, 0),
+                (4, 5), (5, 6), (6, 7), (7, 4),
+                (0, 4), (1, 5), (2, 6), (3, 7),
+            ]
+        } else {
+            [
+                (0, 2), (0, 3), (0, 4), (0, 5),
+                (1, 2), (1, 3), (1, 4), (1, 5),
+                (2, 4), (4, 3), (3, 5), (5, 2),
+            ]
+        };
+        for &(i, j) in &edges {
+            draw_line_1bit(out, proj[i].0, proj[i].1, proj[j].0, proj[j].1);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn render_windy_grass_1bit(
+    ph: f64,
+    grass_wind: f64,
+    h_base: i32,
+    fireflies: *mut f64,
+    n_fireflies: usize,
+    dt: f64,
+    out_1bit_1024: *mut u8,
+) {
+    if out_1bit_1024.is_null() {
+        return;
+    }
+    let out = std::slice::from_raw_parts_mut(out_1bit_1024, 1024);
+    out.fill(0);
+    out[62 * 16..64 * 16].fill(0xFF);
+
+    for i in 0..32i32 {
+        let gx = 2 + i * 4;
+        let b_h = (h_base + ((i * 7) % 7) - 3).max(7);
+        let fi = i as f64;
+        let gust = (ph * 0.21 + fi * 0.38).sin() * 3.8
+            + (ph * 0.37 + fi * 0.8).sin() * 1.4
+            + grass_wind * 4.8;
+        let mx = (gx as f64 + gust * 0.45) as i32;
+        let my = 62 - (b_h / 2);
+        let tx = (gx as f64 + gust) as i32;
+        let ty = (62 - b_h + (gust.abs() * 0.22) as i32).max(4);
+        draw_line_1bit(out, gx, 62, mx, my);
+        draw_line_1bit(out, mx, my, tx, ty);
+    }
+
+    if !fireflies.is_null() && n_fireflies > 0 {
+        let ff = std::slice::from_raw_parts_mut(fireflies, n_fireflies * 3);
+        let ph_i = ph as i32;
+        for idx in 0..n_fireflies {
+            let base = idx * 3;
+            let phase = ff[base + 2];
+            ff[base] = (ff[base] + (grass_wind * 0.6 + (ph * 0.08 + phase).cos() * 0.5) * dt)
+                .rem_euclid(128.0);
+            ff[base + 1] = 6.0
+                + (ff[base + 1] - 6.0 + (ph * 0.10 + phase).sin() * 0.4 * dt).rem_euclid(36.0);
+            let fx = ff[base] as i32;
+            let fy = ff[base + 1] as i32;
+            if (ph_i + (phase * 10.0) as i32).rem_euclid(6) != 0 {
+                draw_rect_1bit(out, fx, fy, fx + 1, fy + 1);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn render_starfield_1bit(
+    stars: *mut f64,
+    n_stars: usize,
+    cx: f64,
+    cy: f64,
+    spd: f64,
+    meteors: *mut f64,
+    n_meteors: *mut usize,
+    max_meteors: usize,
+    spawn_prob: f64,
+    dt: f64,
+    rng_seed: u64,
+    out_1bit_1024: *mut u8,
+) {
+    if out_1bit_1024.is_null() {
+        return;
+    }
+    let out = std::slice::from_raw_parts_mut(out_1bit_1024, 1024);
+    out.fill(0);
+    let mut rng = XorShift64::new(rng_seed);
+
+    if !stars.is_null() && n_stars > 0 {
+        let st = std::slice::from_raw_parts_mut(stars, n_stars * 3);
+        for i in 0..n_stars {
+            let b = i * 3;
+            st[b + 2] -= spd;
+            if st[b + 2] <= 1.5 {
+                st[b] = rng.uniform(-60.0, 60.0);
+                st[b + 1] = rng.uniform(-32.0, 32.0);
+                st[b + 2] = 64.0;
+            }
+            let inv_z = 42.0 / st[b + 2];
+            let sx = (cx + st[b] * inv_z) as i32;
+            let sy = (cy + st[b + 1] * inv_z) as i32;
+            if (0..128).contains(&sx) && (0..64).contains(&sy) {
+                if st[b + 2] < 20.0 {
+                    draw_rect_1bit(out, sx, sy, sx + 1, sy + 1);
+                } else {
+                    set_px_1bit(out, sx, sy);
+                }
+            }
+        }
+    }
+
+    if !meteors.is_null() && !n_meteors.is_null() && max_meteors > 0 {
+        let mut nm = (*n_meteors).min(max_meteors);
+        let met = std::slice::from_raw_parts_mut(meteors, max_meteors * 5);
+        if rng.next_f64() < spawn_prob && nm < max_meteors {
+            let b = nm * 5;
+            met[b] = rng.uniform(34.0, 124.0);
+            met[b + 1] = rng.uniform(2.0, 20.0);
+            met[b + 2] = -2.4;
+            met[b + 3] = 1.35;
+            met[b + 4] = 16.0;
+            nm += 1;
+        }
+        let mut write_idx = 0usize;
+        for read_idx in 0..nm {
+            let rb = read_idx * 5;
+            let mx = met[rb];
+            let my = met[rb + 1];
+            let vx = met[rb + 2];
+            let vy = met[rb + 3];
+            let life = met[rb + 4];
+            let tail_k = if life > 5.0 { 2.6 } else { (life * 0.5).max(0.8) };
+            draw_line_1bit(
+                out,
+                mx as i32,
+                my as i32,
+                (mx - vx * tail_k) as i32,
+                (my - vy * tail_k) as i32,
+            );
+            let nx = mx + vx * dt;
+            let ny = my + vy * dt;
+            let nlife = life - dt;
+            if nlife > 0.0 && (0.0..128.0).contains(&nx) && (0.0..64.0).contains(&ny) {
+                let wb = write_idx * 5;
+                met[wb] = nx;
+                met[wb + 1] = ny;
+                met[wb + 2] = vx;
+                met[wb + 3] = vy;
+                met[wb + 4] = nlife;
+                write_idx += 1;
+            }
+        }
+        *n_meteors = write_idx;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn render_rain_pond_l8(
+    koi: *mut f64,
+    n_koi: usize,
+    show_koi: u8,
+    ripples: *mut f64,
+    n_ripples: *mut usize,
+    max_ripples: usize,
+    r_spd: f64,
+    pads: *mut f64,
+    n_pads: usize,
+    show_leaves: u8,
+    pebbles: *mut f64,
+    n_pebbles: *mut usize,
+    max_pebbles: usize,
+    dangers: *mut f64,
+    n_dangers: *mut usize,
+    max_dangers: usize,
+    drops: *mut f64,
+    n_drops: usize,
+    show_rain: u8,
+    wind_ptr: *mut f64,
+    wind_t_ptr: *mut f64,
+    wind_cd_ptr: *mut f64,
+    dt: f64,
+    dt_sec: f64,
+    rng_seed: u64,
+    out_l8_8192: *mut u8,
+) {
+    if out_l8_8192.is_null() {
+        return;
+    }
+    let out = std::slice::from_raw_parts_mut(out_l8_8192, 8192);
+    out.fill(0);
+    let mut rng = XorShift64::new(rng_seed);
+    const Y_SQUASH: f64 = 0.72;
+    const TWO_PI: f64 = std::f64::consts::TAU;
+    const PI: f64 = std::f64::consts::PI;
+
+    let mut nr = if !n_ripples.is_null() { (*n_ripples).min(max_ripples) } else { 0 };
+    let mut np = if !n_pebbles.is_null() { (*n_pebbles).min(max_pebbles) } else { 0 };
+    let mut nd = if !n_dangers.is_null() { (*n_dangers).min(max_dangers) } else { 0 };
+
+    let rip_sl = if !ripples.is_null() && max_ripples > 0 {
+        std::slice::from_raw_parts_mut(ripples, max_ripples * 5)
+    } else {
+        &mut []
+    };
+    let peb_sl = if !pebbles.is_null() && max_pebbles > 0 {
+        std::slice::from_raw_parts_mut(pebbles, max_pebbles * 5)
+    } else {
+        &mut []
+    };
+    let dng_sl = if !dangers.is_null() && max_dangers > 0 {
+        std::slice::from_raw_parts_mut(dangers, max_dangers * 4)
+    } else {
+        &mut []
+    };
+    let koi_sl = if !koi.is_null() && n_koi > 0 {
+        std::slice::from_raw_parts_mut(koi, n_koi * 12)
+    } else {
+        &mut []
+    };
+    let pad_sl = if !pads.is_null() && n_pads > 0 {
+        std::slice::from_raw_parts_mut(pads, n_pads * 10)
+    } else {
+        &mut []
+    };
+
+    let push_ripple = |rip_s: &mut [f64], cnt: &mut usize, cap: usize, cx: f64, cy: f64, r: f64, mr: f64, en: f64| {
+        if cap == 0 || rip_s.is_empty() {
+            return;
+        }
+        if *cnt >= cap {
+            rip_s.copy_within(5..(cap * 5), 0);
+            *cnt = cap - 1;
+        }
+        let b = (*cnt) * 5;
+        rip_s[b] = cx;
+        rip_s[b + 1] = cy;
+        rip_s[b + 2] = r;
+        rip_s[b + 3] = mr;
+        rip_s[b + 4] = en;
+        *cnt += 1;
+    };
+
+    let push_danger = |dng_s: &mut [f64], cnt: &mut usize, cap: usize, x: f64, y: f64, ttl: f64, bias: f64| {
+        if cap == 0 || dng_s.is_empty() {
+            return;
+        }
+        if *cnt >= cap {
+            dng_s.copy_within(4..(cap * 4), 0);
+            *cnt = cap - 1;
+        }
+        let b = (*cnt) * 4;
+        dng_s[b] = x;
+        dng_s[b + 1] = y;
+        dng_s[b + 2] = ttl;
+        dng_s[b + 3] = bias;
+        *cnt += 1;
+    };
+
+    // 1. Advance thrown pebbles & trigger splash impulses
+    let mut w_peb = 0usize;
+    for r_peb in 0..np {
+        let rb = r_peb * 5;
+        let sx0 = peb_sl[rb];
+        let sy0 = peb_sl[rb + 1];
+        let tx = peb_sl[rb + 2];
+        let ty = peb_sl[rb + 3];
+        let u_fl = (peb_sl[rb + 4] + dt_sec / 0.22).min(1.0);
+        if u_fl < 1.0 {
+            let wb = w_peb * 5;
+            peb_sl[wb] = sx0;
+            peb_sl[wb + 1] = sy0;
+            peb_sl[wb + 2] = tx;
+            peb_sl[wb + 3] = ty;
+            peb_sl[wb + 4] = u_fl;
+            w_peb += 1;
+        } else {
+            push_ripple(rip_sl, &mut nr, max_ripples, tx, ty, 2.0, 28.0, 1.15);
+            let bias = if rng.next_f64() < 0.5 { -1.0 } else { 1.0 };
+            push_danger(dng_sl, &mut nd, max_dangers, tx, ty, 1.35, bias);
+            for pi in 0..n_pads {
+                let pb = pi * 10;
+                let ddx_p = pad_sl[pb] - tx;
+                let ddy_p = (pad_sl[pb + 1] - ty) / Y_SQUASH;
+                let dist_p = ddx_p.hypot(ddy_p);
+                if dist_p < 34.0 {
+                    let (nx_p, ny_p) = if dist_p > 0.5 {
+                        (ddx_p / dist_p, ddy_p / dist_p)
+                    } else {
+                        (1.0, 0.0)
+                    };
+                    let imp_p = 2.4 * (-dist_p / 16.0).exp();
+                    pad_sl[pb + 9] = (pad_sl[pb + 9] + nx_p * imp_p).clamp(-2.2, 2.2);
+                    pad_sl[pb + 8] = (pad_sl[pb + 8] + ny_p * imp_p * Y_SQUASH).clamp(-1.8, 1.8);
+                }
+            }
+            for ki in 0..n_koi {
+                let kb = ki * 12;
+                let ddx = koi_sl[kb] - tx;
+                let ddy_w = (koi_sl[kb + 1] - ty) / Y_SQUASH;
+                if ddx.hypot(ddy_w) < 26.0 {
+                    koi_sl[kb + 9] = koi_sl[kb + 9].max(0.95);
+                    koi_sl[kb + 10] = tx;
+                    koi_sl[kb + 11] = ty;
+                }
+            }
+        }
+    }
+    np = w_peb;
+
+    // 2. Decay active danger zones
+    let mut w_dng = 0usize;
+    for r_dng in 0..nd {
+        let rb = r_dng * 4;
+        let ttl = dng_sl[rb + 2] - dt_sec;
+        if ttl > 0.0 {
+            let wb = w_dng * 4;
+            dng_sl[wb] = dng_sl[rb];
+            dng_sl[wb + 1] = dng_sl[rb + 1];
+            dng_sl[wb + 2] = ttl;
+            dng_sl[wb + 3] = dng_sl[rb + 3];
+            w_dng += 1;
+        }
+    }
+    nd = w_dng;
+
+    // 3. Koi physics & solid geometry rendering
+    if show_koi != 0 {
+        for ki in 0..n_koi {
+            let kb = ki * 12;
+            let mut kx = koi_sl[kb];
+            let mut ky = koi_sl[kb + 1];
+            let mut ang = koi_sl[kb + 2];
+            let mut omega = koi_sl[kb + 3];
+            let mut spd = koi_sl[kb + 4];
+            let mut tph = koi_sl[kb + 5];
+            let mut tcd = koi_sl[kb + 6];
+            let bluma = (koi_sl[kb + 7].round() as i32).clamp(0, 255) as u8;
+            let sc = koi_sl[kb + 8];
+            let mut flee_t = koi_sl[kb + 9];
+            let mut flee_x = koi_sl[kb + 10];
+            let mut flee_y = koi_sl[kb + 11];
+
+            let (mut rep_x, mut rep_y, mut max_threat) = (0.0f64, 0.0f64, 0.0f64);
+            for di in 0..nd {
+                let db = di * 4;
+                let (dz_x, dz_y, dz_ttl, dz_bias) = (dng_sl[db], dng_sl[db + 1], dng_sl[db + 2], dng_sl[db + 3]);
+                let ddx = kx - dz_x;
+                let ddy_w = (ky - dz_y) / Y_SQUASH;
+                let dist_d = ddx.hypot(ddy_w);
+                if dist_d < 34.0 {
+                    let w = (1.0 - dist_d / 34.0) * (dz_ttl / 0.6).min(1.0);
+                    if w > max_threat {
+                        max_threat = w;
+                        flee_x = dz_x;
+                        flee_y = dz_y;
+                    }
+                    let (nx_d, ny_d) = if dist_d > 0.5 {
+                        (ddx / dist_d, ddy_w / dist_d)
+                    } else {
+                        (-ang.cos(), -ang.sin())
+                    };
+                    rep_x += (nx_d - ny_d * 0.28 * dz_bias) * w;
+                    rep_y += (ny_d + nx_d * 0.28 * dz_bias) * w;
+                }
+            }
+
+            if flee_t > 0.0 || max_threat > 0.15 {
+                flee_t = (flee_t - dt_sec).max(0.0);
+                let mut goal_a = if rep_x.hypot(rep_y) > 1e-4 {
+                    rep_y.atan2(rep_x)
+                } else {
+                    let ddx = kx - flee_x;
+                    let ddy_w = (ky - flee_y) / Y_SQUASH;
+                    if ddx.hypot(ddy_w) > 0.5 {
+                        ddy_w.atan2(ddx)
+                    } else {
+                        ang
+                    }
+                };
+                if !(15.0..=113.0).contains(&kx) || !(12.0..=52.0).contains(&ky) {
+                    let in_x = if kx < 15.0 { 1.0 } else if kx > 113.0 { -1.0 } else { 0.0 };
+                    let in_y = if ky < 12.0 { 1.0 } else if ky > 52.0 { -1.0 } else { 0.0 };
+                    let (mut ty_w, mut tx_w) = goal_a.sin_cos();
+                    let dot_in = tx_w * in_x + ty_w * in_y;
+                    if dot_in < 0.0 {
+                        tx_w -= in_x * dot_in;
+                        ty_w -= in_y * dot_in;
+                    }
+                    goal_a = (ty_w + in_y * 0.35).atan2(tx_w + in_x * 0.35);
+                }
+                let ang_err = (goal_a - ang + PI).rem_euclid(TWO_PI) - PI;
+                let omega_t = (ang_err * 6.0).clamp(-5.4, 5.4);
+                omega += (omega_t - omega) * (dt_sec * 9.0).min(1.0);
+                let c_err = ang_err.cos().max(0.0);
+                let align_thr = 0.22 + 0.78 * c_err * c_err;
+                let peak_escape = if flee_t > 0.25 || max_threat > 0.25 { 42.0 } else { 24.0 };
+                let target_spd = (peak_escape * align_thr).max(11.0);
+                spd += (target_spd - spd) * (dt_sec * 6.5).min(1.0);
+            } else {
+                tcd -= dt_sec;
+                let mut omega_t = if tcd <= 0.0 {
+                    tcd = rng.uniform(2.2, 5.0);
+                    rng.uniform(-0.55, 0.55)
+                } else {
+                    omega * 0.96
+                };
+                if !(18.0..=110.0).contains(&kx) || !(14.0..=50.0).contains(&ky) {
+                    let goal_a = (32.0 - ky).atan2(64.0 - kx);
+                    let ang_err = (goal_a - ang + PI).rem_euclid(TWO_PI) - PI;
+                    omega_t = (ang_err * 1.45).clamp(-1.35, 1.35);
+                }
+                omega += (omega_t - omega) * (dt_sec * 2.4).min(1.0);
+                let cruise = 13.0 * sc;
+                spd += (cruise - spd) * (dt_sec * 1.4).min(1.0);
+            }
+
+            ang = (ang + omega * dt_sec).rem_euclid(TWO_PI);
+            kx = (kx + ang.cos() * spd * dt_sec).clamp(8.0, 120.0);
+            ky = (ky + ang.sin() * spd * 0.78 * dt_sec).clamp(8.0, 56.0);
+            tph += dt_sec * (4.8 + spd * 0.22);
+
+            koi_sl[kb] = kx;
+            koi_sl[kb + 1] = ky;
+            koi_sl[kb + 2] = ang;
+            koi_sl[kb + 3] = omega;
+            koi_sl[kb + 4] = spd;
+            koi_sl[kb + 5] = tph;
+            koi_sl[kb + 6] = tcd;
+            koi_sl[kb + 9] = flee_t;
+            koi_sl[kb + 10] = flee_x;
+            koi_sl[kb + 11] = flee_y;
+
+            const RADII: [f64; 10] = [1.28, 1.92, 2.22, 2.15, 1.82, 1.45, 1.15, 0.90, 0.72, 0.58];
+            const STEPS: [f64; 10] = [0.0, 2.0, 2.1, 2.2, 2.2, 2.1, 2.0, 1.9, 1.8, 1.7];
+            let mut spine = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 10];
+            let (mut cx_s, mut cy_s) = (kx, ky);
+            let om_cl = omega.clamp(-1.8, 1.8);
+            for idx in 0..10usize {
+                let fi = idx as f64;
+                let sway = (tph - fi * 0.44).sin() * (0.025 + 0.052 * fi);
+                let loc_a = ang - om_cl * (fi * 0.085) + sway;
+                if idx > 0 {
+                    cx_s -= loc_a.cos() * STEPS[idx] * sc;
+                    cy_s -= loc_a.sin() * STEPS[idx] * sc * 0.78;
+                }
+                spine[idx] = (cx_s, cy_s, loc_a, RADII[idx] * sc);
+            }
+
+            let (sx2, sy2, la2, r2) = spine[2];
+            let (sin2, cos2) = la2.sin_cos();
+            let (nx2, ny2) = (-sin2, cos2);
+            for sgn in [-1.0f64, 1.0f64] {
+                let fx = sx2 + nx2 * sgn * (r2 + 1.3) - cos2 * 1.4;
+                let fy = sy2 + (ny2 * sgn * (r2 + 1.3) - sin2 * 1.4) * 0.78;
+                fill_ellipse_l8(out, fx, fy, 1.2, 0.95, 85);
+            }
+
+            let (tx_e, ty_e, la_e, _) = spine[9];
+            let (sine, cose) = la_e.sin_cos();
+            let (nxe, nye) = (-sine, cose);
+            for sgn in [-1.0f64, 1.0f64] {
+                let lx = tx_e - cose * 4.8 * sc + nxe * sgn * 2.2 * sc;
+                let ly = ty_e + (-sine * 4.8 * sc + nye * sgn * 2.2 * sc) * 0.78;
+                draw_line_l8(out, tx_e.round() as i32, ty_e.round() as i32, lx.round() as i32, ly.round() as i32, 85);
+            }
+
+            for idx in (0..10usize).rev() {
+                let (bx, by, _, br) = spine[idx];
+                fill_ellipse_l8(out, bx, by, br.max(0.65), (br * 0.78).max(0.55), bluma);
+            }
+            let accent_luma = if bluma == 255 { 170 } else { 255 };
+            for &(bx, by, _, _) in &spine[2..7] {
+                set_px_l8(out, bx.round() as i32, by.round() as i32, accent_luma);
+            }
+        }
+    }
+
+    // 4. Concentric ripples with stationary radial dissolve
+    let mut w_rip = 0usize;
+    for r_rip in 0..nr {
+        let rb = r_rip * 5;
+        let cx = rip_sl[rb];
+        let cy = rip_sl[rb + 1];
+        let mut r = rip_sl[rb + 2];
+        let max_r = rip_sl[rb + 3];
+        let energy = rip_sl[rb + 4];
+        let life_u = r / max_r.max(1.0);
+        let rx = r.round();
+        let ry = (r * Y_SQUASH).round().max(1.0);
+        let rot = ((cx * 11.0 + cy * 17.0) as i32).rem_euclid(360) as f64;
+        let outer_luma = if life_u < 0.20 { 255 } else if life_u < 0.46 { 170 } else { 85 };
+        if life_u < 0.56 {
+            stroke_ellipse_arc_l8(out, cx, cy, rx, ry, 0.0, 360.0, outer_luma);
+        } else {
+            let fade_u = ((life_u - 0.56) / 0.44).min(1.0);
+            let arc_span = (24.0 * (1.0 - fade_u).powf(1.25)).round().max(2.0);
+            let mut a0 = rot;
+            while a0 < rot + 360.0 {
+                stroke_ellipse_arc_l8(out, cx, cy, rx, ry, a0, a0 + arc_span, 85);
+                a0 += 36.0;
+            }
+        }
+        if energy >= 0.85 && r > 5.5 && r < max_r * 0.66 {
+            let rx2 = (r * 0.58).round();
+            let ry2 = (r * 0.58 * Y_SQUASH).round().max(1.0);
+            if life_u < 0.44 {
+                stroke_ellipse_arc_l8(out, cx, cy, rx2, ry2, 0.0, 360.0, if life_u < 0.28 { 170 } else { 85 });
+            } else {
+                let in_u = ((life_u - 0.44) / 0.22).min(1.0);
+                let in_span = (20.0 * (1.0 - in_u)).round().max(2.0);
+                let mut a0 = rot + 18.0;
+                while a0 < rot + 378.0 {
+                    stroke_ellipse_arc_l8(out, cx, cy, rx2, ry2, a0, a0 + in_span, 85);
+                    a0 += 45.0;
+                }
+            }
+        }
+        r += r_spd * (1.0 - 0.22 * life_u);
+        if r < max_r {
+            let wb = w_rip * 5;
+            rip_sl[wb] = cx;
+            rip_sl[wb + 1] = cy;
+            rip_sl[wb + 2] = r;
+            rip_sl[wb + 3] = max_r;
+            rip_sl[wb + 4] = energy;
+            w_rip += 1;
+        }
+    }
+    nr = w_rip;
+
+    // 5. Sub-pixel drifting lily pads with 3x3 BOX AA and viscous-spring collision
+    if show_leaves != 0 && n_pads > 0 {
+        let damp = (1.0 - dt_sec * 1.9).max(0.0);
+        for pi in 0..n_pads {
+            let pb = pi * 10;
+            let rad_w = pad_sl[pb + 2];
+            let rot_spd = pad_sl[pb + 4];
+            let vx_p = pad_sl[pb + 5];
+            let vph = pad_sl[pb + 6] + dt_sec * 0.65;
+            let vy_b = pad_sl[pb + 8] * damp;
+            let vx_b = pad_sl[pb + 9] * damp;
+            let mut px_f = pad_sl[pb] + (vx_p + vx_b) * dt_sec;
+            let mut py_f = pad_sl[pb + 1] + (vph.cos() * 0.72 + vy_b) * dt_sec;
+            for ri in 0..nr {
+                let rb = ri * 5;
+                let ddx = px_f - rip_sl[rb];
+                let ddy = (py_f - rip_sl[rb + 1]) / Y_SQUASH;
+                let dist_r = ddx.hypot(ddy);
+                if (dist_r - rip_sl[rb + 2]).abs() < 3.0 && dist_r > 1.0 {
+                    px_f += (ddx / dist_r) * 0.55 * dt_sec;
+                    py_f += (ddy / dist_r) * Y_SQUASH * 0.55 * dt_sec;
+                }
+            }
+            let wrap_margin = rad_w + 4.0;
+            if px_f > 128.0 + wrap_margin {
+                px_f = -wrap_margin;
+            } else if px_f < -wrap_margin {
+                px_f = 128.0 + wrap_margin;
+            }
+            let ry_w = rad_w * Y_SQUASH;
+            py_f = py_f.clamp(ry_w + 2.0, 62.0 - ry_w);
+            pad_sl[pb] = px_f;
+            pad_sl[pb + 1] = py_f;
+            pad_sl[pb + 3] = (pad_sl[pb + 3] + rot_spd * dt_sec).rem_euclid(TWO_PI);
+            pad_sl[pb + 6] = vph;
+            pad_sl[pb + 8] = vy_b;
+            pad_sl[pb + 9] = vx_b;
+        }
+
+        for _ in 0..2 {
+            for i in 0..n_pads {
+                for j in (i + 1)..n_pads {
+                    let b1 = i * 10;
+                    let b2 = j * 10;
+                    let dx = pad_sl[b1] - pad_sl[b2];
+                    let dy_w = (pad_sl[b1 + 1] - pad_sl[b2 + 1]) / Y_SQUASH;
+                    let min_d = pad_sl[b1 + 2] + pad_sl[b2 + 2] + 1.2;
+                    let dist = dx.hypot(dy_w);
+                    if dist < min_d {
+                        let (nx, ny_w) = if dist > 1e-4 { (dx / dist, dy_w / dist) } else { (1.0, 0.0) };
+                        let push = (min_d - dist) * 0.52;
+                        pad_sl[b1] += nx * push;
+                        pad_sl[b2] -= nx * push;
+                        pad_sl[b1 + 1] += ny_w * push * Y_SQUASH;
+                        pad_sl[b2 + 1] -= ny_w * push * Y_SQUASH;
+
+                        let vy1_w = (pad_sl[b1 + 6].cos() * 0.72 + pad_sl[b1 + 8]) / Y_SQUASH;
+                        let vy2_w = (pad_sl[b2 + 6].cos() * 0.72 + pad_sl[b2 + 8]) / Y_SQUASH;
+                        let rel_vn = (pad_sl[b1 + 5] - pad_sl[b2 + 5]) * nx + (vy1_w - vy2_w) * ny_w;
+                        if rel_vn < 0.0 {
+                            let imp = -0.68 * rel_vn;
+                            pad_sl[b1 + 5] = (pad_sl[b1 + 5] + nx * imp).clamp(1.1, 3.8);
+                            pad_sl[b2 + 5] = (pad_sl[b2 + 5] - nx * imp).clamp(1.1, 3.8);
+                            let slide_dir = if ny_w >= 0.0 { 1.0 } else { -1.0 };
+                            pad_sl[b1 + 8] = (pad_sl[b1 + 8] + (ny_w * imp + slide_dir * rel_vn.abs() * 0.25) * Y_SQUASH).clamp(-2.4, 2.4);
+                            pad_sl[b2 + 8] = (pad_sl[b2 + 8] - (ny_w * imp + slide_dir * rel_vn.abs() * 0.25) * Y_SQUASH).clamp(-2.4, 2.4);
+                            pad_sl[b1 + 4] = (pad_sl[b1 + 4] + nx * ny_w * 0.0025).clamp(-0.015, 0.015);
+                            pad_sl[b2 + 4] = (pad_sl[b2 + 4] - nx * ny_w * 0.0025).clamp(-0.015, 0.015);
+                        }
+                        for &bc in &[b1, b2] {
+                            let ry_c = pad_sl[bc + 2] * Y_SQUASH;
+                            pad_sl[bc + 1] = pad_sl[bc + 1].clamp(ry_c + 2.0, 62.0 - ry_c);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Exact 3x3 sub-pixel supersampled notched lily pad rasterizer with BOX area-averaging
+        for pi in 0..n_pads {
+            let pb = pi * 10;
+            let px_f = pad_sl[pb];
+            let py_f = pad_sl[pb + 1];
+            let rad_w = pad_sl[pb + 2];
+            let rot_rad = pad_sl[pb + 3];
+            let has_flower = pad_sl[pb + 7] > 0.5;
+            let ry_w = rad_w * Y_SQUASH;
+            let pad_rx = (rad_w.ceil() as i32) + 2;
+            let pad_ry = (ry_w.ceil() as i32) + 2;
+            let x0 = (px_f.floor() as i32) - pad_rx;
+            let y0 = (py_f.floor() as i32) - pad_ry;
+            let x1 = x0 + pad_rx * 2;
+            let y1 = y0 + pad_ry * 2;
+
+            let mut poly = [(0.0f64, 0.0f64); 20];
+            poly[0] = (px_f + rot_rad.cos() * rad_w * 0.14, py_f + rot_rad.sin() * ry_w * 0.14);
+            for s_i in 0..=18usize {
+                let ang_p = rot_rad + 0.36 + ((TWO_PI - 0.72) * (s_i as f64)) / 18.0;
+                poly[s_i + 1] = (px_f + ang_p.cos() * rad_w, py_f + ang_p.sin() * ry_w);
+            }
+
+            let xa = x0.max(0);
+            let xb = x1.min(127);
+            let ya = y0.max(0);
+            let yb = y1.min(63);
+            for y in ya..=yb {
+                for x in xa..=xb {
+                    let mut sum_v = 0u32;
+                    for sy in 0..3 {
+                        let py_s = (y as f64) + ((sy as f64) + 0.5) / 3.0;
+                        for sx in 0..3 {
+                            let px_s = (x as f64) + ((sx as f64) + 0.5) / 3.0;
+                            let mut val = 0u32;
+                            if has_flower {
+                                let fdx = (px_s - px_f) / 1.2;
+                                let fdy = (py_s - py_f) / 0.933333;
+                                if fdx * fdx + fdy * fdy <= 1.0 {
+                                    val = 255;
+                                }
+                            }
+                            if val == 0 {
+                                let mut inside = false;
+                                let mut j = 19usize;
+                                for i in 0..20usize {
+                                    let (xi, yi) = poly[i];
+                                    let (xj, yj) = poly[j];
+                                    if ((yi > py_s) != (yj > py_s))
+                                        && (px_s < (xj - xi) * (py_s - yi) / (yj - yi) + xi)
+                                    {
+                                        inside = !inside;
+                                    }
+                                    j = i;
+                                }
+                                if inside {
+                                    val = 85;
+                                }
+                            }
+                            sum_v += val;
+                        }
+                    }
+                    let avg_v = (sum_v / 9) as u8;
+                    if avg_v >= 40 {
+                        out[(y as usize) * 128 + (x as usize)] = avg_v;
+                    }
+                }
+            }
+        }
+    }
+
+    // 6. Airborne thrown pebbles
+    for pi in 0..np {
+        let pb = pi * 5;
+        let (sx0, sy0, tx, ty, u_fl) = (peb_sl[pb], peb_sl[pb + 1], peb_sl[pb + 2], peb_sl[pb + 3], peb_sl[pb + 4]);
+        let cur_x = sx0 + (tx - sx0) * u_fl;
+        let sh_y = sy0 + (ty - sy0) * u_fl;
+        let cur_y = sh_y - (u_fl * PI).sin() * 10.0;
+        set_px_l8(out, cur_x.round() as i32, sh_y.round() as i32, 85);
+        let px = cur_x.round() as i32;
+        let py = cur_y.round() as i32;
+        for dy in -1..=1 {
+            for dx in -1..=1 {
+                set_px_l8(out, px + dx, py + dy, 255);
+            }
+        }
+    }
+
+    // 7. Natural raindrops
+    if show_rain != 0 && !drops.is_null() && n_drops > 0 {
+        let mut wind = if !wind_ptr.is_null() { *wind_ptr } else { 0.12 };
+        let mut wind_t = if !wind_t_ptr.is_null() { *wind_t_ptr } else { 0.12 };
+        let mut wind_cd = if !wind_cd_ptr.is_null() { *wind_cd_ptr - dt_sec } else { 0.0 };
+        if wind_cd <= 0.0 {
+            wind_t = rng.uniform(-0.22, 0.22);
+            wind_cd = rng.uniform(4.5, 9.0);
+        }
+        wind += (wind_t - wind) * (dt_sec * 0.4).min(1.0);
+        if !wind_ptr.is_null() { *wind_ptr = wind; }
+        if !wind_t_ptr.is_null() { *wind_t_ptr = wind_t; }
+        if !wind_cd_ptr.is_null() { *wind_cd_ptr = wind_cd; }
+
+        let drp_sl = std::slice::from_raw_parts_mut(drops, n_drops * 7);
+        for di in 0..n_drops {
+            let db = di * 7;
+            if drp_sl[db + 3] > 0.0 {
+                drp_sl[db + 3] = (drp_sl[db + 3] - dt_sec).max(0.0);
+                continue;
+            }
+            let vx_r = drp_sl[db + 5];
+            let energy = drp_sl[db + 6];
+            drp_sl[db] += drp_sl[db + 4] * vx_r * dt;
+            drp_sl[db + 1] += drp_sl[db + 4] * dt;
+            let dx = drp_sl[db].round() as i32;
+            let dy = drp_sl[db + 1].round() as i32;
+            if dy >= 0 {
+                let tx_d = (drp_sl[db] - vx_r * 3.0).round() as i32;
+                let ty_d = (drp_sl[db + 1] - 3.0).round().max(0.0) as i32;
+                draw_line_l8(out, tx_d, ty_d, dx, dy.min(63), 170);
+                set_px_l8(out, dx, dy, 255);
+            }
+            if drp_sl[db + 1] >= drp_sl[db + 2] {
+                let cx_r = drp_sl[db].clamp(12.0, 116.0);
+                let cy_r = drp_sl[db + 2];
+                push_ripple(rip_sl, &mut nr, max_ripples, cx_r, cy_r, 2.0, rng.uniform(22.0, 35.0), energy);
+                for pi in 0..n_pads {
+                    let pb = pi * 10;
+                    let ddx_r = pad_sl[pb] - cx_r;
+                    let ddy_r = (pad_sl[pb + 1] - cy_r) / Y_SQUASH;
+                    let dist_r = ddx_r.hypot(ddy_r);
+                    if dist_r < 30.0 {
+                        let (nx_r, ny_r) = if dist_r > 0.5 {
+                            (ddx_r / dist_r, ddy_r / dist_r)
+                        } else {
+                            (1.0, 0.0)
+                        };
+                        let imp_r = 0.60 * energy * (-dist_r / 15.0).exp();
+                        pad_sl[pb + 9] = (pad_sl[pb + 9] + nx_r * imp_r).clamp(-2.2, 2.2);
+                        pad_sl[pb + 8] = (pad_sl[pb + 8] + ny_r * imp_r * Y_SQUASH).clamp(-1.8, 1.8);
+                    }
+                }
+                let r_roll = rng.next_f64();
+                let quiet_s = if r_roll < 0.30 {
+                    rng.uniform(0.18, 0.48)
+                } else if r_roll < 0.75 {
+                    rng.uniform(1.1, 2.4)
+                } else {
+                    rng.uniform(2.8, 4.8)
+                };
+                let nxt_ty = rng.uniform(16.0, 53.0);
+                let nxt_tx = rng.uniform(20.0, 109.0);
+                let nxt_y0 = rng.uniform(-12.0, -2.0);
+                let nxt_vx = wind + rng.uniform(-0.06, 0.06);
+                let nxt_e = rng.uniform(0.65, 1.15);
+                drp_sl[db] = nxt_tx - (nxt_ty - nxt_y0) * nxt_vx;
+                drp_sl[db + 1] = nxt_y0;
+                drp_sl[db + 2] = nxt_ty;
+                drp_sl[db + 3] = quiet_s;
+                drp_sl[db + 4] = rng.uniform(8.8, 11.2);
+                drp_sl[db + 5] = nxt_vx;
+                drp_sl[db + 6] = nxt_e;
+            }
+        }
+    }
+
+    if !n_ripples.is_null() { *n_ripples = nr; }
+    if !n_pebbles.is_null() { *n_pebbles = np; }
+    if !n_dangers.is_null() { *n_dangers = nd; }
+}

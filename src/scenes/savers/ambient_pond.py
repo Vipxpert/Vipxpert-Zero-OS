@@ -34,8 +34,8 @@ class AmbientPondScene(ScenePlugin):
 
         # Comment (invariant): Never call draw_shaded_rect(0, 46, 127, 63, ...) here; in UI PWM mode (not is_fs_pwm), _flush_precompiled_pages skips Pages 6 & 7 (y=48..63) on ph0/ph1 and flushes lo_copy (solid 0) on ph2, permanently blacking out the bottom third of the pond!
         # Comment (invariant): Keep native 128x64 solid PWM gray columns strictly <= 180B (no supersampling blur, no noisy polygon outlines) so Display.show() stays 100% in dot-free 51.73Hz 3-phase PWM and never falls back to 20Hz stipple dithering.
-        pond_img = Image.new("L", (128, 64), 0)
-        pdraw = ImageDraw.Draw(pond_img)
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
         dt_sec = max(0.002, min(0.08, dt / 30.0))
 
         Y_SQUASH = 0.72
@@ -47,6 +47,111 @@ class AmbientPondScene(ScenePlugin):
             ]
         if not hasattr(self.app, "pond_pebbles"):
             self.app.pond_pebbles = []
+        if not hasattr(self.app, "pond_danger_zones"):
+            self.app.pond_danger_zones = []
+        if not hasattr(self.app, "pond_pads_subpx"):
+            self.app.pond_pads_subpx = [
+                [22.0, 15.0, 8.2, random.uniform(0.0, 2.0 * math.pi), random.choice((-1.0, 1.0)) * random.uniform(0.004, 0.009), 2.55, 0.4, False, 0.0, 0.0],
+                [96.0, 49.0, 9.0, random.uniform(0.0, 2.0 * math.pi), random.choice((-1.0, 1.0)) * random.uniform(0.004, 0.009), 2.15, 2.3, True, 0.0, 0.0],
+                [64.0, 24.0, 6.6, random.uniform(0.0, 2.0 * math.pi), random.choice((-1.0, 1.0)) * random.uniform(0.004, 0.009), 2.85, 4.1, False, 0.0, 0.0],
+            ]
+
+        rlib = get_rust_scenes_lib()
+        if rlib is not None:
+            out_l8 = getattr(self, "_rust_out_l8", None)
+            if out_l8 is None:
+                out_l8 = ctypes.create_string_buffer(8192)
+                self._rust_out_l8 = out_l8
+            wind_val = getattr(self.app, "pond_wind", 0.12)
+            for d in self.app.pond_drops:
+                if len(d) != 7 or not isinstance(d[0], (int, float)):
+                    d[:] = [float(random.randint(20, 108)), -6.0, float(random.randint(18, 52)), 0.0, 9.5, wind_val, 1.0]
+
+            koi_l = self.app.pond_koi_solid
+            n_k = len(koi_l)
+            k_arr = (ctypes.c_double * max(12, n_k * 12))()
+            for idx, k in enumerate(koi_l):
+                while len(k) < 12:
+                    k.append(0.0)
+                for j in range(12):
+                    k_arr[idx * 12 + j] = float(k[j])
+
+            rip_l = [rp if len(rp) >= 5 else [float(rp[0]), float(rp[1]), float(rp[2]), float(rp[3]), 1.0] for rp in self.app.pond_ripples if rp and isinstance(rp[0], (int, float))][-3:]
+            n_r = ctypes.c_size_t(len(rip_l))
+            r_arr = (ctypes.c_double * (3 * 5))()
+            for idx, rp in enumerate(rip_l):
+                for j in range(5):
+                    r_arr[idx * 5 + j] = float(rp[j])
+
+            pad_l = self.app.pond_pads_subpx
+            n_p = len(pad_l)
+            p_arr = (ctypes.c_double * max(10, n_p * 10))()
+            for idx, lf in enumerate(pad_l):
+                while len(lf) < 10:
+                    lf.append(0.0)
+                for j in range(10):
+                    p_arr[idx * 10 + j] = float(1.0 if (j == 7 and lf[j]) else (0.0 if j == 7 else lf[j]))
+
+            peb_l = [pb for pb in self.app.pond_pebbles if len(pb) == 5][-3:]
+            n_pb = ctypes.c_size_t(len(peb_l))
+            pb_arr = (ctypes.c_double * (3 * 5))()
+            for idx, pb in enumerate(peb_l):
+                for j in range(5):
+                    pb_arr[idx * 5 + j] = float(pb[j])
+
+            dng_l = self.app.pond_danger_zones[-4:]
+            n_dg = ctypes.c_size_t(len(dng_l))
+            dg_arr = (ctypes.c_double * (4 * 4))()
+            for idx, dz in enumerate(dng_l):
+                for j in range(4):
+                    dg_arr[idx * 4 + j] = float(dz[j])
+
+            drp_l = self.app.pond_drops
+            n_dr = len(drp_l)
+            dr_arr = (ctypes.c_double * max(7, n_dr * 7))()
+            for idx, d in enumerate(drp_l):
+                for j in range(7):
+                    dr_arr[idx * 7 + j] = float(d[j])
+
+            w_c = ctypes.c_double(float(wind_val))
+            wt_c = ctypes.c_double(float(getattr(self.app, "pond_wind_target", 0.12)))
+            wcd_c = ctypes.c_double(float(getattr(self.app, "pond_wind_cd", 0.0)))
+            r_spd = getattr(self.app, "pond_ripple_spd", 1.80) * 0.78 * dt
+
+            rlib.render_rain_pond_l8(
+                k_arr, n_k, 1 if getattr(self.app, "pond_show_koi", True) else 0,
+                r_arr, ctypes.byref(n_r), 3, float(r_spd),
+                p_arr, n_p, 1 if getattr(self.app, "pond_show_leaves", True) else 0,
+                pb_arr, ctypes.byref(n_pb), 3,
+                dg_arr, ctypes.byref(n_dg), 4,
+                dr_arr, n_dr, 1 if getattr(self.app, "pond_show_rain", True) else 0,
+                ctypes.byref(w_c), ctypes.byref(wt_c), ctypes.byref(wcd_c),
+                float(dt), float(dt_sec), ctypes.c_uint64(random.getrandbits(64)),
+                out_l8,
+            )
+
+            for idx in range(n_k):
+                for j in range(12):
+                    if j != 7:
+                        koi_l[idx][j] = k_arr[idx * 12 + j]
+            self.app.pond_ripples = [[r_arr[idx * 5 + j] for j in range(5)] for idx in range(n_r.value)]
+            for idx in range(n_p):
+                for j in range(10):
+                    if j != 7:
+                        pad_l[idx][j] = p_arr[idx * 10 + j]
+            self.app.pond_pebbles = [[pb_arr[idx * 5 + j] for j in range(5)] for idx in range(n_pb.value)]
+            self.app.pond_danger_zones = [[dg_arr[idx * 4 + j] for j in range(4)] for idx in range(n_dg.value)]
+            for idx in range(n_dr):
+                for j in range(7):
+                    drp_l[idx][j] = dr_arr[idx * 7 + j]
+            self.app.pond_wind = w_c.value
+            self.app.pond_wind_target = wt_c.value
+            self.app.pond_wind_cd = wcd_c.value
+            self.display.draw_gray_frame(0, 0, 128, 64, out_l8.raw)
+            return
+
+        pond_img = Image.new("L", (128, 64), 0)
+        pdraw = ImageDraw.Draw(pond_img)
 
         # Normalize any legacy 3D ripple entries back to clean [cx, cy, r, max_r, energy]
         clean_ripples = []

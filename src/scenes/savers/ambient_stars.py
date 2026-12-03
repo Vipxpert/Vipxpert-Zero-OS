@@ -21,10 +21,56 @@ class AmbientStarsScene(ScenePlugin):
 
     def draw(self):
         # Star Shower Frame Render (Projects 3D star coordinates and animates wall-clock meteor streaks)
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
         self.app._ensure_ambient_physics()
         self.display.has_active_marquee = True
         dt = self.app.get_scene_dt(self.SCENE_ID, ref_fps=30.0)
         cx, cy, spd = self.app.star_cx, self.app.star_cy, self.app.star_speed * dt
+        rlib = get_rust_scenes_lib()
+        if rlib is not None:
+            out_buf = getattr(self, "_rust_out_1bit", None)
+            if out_buf is None:
+                out_buf = ctypes.create_string_buffer(1024)
+                self._rust_out_1bit = out_buf
+            stars_l = self.app.stars_3d
+            n_st = len(stars_l)
+            st_arr = (ctypes.c_double * max(3, n_st * 3))()
+            for idx, st in enumerate(stars_l):
+                st_arr[idx * 3] = st[0]
+                st_arr[idx * 3 + 1] = st[1]
+                st_arr[idx * 3 + 2] = st[2]
+            met_l = self.app.meteors
+            n_met = ctypes.c_size_t(min(3, len(met_l)))
+            met_arr = (ctypes.c_double * (3 * 5))()
+            for idx in range(n_met.value):
+                m = met_l[idx]
+                for k in range(5):
+                    met_arr[idx * 5 + k] = m[k]
+            rlib.render_starfield_1bit(
+                st_arr,
+                n_st,
+                float(cx),
+                float(cy),
+                float(spd),
+                met_arr,
+                ctypes.byref(n_met),
+                3,
+                float(0.026 * dt),
+                float(dt),
+                ctypes.c_uint64(random.getrandbits(64)),
+                out_buf,
+            )
+            for idx in range(n_st):
+                stars_l[idx][0] = st_arr[idx * 3]
+                stars_l[idx][1] = st_arr[idx * 3 + 1]
+                stars_l[idx][2] = st_arr[idx * 3 + 2]
+            self.app.meteors = [
+                [met_arr[idx * 5 + k] for k in range(5)]
+                for idx in range(n_met.value)
+            ]
+            self.display.image.frombytes(out_buf.raw)
+            return
         for st in self.app.stars_3d:
             st[2] -= spd
             if st[2] <= 1.5:

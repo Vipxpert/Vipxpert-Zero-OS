@@ -19,13 +19,32 @@ class AmbientCube3dScene(ScenePlugin):
 
     def draw(self):
         # 3D Solid & Wireframe Render (Projects wall-clock rotated 3D mesh with outward Lambertian shading onto 1-bit canvas)
+        import ctypes
         import math
+        from src.scenes.savers import get_rust_scenes_lib
         self.display.has_active_marquee = True
         ph, _ = self.app.advance_scene_phase(self.SCENE_ID, ref_fps=30.0)
         if self.app.cube_auto:
             ax, ay = self.app.cube_pitch + ph * 0.04, self.app.cube_yaw + ph * 0.07
         else:
             ax, ay = self.app.cube_pitch, self.app.cube_yaw
+        rlib = get_rust_scenes_lib()
+        if rlib is not None:
+            out_buf = getattr(self, "_rust_out_1bit", None)
+            if out_buf is None:
+                out_buf = ctypes.create_string_buffer(1024)
+                self._rust_out_1bit = out_buf
+            use_shade = 1 if getattr(self.display, "dither_mode", "pwm") != "off" else 0
+            rlib.render_cube3d_1bit(
+                int(self.app.cube_mesh),
+                float(ax),
+                float(ay),
+                max(8.0, float(self.app.cube_scale)),
+                use_shade,
+                out_buf,
+            )
+            self.display.image.frombytes(out_buf.raw)
+            return
         if self.app.cube_mesh == 0:
             verts = [(-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1)]
             edges = [(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)]

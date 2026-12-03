@@ -21,10 +21,39 @@ class AmbientGrassScene(ScenePlugin):
 
     def draw(self):
         # Windy Grass Frame Render (Draws wall-clock harmonic swaying grass blades and blinking fireflies)
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
         self.app._ensure_ambient_physics()
         self.display.has_active_marquee = True
         ph, dt = self.app.advance_scene_phase(self.SCENE_ID, ref_fps=30.0)
         self.app.grass_wind += (self.app.grass_target_wind - self.app.grass_wind) * min(1.0, 0.15 * dt)
+        rlib = get_rust_scenes_lib()
+        if rlib is not None:
+            out_buf = getattr(self, "_rust_out_1bit", None)
+            if out_buf is None:
+                out_buf = ctypes.create_string_buffer(1024)
+                self._rust_out_1bit = out_buf
+            ff_list = self.app.fireflies
+            n_ff = len(ff_list)
+            ff_arr = (ctypes.c_double * max(3, n_ff * 3))()
+            for idx, ff in enumerate(ff_list):
+                ff_arr[idx * 3] = ff[0]
+                ff_arr[idx * 3 + 1] = ff[1]
+                ff_arr[idx * 3 + 2] = ff[2]
+            rlib.render_windy_grass_1bit(
+                float(ph),
+                float(self.app.grass_wind),
+                int(self.app.grass_height),
+                ff_arr,
+                n_ff,
+                float(dt),
+                out_buf,
+            )
+            for idx in range(n_ff):
+                ff_list[idx][0] = ff_arr[idx * 3]
+                ff_list[idx][1] = ff_arr[idx * 3 + 1]
+            self.display.image.frombytes(out_buf.raw)
+            return
         self.display.draw.line((0, 62, 127, 62), fill=1)
         self.display.draw.line((0, 63, 127, 63), fill=1)
         h_base = self.app.grass_height
