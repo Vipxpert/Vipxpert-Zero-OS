@@ -290,22 +290,23 @@ class DashboardApp(BaseApp):
             scroll_text = _uic.scroll_text
 
             if title_str and title_str != 'No Media':
-                icon = "►" if status_str == 'playing' else "||"
+                is_playing = (status_str == 'playing')
+                icon = "►" if is_playing else "||"
 
-                # Row 1: Title
-                display_title = scroll_text(title_str, max_chars=14)
+                # Comment (optimization): Animate title/artist marquees strictly while status=='playing' so paused/stopped tracks allow DashboardApp, OSKernel._main_loop, and Core-1 I2C0 to sleep at 0Hz static idle.
+                display_title = scroll_text(title_str, max_chars=14) if is_playing else title_str
                 full_body.append((f"{icon} ", display_title, ""))
 
                 # Row 2: Artist (Indented to group visually under the title)
                 if artist_str and artist_str not in ['None', '']:
-                    display_artist = scroll_text(artist_str, max_chars=14)
+                    display_artist = scroll_text(artist_str, max_chars=14) if is_playing else artist_str
                     full_body.append(("  ", display_artist, ""))
 
             bt_str = f"{int((bt_vol_raw / 127) * 100)}%" if bt_vol_raw is not None else "N/A"
 
-            # Comment (optimization): Fit standard 14-15 char Vol/IP strings statically inside the ~97px main column (123px - ~26px label) so idle Dashboard frames do not keep has_active_marquee=True and block VRR backoff.
+            # Comment (optimization): Fit standard 14-15 char Vol/IP strings statically inside the ~97px main column (123px - ~26px label) and cap overlong telemetry marquees (e.g. IPv6) to 3 laps so idle Dashboard frames do not keep has_active_marquee=True and block VRR backoff.
             vol_combined = f"Pi:{pi_str} BT:{bt_str}"
-            display_vol = scroll_text(vol_combined, max_chars=15)
+            display_vol = scroll_text(vol_combined, max_chars=15, max_scrolls=3, start_time=1.0)
 
             # Stage: Core Hardware Telemetry Rows (Battery % is pinned permanently at top-right of header via UIManager.draw_top_right_battery)
             full_body.append(("Vol: ", display_vol, ""))
@@ -314,15 +315,15 @@ class DashboardApp(BaseApp):
                 full_body.append(("RAM: ", f"{self.ram_usage}", ""))
 
             # Display IPv4, IPv6, and ZeroTier IP in separate scrollable rows
-            display_ip4 = scroll_text(self.ip4_address, max_chars=15)
+            display_ip4 = scroll_text(self.ip4_address, max_chars=15, max_scrolls=3, start_time=1.0)
             full_body.append(("IP4: ", display_ip4, ""))
 
             if getattr(self, 'ip6_address', None):
-                display_ip6 = scroll_text(self.ip6_address, max_chars=15)
+                display_ip6 = scroll_text(self.ip6_address, max_chars=15, max_scrolls=3, start_time=1.0)
                 full_body.append(("IP6: ", display_ip6, ""))
 
             if getattr(self, 'zt_ip_address', None):
-                display_zt = scroll_text(self.zt_ip_address, max_chars=15)
+                display_zt = scroll_text(self.zt_ip_address, max_chars=15, max_scrolls=3, start_time=1.0)
                 full_body.append(("ZT: ", display_zt, ""))
 
             if i2s_active:

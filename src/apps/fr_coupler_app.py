@@ -3,6 +3,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import signal
 import time
 from typing import Dict, List, Optional
@@ -14,6 +15,7 @@ _DSP_BIN = os.path.join(_REPO_ROOT, "bin", "fr_meas_dsp")
 _EXPORT_DIR = os.path.join(_REPO_ROOT, "fr_measurements")
 _LIB_FILE = os.path.join(_EXPORT_DIR, "library.json")
 _DEFAULT_MICS = ["Onboard I2S", "USB 3.5mm"]
+_FR_TICK_XS = tuple(4 + int(round((math.log10(f / 20.0) / 3.0) * 119.0)) for f in (100.0, 1000.0, 10000.0))
 
 
 def _load_fr_library() -> Dict:
@@ -82,8 +84,7 @@ class FRCouplerApp(BaseApp):
         self.measuring = False
 
     async def update(self):
-        self._draw_state()
-        self.display.show()
+        self.ui.request_render()
 
     def _idx_to_freq(self, idx: int) -> float:
         frac = max(0, min(119, idx)) / 119.0
@@ -224,7 +225,6 @@ class FRCouplerApp(BaseApp):
 
     async def _find_usb_capture_device(self) -> Optional[str]:
         """Discovers the first connected USB Audio ALSA capture device (e.g. plughw:2,0 for BGVP MX1)."""
-        import re
         p = await asyncio.create_subprocess_exec(
             "arecord", "-l", stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL
         )
@@ -362,7 +362,22 @@ class FRCouplerApp(BaseApp):
         self.ui.show_toast(f"Saved: {name[:14]}", duration=1.6)
 
     def _draw_state(self):
-        self.display.clear()
+        cache_key = (
+            self.measuring,
+            self.status_msg,
+            self.comp_mode,
+            self.smooth_oct,
+            self.channel,
+            self.gate_passed,
+            self.cursor_idx,
+            id(self.points),
+            len(self.points),
+        )
+        cached_im = getattr(self, "_cached_fr_img", None)
+        if cached_im is not None and getattr(self, "_cached_fr_key", None) == cache_key:
+            self.display.image.paste(cached_im, (0, 0))
+            return
+
         d = self.display.draw
         font = self.display.font_small
 
@@ -396,31 +411,26 @@ class FRCouplerApp(BaseApp):
             else:
                 y_span = math.ceil(peak_abs / 12.0) * 12.0
 
-            # 0 dB dashed centerline + 100Hz / 1kHz / 10kHz vertical tick marks
-            for x in range(gx0, gx0 + 120, 4):
-                d.point((x, gy_mid), fill=1)
-            for f_mark in (100.0, 1000.0, 10000.0):
-                fx = gx0 + int(round((math.log10(f_mark / 20.0) / 3.0) * 119.0))
+            # 0 dB dashed centerline + precomputed 100Hz / 1kHz / 10kHz vertical tick marks
+            d.point([(x, gy_mid) for x in range(gx0, gx0 + 120, 4)], fill=1)
+            for fx in _FR_TICK_XS:
                 d.line([(fx, gy0), (fx, gy0 + 2)], fill=1)
                 d.line([(fx, gy0 + gh - 2), (fx, gy0 + gh)], fill=1)
 
-            # Plot 120-point FR curve with auto-scaled Y span
-            prev = None
+            # Plot 120-point FR curve in a single polyline call
             half_h = (gh // 2) - 1
-            for i, db in enumerate(self.points[:120]):
-                clamped = max(-y_span, min(y_span, db))
-                py = gy_mid - int(round((clamped / y_span) * half_h))
-                px = gx0 + i
-                if prev is not None:
-                    d.line([prev, (px, py)], fill=1)
-                prev = (px, py)
+            pts_xy = [
+                (gx0 + i, gy_mid - int(round((max(-y_span, min(y_span, db)) / y_span) * half_h)))
+                for i, db in enumerate(self.points[:120])
+            ]
+            if len(pts_xy) >= 2:
+                d.line(pts_xy, fill=1)
 
             # Cursor crosshair
             cx = gx0 + self.cursor_idx
             c_db = self.points[min(self.cursor_idx, len(self.points) - 1)]
             cy = gy_mid - int(round((max(-y_span, min(y_span, c_db)) / y_span) * half_h))
-            for y in range(gy0, gy0 + gh, 3):
-                d.point((cx, y), fill=1)
+            d.point([(cx, y) for y in range(gy0, gy0 + gh, 3)], fill=1)
             d.rectangle([cx - 1, cy - 1, cx + 1, cy + 1], outline=1, fill=1)
 
             # Compact footer readout (y=54..63)
@@ -429,7 +439,11 @@ class FRCouplerApp(BaseApp):
             d.text((2, 54), f"{f_str} {c_db:+.1f}dB", font=font, fill=1)
             d.text((88, 54), f"+/-{int(y_span)}", font=font, fill=1)
 
-        self.display.show()
+        self._cached_fr_key = cache_key
+        try:
+            self._cached_fr_img = self.display.image.copy()
+        except Exception:
+            self._cached_fr_img = None
 
 
 class FRGraphLibraryApp(ListMenuApp):

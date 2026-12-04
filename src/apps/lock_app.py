@@ -2889,7 +2889,6 @@ finally:
         mw_now = int(round(v_now * c_now))
         paused = getattr(pm, "scope_paused", False) if pm else False
         st = getattr(pm, "scope_stats", {}) if pm else {}
-        hist = list(getattr(pm, "scope_history", [])) if pm else []
         if c_now < -15.0:
             hrs = (2000.0 * (pct / 100.0)) / abs(c_now)
             rt_str = f"{min(99, int(hrs)):02d}h{int((hrs % 1.0) * 60):02d}m"
@@ -2923,26 +2922,30 @@ finally:
             self.display.draw_text(2, 51, "[0]Tare Base  [1-3]Mode")
             return
 
-        import ctypes
-        from src.scenes.savers import get_rust_scenes_lib
+        raw_hist = getattr(pm, "scope_history", None) if pm else None
         rlib = get_rust_scenes_lib()
-        sampled = hist[::self.scope_stride][-60:] if len(hist) >= 2 else ()
         if rlib is not None and hasattr(rlib, "render_power_wave_1bit"):
             sbuf = getattr(self, "_rust_scope_1bit", None)
             if sbuf is None:
                 sbuf = ctypes.create_string_buffer(1024)
                 self._rust_scope_1bit = sbuf
                 self._rust_pwr_arr = (ctypes.c_double * 64)()
-            n_s = len(sampled)
+            n_h = len(raw_hist) if raw_hist is not None else 0
+            stride = max(1, int(self.scope_stride))
+            m_tot = ((n_h - 1) // stride) + 1 if n_h >= 2 else 0
+            n_s = min(60, m_tot)
             if n_s >= 2:
                 parr = self._rust_pwr_arr
-                for idx, pt in enumerate(sampled):
-                    parr[idx] = float(pt[1])
+                start_i = (m_tot - n_s) * stride
+                for idx in range(n_s):
+                    parr[idx] = float(raw_hist[start_i + idx * stride][1])
                 rlib.render_power_wave_1bit(parr, n_s, sbuf)
             else:
                 rlib.render_power_wave_1bit(None, 0, sbuf)
             self.display.image.frombytes(sbuf.raw)
         else:
+            hist = list(raw_hist) if raw_hist else []
+            sampled = hist[::self.scope_stride][-60:] if len(hist) >= 2 else ()
             self.display.draw.rectangle((0, 0, 127, 11), fill=1)
             gx1, gy1, gx2, gy2 = 2, 13, 125, 50
             self.display.draw.rectangle((gx1, gy1, gx2, gy2), outline=1, fill=0)
@@ -2966,8 +2969,6 @@ finally:
         self.display.draw_text(2, 51, f"{mw_now:+d}mW [{st_tag}] 1-3:Vw 0:Tr")
 
     def _draw_mic_ultrasonic(self):
-        import ctypes
-        from src.scenes.savers import get_rust_scenes_lib
         self._sync_scope_burst()
         self.display.has_active_marquee = True
         d = self.usonic_data
@@ -3034,8 +3035,6 @@ finally:
         self.display.draw_text(2, 51, f"[{het_tag}] 1:FFT 2:US 3:Het")
 
     def _draw_ir_scope(self):
-        import ctypes
-        from src.scenes.savers import get_rust_scenes_lib
         self._sync_scope_burst()
         rx_tag = " [RX!]" if self.ir_flashing else ""
         pulses = self.ir_pulses
@@ -3093,8 +3092,6 @@ finally:
             self.display.draw_text(2, 51, f"[{zm_ms}ms] 46:Pan 79:Zm 5:TX")
 
     def _draw_ble_radar(self):
-        import ctypes
-        from src.scenes.savers import get_rust_scenes_lib
         self._sync_scope_burst()
         self.display.has_active_marquee = True
         now = time.monotonic()
