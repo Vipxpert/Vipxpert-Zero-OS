@@ -560,6 +560,18 @@
     "diag_pwm.py": "f60c4107023ecead082bd23598440160f69e3330"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "src/hardware/usb_dac_mixer.py\tcart_launcher_icons": {
+   "path": "src/hardware/usb_dac_mixer.py",
+   "verdict": "CLEAN_IO",
+   "note": "Event-driven on-demand ALSA amixer discovery/volume helper with precompiled regexes",
+   "session": "cart_launcher_icons",
+   "script": "CDRP-1985",
+   "time": 1796379970.9569888,
+   "inventory": {
+    "src/hardware/usb_dac_mixer.py": "96dc60eef7e56e60e250968255f2aa92ef730dd1"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
