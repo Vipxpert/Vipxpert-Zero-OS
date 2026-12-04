@@ -279,12 +279,12 @@
   "src/apps/lock_app.py\tcart_launcher_icons": {
    "path": "src/apps/lock_app.py",
    "verdict": "RUST_DONE",
-   "note": "DSO, pitch_silk, spectrum, O(1) viz_diag deque, and zero-copy scope stride run in Rust",
+   "note": "DSO, pitch_silk, spectrum, O(1) viz_diag deque, zero-copy scope stride, and cached inverted header sprites",
    "session": "cart_launcher_icons",
-   "script": "GRP-1987",
-   "time": 1796380364.172892,
+   "script": "GR-1990",
+   "time": 1796381919.9497526,
    "inventory": {
-    "src/apps/lock_app.py": "ed1e8cd77f3c0725c438bdb6d6084681d20033e3"
+    "src/apps/lock_app.py": "ed2811b3bd6848606f8b34211672896c964f37be"
    },
    "campaign": "rust_hotpath_audit"
   },
@@ -576,12 +576,12 @@
   "src/apps/fr_coupler_app.py\tcart_launcher_icons": {
    "path": "src/apps/fr_coupler_app.py",
    "verdict": "RUST_DONE",
-   "note": "Farina sweep/FFT deconvolution runs in Rust fr_meas_dsp and 128x64 FR curve canvas is cached across unchanged frames",
+   "note": "Farina sweep/FFT deconvolution runs in Rust fr_meas_dsp with cached 128x64 FR canvas and cached text labels",
    "session": "cart_launcher_icons",
-   "script": "CR-1986",
-   "time": 1796380119.5314636,
+   "script": "GR-1990",
+   "time": 1796381919.9507601,
    "inventory": {
-    "src/apps/fr_coupler_app.py": "051af8e63d5be11d0b082bb6368b4d720daf3cbc"
+    "src/apps/fr_coupler_app.py": "62c1b8e3b0b297bb917c4b758bf756908d589e7d"
    },
    "campaign": "rust_hotpath_audit"
   }
