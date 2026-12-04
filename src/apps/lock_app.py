@@ -1,4 +1,5 @@
 # /vipxpert_minimal_os/src/apps/lock_app.py
+import ctypes
 import time
 import math
 import random
@@ -2219,6 +2220,42 @@ finally:
         pk_all = max(bins20) if show_live else 0.0
         if show_live or pk_all > 0.02:
             self.display.has_active_marquee = True
+
+        from src.scenes.savers import get_rust_scenes_lib
+        rs_lib = get_rust_scenes_lib()
+        if (
+            rs_lib is not None
+            and hasattr(rs_lib, "render_pitch_silk_1bit")
+            and getattr(self.display.image, "size", None) == (128, 64)
+            and getattr(self.display.image, "mode", None) == "1"
+        ):
+            ps_fb = getattr(self, "_rust_ps_fb", None)
+            if ps_fb is None:
+                ps_fb = ctypes.create_string_buffer(1024)
+                self._rust_ps_fb = ps_fb
+                self._rust_ps_bins = (ctypes.c_double * 20)()
+                self._rust_ps_rects = (ctypes.c_int32 * (68 * 5))()
+            b_arr = self._rust_ps_bins
+            for bi in range(20):
+                b_arr[bi] = float(bins20[bi])
+            f0_attr = "viz_f0_l" if phase_tag == "L" else ("viz_f0_r" if phase_tag == "R" else "viz_f0_m")
+            f0_hz = float(getattr(self, f0_attr, 0.0))
+            b_id = 1 if bar_style == "led" else (2 if bar_style == "hollow" else (3 if bar_style == "shaded" else 0))
+            ps_fb.raw = self.display.image.tobytes()
+            r_arr = self._rust_ps_rects
+            n_r = rs_lib.render_pitch_silk_1bit(
+                ps_fb, b_arr, f0_hz, float(ph), int(harmonics), 1 if show_live else 0,
+                int(x1), int(y_top), int(x2), int(y_bot), b_id, r_arr, 68,
+            )
+            self.display.image.frombytes(ps_fb.raw)
+            if b_id == 3 and n_r > 0 and hasattr(self.display, "draw_shaded_rect"):
+                for ri in range(int(n_r)):
+                    ro = ri * 5
+                    self.display.draw_shaded_rect(
+                        int(r_arr[ro]), int(r_arr[ro + 1]), int(r_arr[ro + 2]), int(r_arr[ro + 3]),
+                        shade=0.50, phase_id=int(r_arr[ro + 4]),
+                    )
+            return
 
         raw_vals = []
         scale = 1.0

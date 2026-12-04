@@ -1868,3 +1868,437 @@ pub unsafe extern "C" fn render_ble_radar_1bit(
         }
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn render_pitch_silk_1bit(
+    in_out_1bit_1024: *mut u8,
+    bins20: *const f64,
+    f0_hz: f64,
+    ph: f64,
+    harmonics: i32,
+    show_live: u8,
+    x1: i32,
+    y_top: i32,
+    x2: i32,
+    y_bot: i32,
+    bar_style_id: i32, // 0=solid, 1=led, 2=hollow, 3=shaded
+    out_rects_i32: *mut i32,
+    max_rects: usize,
+) -> usize {
+    if in_out_1bit_1024.is_null() {
+        return 0;
+    }
+    let fb = std::slice::from_raw_parts_mut(in_out_1bit_1024, 1024);
+    let mid_y = ((y_top + y_bot) as f64) * 0.5;
+    let half_h = (((y_bot - y_top) as f64) * 0.48).max(3.0);
+    let w_cols = (x2 - x1).max(12);
+    let mid_yi = mid_y.round() as i32;
+
+    let mut b = [0.0f64; 20];
+    if !bins20.is_null() {
+        let sl = std::slice::from_raw_parts(bins20, 20);
+        b.copy_from_slice(sl);
+    }
+    let mut pk_all = 0.0f64;
+    let mut pk_i = 0usize;
+    if show_live != 0 {
+        for (i, &v) in b.iter().enumerate() {
+            if v > pk_all {
+                pk_all = v;
+                pk_i = i;
+            }
+        }
+    }
+
+    let mut cyc_f0 = 0.0f64;
+    let mut max_cyc = 3.5f64;
+    let mut hi_e = 0.0f64;
+    let mut amp_env = 0.0f64;
+    let is_active = show_live != 0 && pk_all > 0.008;
+    if is_active {
+        let h_scale = ((harmonics as f64) / 12.0).clamp(0.75, 1.15);
+        max_cyc = (((w_cols as f64) / 5.2) * h_scale).clamp(3.5, 25.0);
+        let mut pk_2_20 = 0.0f64;
+        for &v in &b[2..20] {
+            if v > pk_2_20 {
+                pk_2_20 = v;
+            }
+        }
+        if f0_hz > 15.0 {
+            cyc_f0 = (f0_hz * 0.0367 * h_scale).clamp(0.30, max_cyc);
+        } else if b[0] > 0.10 && pk_2_20 < 0.05 {
+            cyc_f0 = 0.24;
+        } else {
+            cyc_f0 = 0.85 + (max_cyc - 0.85) * (((pk_i as f64) / 19.0).powf(1.35));
+        }
+        for &v in &b[13..20] {
+            if v > hi_e {
+                hi_e = v;
+            }
+        }
+        amp_env = (pk_all * 1.05).min(1.0);
+    }
+
+    let two_pi = 2.0 * std::f64::consts::PI;
+    let inv_w = 1.0 / (w_cols as f64);
+    let mut prev_hi: Option<i32> = None;
+    let mut prev_lo: Option<i32> = None;
+    let mut n_rects = 0usize;
+
+    for col_i in 0..=w_cols {
+        let rv = if !is_active {
+            0.0
+        } else {
+            let u = (col_i as f64) * inv_w;
+            let mut v = (two_pi * cyc_f0 * u - ph * 0.65).sin();
+            if hi_e > 0.15 && cyc_f0 < max_cyc * 0.65 {
+                v = v * 0.72 + 0.35 * hi_e * (two_pi * max_cyc * u + ph * 1.1).sin();
+            }
+            v * amp_env
+        };
+        let px = x1 + col_i;
+        let sig = rv.clamp(-1.0, 1.0);
+        let y_up = (mid_y - sig * half_h).clamp(y_top as f64, y_bot as f64).round() as i32;
+        let y_dn = (mid_y + sig * half_h * 0.62).clamp(y_top as f64, y_bot as f64).round() as i32;
+
+        if bar_style_id == 3 && (col_i & 1) == 0 {
+            let (ya, yb) = if y_up <= mid_yi { (y_up, mid_yi) } else { (mid_yi, y_up) };
+            if yb - ya >= 2 && !out_rects_i32.is_null() && n_rects < max_rects {
+                let ro = n_rects * 5;
+                *out_rects_i32.add(ro) = px;
+                *out_rects_i32.add(ro + 1) = ya;
+                *out_rects_i32.add(ro + 2) = x2.min(px + 1);
+                *out_rects_i32.add(ro + 3) = yb;
+                *out_rects_i32.add(ro + 4) = col_i;
+                n_rects += 1;
+            }
+        }
+
+        if bar_style_id == 1 {
+            if (col_i & 1) == 0 {
+                set_px_1bit(fb, px, y_up);
+            }
+        } else {
+            if let Some(p_hi) = prev_hi {
+                draw_line_1bit(fb, px - 1, p_hi, px, y_up);
+            } else {
+                set_px_1bit(fb, px, y_up);
+            }
+            if bar_style_id == 2 || bar_style_id == 3 {
+                if let Some(p_lo) = prev_lo {
+                    draw_line_1bit(fb, px - 1, p_lo, px, y_dn);
+                } else {
+                    set_px_1bit(fb, px, y_dn);
+                }
+            }
+        }
+        prev_hi = Some(y_up);
+        prev_lo = Some(y_dn);
+    }
+    n_rects
+}
+
+fn parse_ir_raw_bytes(raw: &[u8], out: &mut Vec<i32>) {
+    let n = raw.len();
+    let mut i = 0usize;
+    while i < n {
+        while i < n && raw[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= n {
+            break;
+        }
+        let s = i;
+        while i < n && !raw[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let tok = &raw[s..i];
+        if (tok.eq_ignore_ascii_case(b"pulse") || tok.eq_ignore_ascii_case(b"space")) && i < n {
+            let sign = if tok[0] == b'p' || tok[0] == b'P' { 1i32 } else { -1i32 };
+            while i < n && raw[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let ns = i;
+            while i < n && !raw[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            let ntok = &raw[ns..i];
+            if !ntok.is_empty() && ntok.iter().all(|c| c.is_ascii_digit()) {
+                if let Ok(st) = std::str::from_utf8(ntok) {
+                    if let Ok(v) = st.parse::<i32>() {
+                        out.push(sign * v);
+                    }
+                }
+            }
+        } else if tok.len() >= 2 && (tok[0] == b'+' || tok[0] == b'-') && tok[1..].iter().all(|c| c.is_ascii_digit()) {
+            let sign = if tok[0] == b'+' { 1i32 } else { -1i32 };
+            if let Ok(st) = std::str::from_utf8(&tok[1..]) {
+                if let Ok(v) = st.parse::<i32>() {
+                    out.push(sign * v);
+                }
+            }
+        }
+    }
+}
+
+fn clean_ir_slice(pulses: &[i32]) -> Vec<i32> {
+    let mut v: Vec<i32> = pulses.to_vec();
+    while !v.is_empty() {
+        if v[0] < 0 {
+            v.remove(0);
+        } else if v[0] < 280 {
+            v.remove(0);
+            if !v.is_empty() && v[0] < 0 {
+                v.remove(0);
+            }
+        } else {
+            break;
+        }
+    }
+    while !v.is_empty() {
+        let last = *v.last().unwrap();
+        if last < 0 {
+            v.pop();
+        } else if last < 280 {
+            v.pop();
+            if !v.is_empty() && *v.last().unwrap() < 0 {
+                v.pop();
+            }
+        } else {
+            break;
+        }
+    }
+    v
+}
+
+fn ir_slices_match(a: &[i32], b: &[i32], tol: f64, min_abs_us: i32) -> bool {
+    if a.is_empty() || a.len() != b.len() {
+        return false;
+    }
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        if (x >= 0) != (y >= 0) {
+            return false;
+        }
+        let vx = x.abs();
+        let vy = y.abs();
+        let allowed = (min_abs_us as f64).max((vx.max(vy) as f64) * tol);
+        if ((vx - vy).abs() as f64) > allowed {
+            return false;
+        }
+    }
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ir_parse_pulses(
+    raw_ptr: *const u8,
+    raw_len: usize,
+    out_i32: *mut i32,
+    max_out: usize,
+) -> usize {
+    if raw_ptr.is_null() || out_i32.is_null() || raw_len == 0 || max_out == 0 {
+        return 0;
+    }
+    let raw = std::slice::from_raw_parts(raw_ptr, raw_len);
+    let mut vec = Vec::with_capacity(128);
+    parse_ir_raw_bytes(raw, &mut vec);
+    let n = vec.len().min(max_out);
+    std::ptr::copy_nonoverlapping(vec.as_ptr(), out_i32, n);
+    n
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ir_decode_protocol(
+    pulses_ptr: *const i32,
+    n_pulses: usize,
+    out_ascii: *mut u8,
+    out_cap: usize,
+) -> usize {
+    if out_ascii.is_null() || out_cap == 0 {
+        return 0;
+    }
+    let write_str = |s: &str| -> usize {
+        let bytes = s.as_bytes();
+        let n = bytes.len().min(out_cap);
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_ascii, n);
+        n
+    };
+    if pulses_ptr.is_null() || n_pulses == 0 {
+        return write_str("WAITING...");
+    }
+    let pulses = std::slice::from_raw_parts(pulses_ptr, n_pulses);
+    let mut pairs: Vec<(i32, i32)> = Vec::with_capacity(n_pulses / 2 + 1);
+    let mut i = 0usize;
+    while i < n_pulses {
+        if pulses[i] > 0 {
+            let mk = pulses[i];
+            let sp = if i + 1 < n_pulses && pulses[i + 1] < 0 {
+                pulses[i + 1].abs()
+            } else {
+                25000
+            };
+            pairs.push((mk, sp));
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    if pairs.is_empty() {
+        return write_str("WAITING...");
+    }
+    let (h_mk, h_sp) = pairs[0];
+    if (7500..=10500).contains(&h_mk) && (1700..=2800).contains(&h_sp) && pairs.len() <= 3 {
+        return write_str("NEC REPEAT");
+    }
+    if (7500..=10500).contains(&h_mk) && (3600..=5400).contains(&h_sp) && pairs.len() >= 33 {
+        let mut bits = 0u32;
+        for idx in 1..33 {
+            if pairs[idx].1 > 1100 {
+                bits |= 1u32 << (idx - 1);
+            }
+        }
+        let addr = bits & 0xFFFF;
+        let cmd = (bits >> 16) & 0xFF;
+        return write_str(&format!("NEC {:04X}:{:02X}", addr, cmd));
+    }
+    if (3600..=5400).contains(&h_mk) && (3600..=5400).contains(&h_sp) && pairs.len() >= 33 {
+        let mut bits = 0u32;
+        for idx in 1..33 {
+            if pairs[idx].1 > 1100 {
+                bits |= 1u32 << (idx - 1);
+            }
+        }
+        let addr = bits & 0xFFFF;
+        let cmd = (bits >> 16) & 0xFF;
+        return write_str(&format!("SAM {:04X}:{:02X}", addr, cmd));
+    }
+    if (1900..=2900).contains(&h_mk) && (350..=950).contains(&h_sp) && pairs.len() >= 12 {
+        let nbits = 20usize.min(pairs.len() - 1);
+        let mut bits = 0u32;
+        for idx in 1..=nbits {
+            if pairs[idx].0 > 900 {
+                bits |= 1u32 << (idx - 1);
+            }
+        }
+        let cmd = bits & 0x7F;
+        let addr = bits >> 7;
+        return write_str(&format!("SIRC {:02X}:{:02X} ({}b)", addr, cmd, nbits));
+    }
+    if (2100..=3200).contains(&h_mk) && (600..=1250).contains(&h_sp) && pairs.len() >= 10 {
+        let mut sig = 0u32;
+        for (idx, &(mk, sp)) in pairs[1..pairs.len().min(17)].iter().enumerate() {
+            if mk > 650 || sp > 650 {
+                sig |= 1u32 << idx;
+            }
+        }
+        return write_str(&format!("RC6 0x{:04X} ({}p)", sig, pairs.len()));
+    }
+    if (600..=1950).contains(&h_mk)
+        && pairs.len() >= 6
+        && pairs[..6].iter().all(|&(m, _)| (450..=2200).contains(&m))
+    {
+        let mut sig = 0u32;
+        for (idx, &(mk, sp)) in pairs[..pairs.len().min(14)].iter().enumerate() {
+            if mk > 1300 || sp > 1300 {
+                sig |= 1u32 << idx;
+            }
+        }
+        return write_str(&format!("RC5 0x{:04X} ({}p)", sig, pairs.len()));
+    }
+    let tot_us: i64 = pairs.iter().map(|&(m, s)| (m as i64) + (s.min(10000) as i64)).sum();
+    write_str(&format!("RAW {}p ({:.1}ms)", pairs.len(), (tot_us as f64) / 1000.0))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ir_clean_and_normalize(
+    in_ptr: *const i32,
+    n_in: usize,
+    repeat_count: usize,
+    out_i32: *mut i32,
+    max_out: usize,
+) -> usize {
+    if in_ptr.is_null() || out_i32.is_null() || n_in == 0 || max_out == 0 {
+        return 0;
+    }
+    let raw = std::slice::from_raw_parts(in_ptr, n_in);
+    let cleaned = clean_ir_slice(raw);
+    if repeat_count == 0 {
+        let n = cleaned.len().min(max_out);
+        std::ptr::copy_nonoverlapping(cleaned.as_ptr(), out_i32, n);
+        return n;
+    }
+    let mut subframes: Vec<Vec<i32>> = Vec::new();
+    let mut gaps: Vec<i32> = Vec::new();
+    let mut cur: Vec<i32> = Vec::new();
+    for &t in &cleaned {
+        if t < 0 && (-t) >= 5500 {
+            if !cur.is_empty() {
+                subframes.push(clean_ir_slice(&cur));
+                gaps.push(-t);
+                cur.clear();
+            }
+        } else {
+            cur.push(t);
+        }
+    }
+    if !cur.is_empty() {
+        subframes.push(clean_ir_slice(&cur));
+    }
+    let valid_subs: Vec<&Vec<i32>> = subframes
+        .iter()
+        .filter(|sf| sf.iter().filter(|&&x| x > 0).count() >= 8)
+        .collect();
+    if valid_subs.len() < 2 {
+        let n = cleaned.len().min(max_out);
+        std::ptr::copy_nonoverlapping(cleaned.as_ptr(), out_i32, n);
+        return n;
+    }
+    let mut best_idx = 0usize;
+    let mut best_len = 0usize;
+    for (ci, &cand) in valid_subs.iter().enumerate() {
+        let cnt = valid_subs
+            .iter()
+            .filter(|&&sf| ir_slices_match(cand, sf, 0.25, 200))
+            .count();
+        if cnt > best_len {
+            best_len = cnt;
+            best_idx = ci;
+        }
+    }
+    if best_len < 2 {
+        let n = cleaned.len().min(max_out);
+        std::ptr::copy_nonoverlapping(cleaned.as_ptr(), out_i32, n);
+        return n;
+    }
+    let rep = valid_subs[best_idx];
+    gaps.sort_unstable();
+    let med_gap = if gaps.is_empty() { 8000 } else { gaps[gaps.len() / 2] };
+    let mut out_v: Vec<i32> = Vec::with_capacity(rep.len() * repeat_count + repeat_count);
+    for r_i in 0..repeat_count {
+        if r_i > 0 {
+            out_v.push(-med_gap);
+        }
+        out_v.extend_from_slice(rep);
+    }
+    let n = out_v.len().min(max_out);
+    std::ptr::copy_nonoverlapping(out_v.as_ptr(), out_i32, n);
+    n
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ir_tokens_fuzzy_match(
+    a_ptr: *const i32,
+    n_a: usize,
+    b_ptr: *const i32,
+    n_b: usize,
+    tolerance: f64,
+    min_abs_us: i32,
+) -> u8 {
+    if a_ptr.is_null() || b_ptr.is_null() || n_a == 0 || n_a != n_b {
+        return 0;
+    }
+    let a = std::slice::from_raw_parts(a_ptr, n_a);
+    let b = std::slice::from_raw_parts(b_ptr, n_b);
+    if ir_slices_match(a, b, tolerance, min_abs_us) { 1 } else { 0 }
+}

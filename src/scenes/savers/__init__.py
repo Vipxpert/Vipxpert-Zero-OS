@@ -101,6 +101,34 @@ def get_rust_scenes_lib():
                 ctypes.POINTER(ctypes.c_double), ctypes.c_size_t, ctypes.c_char_p,
             ]
             lib.render_ble_radar_1bit.restype = None
+
+        if hasattr(lib, "render_pitch_silk_1bit"):
+            lib.render_pitch_silk_1bit.argtypes = [
+                ctypes.c_char_p, ctypes.POINTER(ctypes.c_double),
+                ctypes.c_double, ctypes.c_double, ctypes.c_int32, ctypes.c_uint8,
+                ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                ctypes.c_int32, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t,
+            ]
+            lib.render_pitch_silk_1bit.restype = ctypes.c_size_t
+            lib.ir_parse_pulses.argtypes = [
+                ctypes.c_char_p, ctypes.c_size_t, ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t,
+            ]
+            lib.ir_parse_pulses.restype = ctypes.c_size_t
+            lib.ir_decode_protocol.argtypes = [
+                ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_char_p, ctypes.c_size_t,
+            ]
+            lib.ir_decode_protocol.restype = ctypes.c_size_t
+            lib.ir_clean_and_normalize.argtypes = [
+                ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t,
+            ]
+            lib.ir_clean_and_normalize.restype = ctypes.c_size_t
+            lib.ir_tokens_fuzzy_match.argtypes = [
+                ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t,
+                ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t,
+                ctypes.c_double, ctypes.c_int32,
+            ]
+            lib.ir_tokens_fuzzy_match.restype = ctypes.c_uint8
         _RUST_SCENES_LIB = lib
     except Exception:
         _RUST_SCENES_LIB = None

@@ -7,9 +7,28 @@ from src.ui.components import ListMenuApp, scroll_text
 
 ICON_W = 24
 ICON_H = 18
+_VECTOR_STAMP_CACHE: Dict[str, Image.Image] = {}
 
 
-def draw_dock_vector_icon(draw, cx: int, cy: int, kind: str):
+def _get_dock_vector_stamp(kind: str) -> Image.Image:
+    stamp = _VECTOR_STAMP_CACHE.get(kind)
+    if stamp is None:
+        from PIL import ImageDraw
+        stamp = Image.new("1", (24, 22), 0)
+        _draw_dock_vector_primitives(ImageDraw.Draw(stamp), 12, 11, kind)
+        _VECTOR_STAMP_CACHE[kind] = stamp
+    return stamp
+
+
+def draw_dock_vector_icon(draw, cx: int, cy: int, kind: str, dst_img: Optional[Image.Image] = None):
+    if dst_img is not None:
+        stamp = _get_dock_vector_stamp(kind)
+        dst_img.paste(1, (cx - 12, cy - 11), stamp)
+        return
+    _draw_dock_vector_primitives(draw, cx, cy, kind)
+
+
+def _draw_dock_vector_primitives(draw, cx: int, cy: int, kind: str):
     """Single-source crisp pixel-art vector icons for OS Apps, Cartridge Categories, and ROM platforms."""
     d = draw
     if kind == "gamepad":
@@ -403,7 +422,7 @@ class IconDockCarousel:
                 if has_gray:
                     gray_patches.append((cx - ICON_W // 2, cy - ICON_H // 2, ICON_W, ICON_H, bytes(icon_gray)))
                 else:
-                    draw_dock_vector_icon(d, cx, cy, entry.get("icon", "gear"))
+                    draw_dock_vector_icon(d, cx, cy, entry.get("icon", "gear"), dst_img=self.display.image)
             else:
                 x0, y0, x1, y1 = max(0, cx - 13), cy - 9, min(127, cx + 13), cy + 8
                 if x1 - x0 >= 6:
@@ -415,7 +434,7 @@ class IconDockCarousel:
                     if has_gray:
                         gray_patches.append((cx - 8, cy - 6, 16, 12, self._get_side_icon_bytes(idx, bytes(icon_gray))))
                     else:
-                        draw_dock_vector_icon(d, cx, cy, entry.get("icon", "gear"))
+                        draw_dock_vector_icon(d, cx, cy, entry.get("icon", "gear"), dst_img=self.display.image)
 
         # Comment (optimization): When grayscale icons are visible, composite side-card borders (gray=89 -> 1/3 PWM duty) and icon patches into a single 8192B fullscreen buffer without _pwm_rects so Display.draw_gray_frame() hits the zero-PIL Rust compile_gray_fullscreen fast path instead of 3-plane PIL copies every marquee frame, and cache the immutable 8192B bytes while the dock is stationary during title marquees.
         if gray_patches:

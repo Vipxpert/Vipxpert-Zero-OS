@@ -57,8 +57,32 @@ class IRTransceiver:
         return bool(self.tx_device and self.rx_device)
 
     @staticmethod
+    def _tokens_to_i32(tokens: list):
+        import ctypes
+        vals = []
+        for t in tokens:
+            if isinstance(t, int):
+                vals.append(t)
+            elif isinstance(t, str) and len(t) >= 2 and (t[0] == "+" or t[0] == "-") and t[1:].isdigit():
+                v = int(t[1:])
+                vals.append(v if t[0] == "+" else -v)
+        arr = (ctypes.c_int32 * max(1, len(vals)))(*vals)
+        return arr, len(vals)
+
+    @staticmethod
     def parse_pulses(raw_str: str):
         """Parses ir-ctl output lines (+9000 -4500 or pulse 9000 / space 4500) into signed microsecond ints (+mark, -space)."""
+        if not raw_str:
+            return []
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
+        rlib = get_rust_scenes_lib()
+        if rlib is not None and hasattr(rlib, "ir_parse_pulses"):
+            raw_b = raw_str.encode("utf-8", errors="ignore")
+            cap = max(64, len(raw_b) // 3)
+            out_arr = (ctypes.c_int32 * cap)()
+            n = int(rlib.ir_parse_pulses(raw_b, len(raw_b), out_arr, cap))
+            return [int(out_arr[i]) for i in range(n)]
         out = []
         toks = raw_str.replace("pulse ", "+").replace("space ", "-").split()
         for t in toks:
@@ -70,6 +94,18 @@ class IRTransceiver:
     @classmethod
     def decode_protocol(cls, pulses: list) -> str:
         """Automatically decodes NEC, Samsung, Sony SIRC, Philips RC5, or RC6 hex addresses from signed us timings."""
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
+        rlib = get_rust_scenes_lib()
+        if rlib is not None and hasattr(rlib, "ir_decode_protocol"):
+            out_buf = ctypes.create_string_buffer(64)
+            if not pulses:
+                n = int(rlib.ir_decode_protocol(None, 0, out_buf, 64))
+            else:
+                p_arr = (ctypes.c_int32 * len(pulses))(*[int(p) for p in pulses])
+                n = int(rlib.ir_decode_protocol(p_arr, len(pulses), out_buf, 64))
+            return out_buf.raw[:n].decode("ascii", errors="ignore")
+
         pairs = []
         i = 0
         while i < len(pulses):
@@ -84,33 +120,22 @@ class IRTransceiver:
             return "WAITING..."
 
         h_mk, h_sp = pairs[0]
-        # 1. NEC Repeat Frame (~9000us mark, ~2250us space)
         if 7500 <= h_mk <= 10500 and 1700 <= h_sp <= 2800 and len(pairs) <= 3:
             return "NEC REPEAT"
-
-        # 2. NEC / NEC-Ext (~9000us mark, ~4500us space, 32 bits)
         if 7500 <= h_mk <= 10500 and 3600 <= h_sp <= 5400 and len(pairs) >= 33:
             bits = 0
             for idx in range(1, 33):
                 _, sp = pairs[idx]
                 if sp > 1100:
                     bits |= (1 << (idx - 1))
-            addr = bits & 0xFFFF
-            cmd = (bits >> 16) & 0xFF
-            return f"NEC {addr:04X}:{cmd:02X}"
-
-        # 3. Samsung (~4500us mark, ~4500us space, 32 bits)
+            return f"NEC {bits & 0xFFFF:04X}:{(bits >> 16) & 0xFF:02X}"
         if 3600 <= h_mk <= 5400 and 3600 <= h_sp <= 5400 and len(pairs) >= 33:
             bits = 0
             for idx in range(1, 33):
                 _, sp = pairs[idx]
                 if sp > 1100:
                     bits |= (1 << (idx - 1))
-            addr = bits & 0xFFFF
-            cmd = (bits >> 16) & 0xFF
-            return f"SAM {addr:04X}:{cmd:02X}"
-
-        # 4. Sony SIRC (~2400us mark, ~600us space, 12/15/20 pulse-width bits)
+            return f"SAM {bits & 0xFFFF:04X}:{(bits >> 16) & 0xFF:02X}"
         if 1900 <= h_mk <= 2900 and 350 <= h_sp <= 950 and len(pairs) >= 12:
             nbits = min(20, len(pairs) - 1)
             bits = 0
@@ -118,34 +143,37 @@ class IRTransceiver:
                 mk, _ = pairs[idx]
                 if mk > 900:
                     bits |= (1 << (idx - 1))
-            cmd = bits & 0x7F
-            addr = bits >> 7
-            return f"SIRC {addr:02X}:{cmd:02X} ({nbits}b)"
-
-        # 5. Philips RC6 (~2666us leader mark, ~889us space)
+            return f"SIRC {bits >> 7:02X}:{bits & 0x7F:02X} ({nbits}b)"
         if 2100 <= h_mk <= 3200 and 600 <= h_sp <= 1250 and len(pairs) >= 10:
             sig = 0
             for idx, (mk, sp) in enumerate(pairs[1:17]):
                 if mk > 650 or sp > 650:
                     sig |= (1 << idx)
             return f"RC6 0x{sig:04X} ({len(pairs)}p)"
-
-        # 6. Philips RC5 (Manchester ~889us / ~1778us marks & spaces)
         if 600 <= h_mk <= 1950 and len(pairs) >= 6 and all(450 <= m <= 2200 for m, _ in pairs[:6]):
             sig = 0
             for idx, (mk, sp) in enumerate(pairs[:14]):
                 if mk > 1300 or sp > 1300:
                     sig |= (1 << idx)
             return f"RC5 0x{sig:04X} ({len(pairs)}p)"
-
         tot_us = sum(m + min(s, 10000) for m, s in pairs)
         return f"RAW {len(pairs)}p ({tot_us/1000.0:.1f}ms)"
-        
+
     @staticmethod
     def _clean_burst(tokens: list) -> list:
         """Strips leading/trailing spaces and <280us EMI glitches so raw LIRC bursts start and end cleanly on real +pulses."""
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
+        rlib = get_rust_scenes_lib()
+        if rlib is not None and hasattr(rlib, "ir_clean_and_normalize"):
+            in_arr, n_in = IRTransceiver._tokens_to_i32(tokens)
+            if n_in == 0:
+                return []
+            out_arr = (ctypes.c_int32 * n_in)()
+            n_out = int(rlib.ir_clean_and_normalize(in_arr, n_in, 0, out_arr, n_in))
+            return [f"+{out_arr[i]}" if out_arr[i] >= 0 else f"{out_arr[i]}" for i in range(n_out)]
+
         out = [t for t in tokens if (t.startswith("+") or t.startswith("-")) and t[1:].isdigit()]
-        # Trim leading spaces or short ambient EMI pulses (<280us)
         while out:
             if out[0].startswith("-"):
                 out.pop(0)
@@ -155,7 +183,6 @@ class IRTransceiver:
                     out.pop(0)
             else:
                 break
-        # Trim trailing spaces or short ambient EMI pulses (<280us)
         while out:
             if out[-1].startswith("-"):
                 out.pop()
@@ -170,6 +197,14 @@ class IRTransceiver:
     def _tokens_match(self, tokens1: list, tokens2: list, tolerance: float = 0.25, min_abs_us: int = 200) -> bool:
         if not tokens1 or len(tokens1) != len(tokens2):
             return False
+        from src.scenes.savers import get_rust_scenes_lib
+        rlib = get_rust_scenes_lib()
+        if rlib is not None and hasattr(rlib, "ir_tokens_fuzzy_match"):
+            a1, n1 = self._tokens_to_i32(tokens1)
+            a2, n2 = self._tokens_to_i32(tokens2)
+            if n1 != len(tokens1) or n2 != len(tokens2):
+                return False
+            return bool(rlib.ir_tokens_fuzzy_match(a1, n1, a2, n2, float(tolerance), int(min_abs_us)))
         for t1, t2 in zip(tokens1, tokens2):
             if t1[0] != t2[0]:
                 return False
@@ -187,6 +222,18 @@ class IRTransceiver:
     def _normalize_repeating_burst(self, burst: list, repeat_count: int = 3) -> list:
         """Detects short-gap (<20ms, >=5.5ms) repeating sub-frames (e.g. 12-bit fan remotes) and canonicalizes them to a fixed repeat count."""
         # Comment (invariant): Remotes with 5.5ms-19ms inter-frame gaps emit 4-9 repeats per tap (variable token count); normalizing >=2 matching sub-frames makes captures deterministic while preserving non-repeating 2-part A/C frames.
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
+        rlib = get_rust_scenes_lib()
+        if rlib is not None and hasattr(rlib, "ir_clean_and_normalize"):
+            in_arr, n_in = self._tokens_to_i32(burst)
+            if n_in == 0:
+                return burst
+            cap = max(n_in + 16, n_in * max(1, repeat_count))
+            out_arr = (ctypes.c_int32 * cap)()
+            n_out = int(rlib.ir_clean_and_normalize(in_arr, n_in, max(1, int(repeat_count)), out_arr, cap))
+            return [f"+{out_arr[i]}" if out_arr[i] >= 0 else f"{out_arr[i]}" for i in range(n_out)]
+
         subframes = []
         gaps = []
         cur = []
