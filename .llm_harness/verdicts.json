@@ -203,6 +203,54 @@
     "src/apps/audio_settings_app.py": "b15cd81ea6601c9fdea77ac28b2c16f3398c38fe"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "src/core/os_kernel.py\tcart_launcher_icons": {
+   "path": "src/core/os_kernel.py",
+   "verdict": "CLEAN_IO",
+   "note": "Event-driven asyncio.Event compositor sleep (0Hz static) + V-Sync lock on shm[20:24]",
+   "session": "cart_launcher_icons",
+   "script": "VP-1856",
+   "time": 1796356772.0409913,
+   "inventory": {
+    "src/core/os_kernel.py": "a461168da23d3c74a194105721916da35885f2e1"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/core/sound_manager.py\tcart_launcher_icons": {
+   "path": "src/core/sound_manager.py",
+   "verdict": "CLEAN_IO",
+   "note": "Synthesizes default WAVs once on boot and fires non-blocking pw-play on Cores 0,2",
+   "session": "cart_launcher_icons",
+   "script": "VP-1856",
+   "time": 1796356772.0419643,
+   "inventory": {
+    "src/core/sound_manager.py": "c721b7630412b28bdf9e057e20c8412607c829d4"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/ui/scene_manager.py\tcart_launcher_icons": {
+   "path": "src/ui/scene_manager.py",
+   "verdict": "CLEAN_IO",
+   "note": "One-time plugin discovery with singleton instance caching per app",
+   "session": "cart_launcher_icons",
+   "script": "VP-1856",
+   "time": 1796356772.0424786,
+   "inventory": {
+    "src/ui/scene_manager.py": "91bb5fac6fa4dfaefb7f3977a3450b4e2072b8d2"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/ui/components.py\tcart_launcher_icons": {
+   "path": "src/ui/components.py",
+   "verdict": "CLEAN_IO",
+   "note": "Formats only visible viewport rows (4-5 items) during smooth scrolling",
+   "session": "cart_launcher_icons",
+   "script": "VP-1856",
+   "time": 1796356772.043125,
+   "inventory": {
+    "src/ui/components.py": "a73527a77e0077edfa40a9c70df3643e7bfa7715"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
