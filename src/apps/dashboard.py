@@ -35,7 +35,8 @@ class DashboardApp(BaseApp):
             self.ui.request_render()
 
     async def on_stop(self):
-        pass
+        self._hold_scroll_dir = 0
+        self._key_down_dir = 0
 
     async def handle_key(self, action: str, key: str):
         # Filter for universal continuous actions only
@@ -46,13 +47,31 @@ class DashboardApp(BaseApp):
             elif key == '8':
                 await self.ui.adjust_pi_volume(-1)
                 return
-            elif key == 'B': # Scroll Down continuously
-                self.scroll_offset = getattr(self, 'scroll_offset', 0) + 1
-                await self.update()
-                return
-            elif key == 'A': # Scroll Up continuously
-                self.scroll_offset = max(0, getattr(self, 'scroll_offset', 0) - 1)
-                await self.update()
+            elif key in ('A', 'B'):
+                import time as _tm
+                cached_fb = getattr(self, '_cached_full_body', None)
+                cap = self.layout.get_body_capacity() if hasattr(self, 'layout') else 4
+                max_sc = max(0, len(cached_fb) - cap) if cached_fb is not None else 99
+                self._hold_scroll_key = key
+                self._hold_scroll_last_t = _tm.monotonic()
+                now_k = _tm.monotonic()
+                new_dir = 1 if key == 'B' else -1
+                self._hold_scroll_key = key
+                self._hold_scroll_last_t = now_k
+                if action == 'DOWN':
+                    self._hold_scroll_dir = 0
+                    self._key_down_dir = new_dir
+                    self._key_down_t0 = now_k
+                    if key == 'B':
+                        self.scroll_offset = min(max_sc, getattr(self, 'scroll_offset', 0) + 1)
+                    else:
+                        self.scroll_offset = max(0, getattr(self, 'scroll_offset', 0) - 1)
+                else:
+                    # Comment (decision): Engage continuous deterministic 3px/frame scroll on REPEAT instead of discrete +12px target impulses so held A/B glides smoothly without lurch-and-brake sawtooth steps (bug_dash_hold_scroll).
+                    self._key_down_dir = 0
+                    self._hold_scroll_dir = new_dir
+                    self.display.has_active_marquee = True
+                self.ui.request_render()
                 return
             elif key == '9':
                 await self.ui.bt_daemon.adjust_bt_volume(4)
@@ -60,6 +79,20 @@ class DashboardApp(BaseApp):
             elif key == '7':
                 await self.ui.bt_daemon.adjust_bt_volume(-4)
                 return
+
+        if action == 'UP' and key in ('A', 'B'):
+            was_holding = (getattr(self, '_hold_scroll_dir', 0) != 0)
+            self._hold_scroll_dir = 0
+            self._key_down_dir = 0
+            if was_holding:
+                cached_fb = getattr(self, '_cached_full_body', None)
+                cap = self.layout.get_body_capacity() if hasattr(self, 'layout') else 4
+                max_sc = max(0, len(cached_fb) - cap) if cached_fb is not None else 99
+                font_h = getattr(getattr(self, 'layout', None), 'font_h', 12)
+                cur_px = float(getattr(self, '_anim_scroll_px', getattr(self, 'scroll_offset', 0) * font_h))
+                self.scroll_offset = max(0, min(max_sc, int(round(cur_px / float(font_h)))))
+                self.ui.request_render()
+            return
 
         if action != 'CLICK':
             return
@@ -191,6 +224,9 @@ class DashboardApp(BaseApp):
 
     def _build_layout(self):
         """Compiles dashboard rows and time-driven marquee slices on every compositor frame."""
+        import time as _tm
+        import src.ui.components as _uic
+        now_t = _tm.monotonic()
         if getattr(self, 'ip4_address', None) is None:
             self.ip4_address = "Loading..."
             self.cpu_temp = "--.-°C"
@@ -200,98 +236,124 @@ class DashboardApp(BaseApp):
 
         self.layout.header_text = "VipXpert OS"
         self.layout.header_right_cb = self.ui.draw_top_right_battery
-        full_body = []
-        from src.ui.components import scroll_text
 
-        # Helper to safely unpack dbus_next.signature.Variant objects
-        raw_title = media.get('title', 'No Media')
-        title_str = str(raw_title.value if hasattr(raw_title, 'value') else raw_title)
-        
-        raw_artist = media.get('artist', '')
-        artist_val = raw_artist.value if hasattr(raw_artist, 'value') else raw_artist
-        artist_str = ", ".join(str(a) for a in artist_val) if isinstance(artist_val, list) else str(artist_val)
-        
-        raw_status = media.get('status', 'stopped')
-        status_str = str(raw_status.value if hasattr(raw_status, 'value') else raw_status)
-        
-        if title_str and title_str != 'No Media':
-            icon = "►" if status_str == 'playing' else "||"
-            
-            # Row 1: Title
-            display_title = scroll_text(title_str, max_chars=14)
-            full_body.append((f"{icon} ", display_title, ""))
-            
-            # Row 2: Artist (Indented to group visually under the title)
-            if artist_str and artist_str not in ['None', '']:
-                display_artist = scroll_text(artist_str, max_chars=14)
-                full_body.append(("  ", display_artist, ""))
-                
-        # Fetch volume silently once on boot if not yet populated
-        if getattr(self.ui, 'pi_volume_str', None) is None and not getattr(self, '_vol_init_sent', False):
-            self._vol_init_sent = True
-            asyncio.create_task(self.ui.adjust_pi_volume(0))
-
-        from src.ui.components import scroll_text
-        
-        bt_vol_raw = self.ui.bt_daemon.media_state.get('bt_volume')
-        bt_str = f"{int((bt_vol_raw / 127) * 100)}%" if bt_vol_raw is not None else "N/A"
-        pi_str = getattr(self.ui, 'pi_volume_str', 'N/A')
-        
-        # Comment (optimization): Fit standard 14-15 char Vol/IP strings statically inside the ~97px main column (123px - ~26px label) so idle Dashboard frames do not keep has_active_marquee=True and block VRR backoff.
-        vol_combined = f"Pi:{pi_str} BT:{bt_str}"
-        display_vol = scroll_text(vol_combined, max_chars=15)
-        
-        # Safely extract the active codec
-        raw_codec = self.ui.bt_daemon.media_state.get('codec', 'N/A')
-        codec_str = str(raw_codec.value if hasattr(raw_codec, 'value') else raw_codec)
-
-        # Stage: Core Hardware Telemetry Rows (Battery % is pinned permanently at top-right of header via UIManager.draw_top_right_battery)
-        full_body.append(("Vol: ", display_vol, ""))
-        full_body.append(("CPU: ", f"{self.cpu_temp}", ""))
-        if getattr(self, 'ram_usage', 'N/A') != 'N/A':
-            full_body.append(("RAM: ", f"{self.ram_usage}", ""))
-        
-        # Display IPv4, IPv6, and ZeroTier IP in separate scrollable rows
-        display_ip4 = scroll_text(self.ip4_address, max_chars=15)
-        full_body.append(("IP4: ", display_ip4, ""))
-        
-        if getattr(self, 'ip6_address', None):
-            display_ip6 = scroll_text(self.ip6_address, max_chars=15)
-            full_body.append(("IP6: ", display_ip6, ""))
-
-        if getattr(self, 'zt_ip_address', None):
-            display_zt = scroll_text(self.zt_ip_address, max_chars=15)
-            full_body.append(("ZT: ", display_zt, ""))
-            
-        import time as _tm
-        now_t = _tm.monotonic()
         if now_t - getattr(self, "_dash_cfg_ts", 0.0) > 1.0:
             self._dash_cfg_ts = now_t
             self._dash_active_dac = self.ui.db.get_setting("active_dac", "usb")
             self._dash_smooth_on = (self.ui.db.get_setting("ui_smooth_scroll", "1") != "0")
 
-        if self.ui._is_i2s_effectively_active():
-            if getattr(self.ui, 'i2s_manually_killed', False):
-                dac_label = "I2S (Killed)"
-            elif getattr(self, "_dash_active_dac", "usb") == "usb":
-                dac_label = "PCM5122 (Auto)"
-            else:
-                dac_label = "PCM5122 I2S"
-            full_body.append(("DAC: ", dac_label, ""))
-        elif self.ui.active_hardware_dac:
-            full_body.append(("DAC: ", f"{self.ui.active_hardware_dac[:14]}", ""))
+        # Fetch volume silently once on boot if not yet populated
+        if getattr(self.ui, 'pi_volume_str', None) is None and not getattr(self, '_vol_init_sent', False):
+            self._vol_init_sent = True
+            asyncio.create_task(self.ui.adjust_pi_volume(0))
+
+        # Helper to safely unpack dbus_next.signature.Variant objects
+        raw_title = media.get('title', 'No Media')
+        title_str = str(raw_title.value if hasattr(raw_title, 'value') else raw_title)
+
+        raw_artist = media.get('artist', '')
+        artist_val = raw_artist.value if hasattr(raw_artist, 'value') else raw_artist
+        artist_str = ", ".join(str(a) for a in artist_val) if isinstance(artist_val, list) else str(artist_val)
+
+        raw_status = media.get('status', 'stopped')
+        status_str = str(raw_status.value if hasattr(raw_status, 'value') else raw_status)
+
+        bt_vol_raw = self.ui.bt_daemon.media_state.get('bt_volume')
+        pi_str = getattr(self.ui, 'pi_volume_str', 'N/A')
+        raw_codec = self.ui.bt_daemon.media_state.get('codec', 'N/A')
+        codec_str = str(raw_codec.value if hasattr(raw_codec, 'value') else raw_codec)
+        i2s_active = self.ui._is_i2s_effectively_active()
+        i2s_killed = getattr(self.ui, 'i2s_manually_killed', False)
+        active_dac_cfg = getattr(self, "_dash_active_dac", "usb")
+        active_hw_dac = getattr(self.ui, 'active_hardware_dac', None)
+        mq_spd = round(float(getattr(_uic, "DEFAULT_MARQUEE_SPEED", 3.0)), 2)
+
+        # Comment (optimization): Reuse prebuilt full_body row tuples across 51.73Hz marquee steps when telemetry and media metadata are unchanged so dual-marquee ticks avoid rebuilding all 8-10 layout rows every 19.33ms.
+        body_key = (
+            title_str,
+            artist_str,
+            status_str,
+            pi_str,
+            bt_vol_raw,
+            self.cpu_temp,
+            getattr(self, 'ram_usage', 'N/A'),
+            self.ip4_address,
+            getattr(self, 'ip6_address', None),
+            getattr(self, 'zt_ip_address', None),
+            codec_str,
+            i2s_active,
+            i2s_killed,
+            active_dac_cfg,
+            active_hw_dac,
+            mq_spd,
+        )
+        cached_body = getattr(self, "_cached_full_body", None) if getattr(self, "_cached_body_key", None) == body_key else None
+        if cached_body is not None:
+            full_body = cached_body
         else:
-            full_body.append(("DAC: ", "PCM5122 I2S", ""))
-            
-        full_body.append(("Codec: ", codec_str, ""))
-            
+            full_body = []
+            scroll_text = _uic.scroll_text
+
+            if title_str and title_str != 'No Media':
+                icon = "►" if status_str == 'playing' else "||"
+
+                # Row 1: Title
+                display_title = scroll_text(title_str, max_chars=14)
+                full_body.append((f"{icon} ", display_title, ""))
+
+                # Row 2: Artist (Indented to group visually under the title)
+                if artist_str and artist_str not in ['None', '']:
+                    display_artist = scroll_text(artist_str, max_chars=14)
+                    full_body.append(("  ", display_artist, ""))
+
+            bt_str = f"{int((bt_vol_raw / 127) * 100)}%" if bt_vol_raw is not None else "N/A"
+
+            # Comment (optimization): Fit standard 14-15 char Vol/IP strings statically inside the ~97px main column (123px - ~26px label) so idle Dashboard frames do not keep has_active_marquee=True and block VRR backoff.
+            vol_combined = f"Pi:{pi_str} BT:{bt_str}"
+            display_vol = scroll_text(vol_combined, max_chars=15)
+
+            # Stage: Core Hardware Telemetry Rows (Battery % is pinned permanently at top-right of header via UIManager.draw_top_right_battery)
+            full_body.append(("Vol: ", display_vol, ""))
+            full_body.append(("CPU: ", f"{self.cpu_temp}", ""))
+            if getattr(self, 'ram_usage', 'N/A') != 'N/A':
+                full_body.append(("RAM: ", f"{self.ram_usage}", ""))
+
+            # Display IPv4, IPv6, and ZeroTier IP in separate scrollable rows
+            display_ip4 = scroll_text(self.ip4_address, max_chars=15)
+            full_body.append(("IP4: ", display_ip4, ""))
+
+            if getattr(self, 'ip6_address', None):
+                display_ip6 = scroll_text(self.ip6_address, max_chars=15)
+                full_body.append(("IP6: ", display_ip6, ""))
+
+            if getattr(self, 'zt_ip_address', None):
+                display_zt = scroll_text(self.zt_ip_address, max_chars=15)
+                full_body.append(("ZT: ", display_zt, ""))
+
+            if i2s_active:
+                if i2s_killed:
+                    dac_label = "I2S (Killed)"
+                elif active_dac_cfg == "usb":
+                    dac_label = "PCM5122 (Auto)"
+                else:
+                    dac_label = "PCM5122 I2S"
+                full_body.append(("DAC: ", dac_label, ""))
+            elif active_hw_dac:
+                full_body.append(("DAC: ", f"{active_hw_dac[:14]}", ""))
+            else:
+                full_body.append(("DAC: ", "PCM5122 I2S", ""))
+
+            full_body.append(("Codec: ", codec_str, ""))
+            self._cached_body_key = body_key
+            self._cached_full_body = full_body
+
         # --- UNIFIED VIEWPORT SLICING ---
         capacity = self.layout.get_body_capacity()
         max_scroll = max(0, len(full_body) - capacity)
-        
+
         # Auto-correct bounds (e.g. if Bluetooth disconnects and the list suddenly shrinks)
         self.scroll_offset = min(self.scroll_offset, max_scroll)
-        
+
         # Dynamically update the footer to indicate scrollability
         if max_scroll > 0:
             self.layout.footer_text = "[*] Lock   [A/B] v"
@@ -299,35 +361,67 @@ class DashboardApp(BaseApp):
             self.layout.footer_text = "[*] Lock   [C] Apps"
 
         font_h = self.layout.font_h
-        target_px = float(self.scroll_offset * font_h)
+        max_px = float(max_scroll * font_h)
         dt = max(0.004, min(0.08, now_t - getattr(self, "_last_scroll_t", now_t - 0.016)))
         self._last_scroll_t = now_t
-        if now_t - getattr(self, "_dash_smooth_ts", 0.0) > 1.0:
-            self._dash_smooth_ts = now_t
+        kd_dir = int(getattr(self, "_key_down_dir", 0))
+        if kd_dir != 0 and (now_t - getattr(self, "_key_down_t0", now_t)) >= 0.13:
+            self._key_down_dir = 0
+            self._hold_scroll_dir = kd_dir
+            self._hold_scroll_last_t = now_t
+
+        hold_dir = int(getattr(self, "_hold_scroll_dir", 0))
+        if hold_dir != 0 and (now_t - getattr(self, "_hold_scroll_last_t", 0.0)) > 0.18:
+            hold_dir = 0
+            self._hold_scroll_dir = 0
+            cur_tmp = max(0.0, min(max_px, float(getattr(self, "_anim_scroll_px", self.scroll_offset * font_h))))
+            self.scroll_offset = max(0, min(max_scroll, int(round(cur_tmp / float(font_h)))))
+
+        if hasattr(self.ui, "is_smooth_ui"):
+            smooth_on = self.ui.is_smooth_ui()
+        else:
             is_min = self.ui.is_minimal_ui() if hasattr(self.ui, "is_minimal_ui") else False
             db_obj = getattr(self.ui, "db", None)
-            self._dash_smooth_on = (not is_min) and ((db_obj.get_setting("ui_smooth_scroll", "1") != "0") if db_obj else True)
-        smooth_on = getattr(self, "_dash_smooth_on", True)
-        cur_px = float(getattr(self, "_anim_scroll_px", target_px))
-        cur_px = max(0.0, min(float(max_scroll * font_h), cur_px))
-        if smooth_on and abs(target_px - cur_px) > 0.35:
-            cur_px += (target_px - cur_px) * (1.0 - (2.718281828 ** (-24.0 * dt)))
-            if abs(target_px - cur_px) <= 0.35:
-                cur_px = target_px
-            else:
+            smooth_on = (not is_min) and ((db_obj.get_setting("ui_smooth_scroll", "1") != "0") if db_obj else True)
+
+        if hold_dir != 0 and smooth_on:
+            # Comment (invariant): Advance by a deterministic 3px integer step per latched physical frame (~240 px/s = 20 rows/s on the 80Hz SHM-latched bus) instead of round(vel*dt) so every physical frame shifts by an exact constant 3px with zero quantization jitter.
+            cur_px = float(getattr(self, "_anim_scroll_px", self.scroll_offset * font_h))
+            cur_px = max(0.0, min(max_px, float(int(round(cur_px)) + hold_dir * 3)))
+            self.scroll_offset = max(0, min(max_scroll, int(round(cur_px / float(font_h)))))
+            self._anim_scroll_px = cur_px
+            if (hold_dir > 0 and cur_px < max_px - 0.01) or (hold_dir < 0 and cur_px > 0.01):
                 self.display.has_active_marquee = True
-        else:
-            cur_px = target_px
-        self._anim_scroll_px = cur_px
-        if abs(cur_px - target_px) > 0.01:
             self.layout.full_scroll_lines = full_body
             self.layout.scroll_px = cur_px
             self.layout.scrollbar = (len(full_body), capacity, cur_px / float(font_h))
         else:
-            self.layout.full_scroll_lines = None
-            self.layout.scroll_px = None
-            self.layout.body_lines = full_body[self.scroll_offset : self.scroll_offset + capacity]
-            self.layout.scrollbar = (len(full_body), capacity, float(self.scroll_offset))
+            if hold_dir != 0:
+                self._hold_scroll_dir = 0
+                self.scroll_offset = max(0, min(max_scroll, self.scroll_offset + hold_dir))
+            target_px = float(self.scroll_offset * font_h)
+            cur_px, _, _ = _uic.step_smooth_list_cursor(
+                self.ui,
+                self.display,
+                len(full_body),
+                capacity,
+                font_h,
+                self.scroll_offset,
+                self.scroll_offset,
+                getattr(self, "_anim_scroll_px", target_px),
+                float(self.scroll_offset),
+                dt,
+            )
+            self._anim_scroll_px = cur_px
+            if abs(cur_px - target_px) > 0.01:
+                self.layout.full_scroll_lines = full_body
+                self.layout.scroll_px = cur_px
+                self.layout.scrollbar = (len(full_body), capacity, cur_px / float(font_h))
+            else:
+                self.layout.full_scroll_lines = None
+                self.layout.scroll_px = None
+                self.layout.body_lines = full_body[self.scroll_offset : self.scroll_offset + capacity]
+                self.layout.scrollbar = (len(full_body), capacity, float(self.scroll_offset))
 
     def _draw_state(self):
         """Compositor hook to compile time-driven marquee slices and paint the dashboard layout to RAM."""
@@ -363,6 +457,12 @@ class DashboardApp(BaseApp):
             int(now_t // 2),
         )
 
+        # Comment (invariant): Never take the static frame-cache early return while vertical smooth-scroll (_hold_scroll_dir, _key_down_dir, or _anim_scroll_px -> scroll_offset*font_h) is active; otherwise frames with step_px==0 skip _build_layout() and freeze the scroll.
+        font_h = getattr(self.layout, "font_h", 12)
+        target_scroll_px = float(getattr(self, 'scroll_offset', 0) * font_h)
+        cur_scroll_px = float(getattr(self, '_anim_scroll_px', target_scroll_px))
+        vscroll_active = (int(getattr(self, '_hold_scroll_dir', 0)) != 0) or (int(getattr(self, '_key_down_dir', 0)) != 0) or (abs(target_scroll_px - cur_scroll_px) > 0.35)
+
         # Comment (optimization): Reuse cached 128x64 PIL frame across stationary ticks and 1.2s marquee read-pauses instead of re-rasterizing TTF layout rows every frame.
         cached_img = getattr(self, "_cached_frame_img", None)
         cached_has_mq = bool(getattr(self, "_cached_has_marquee", False))
@@ -387,6 +487,7 @@ class DashboardApp(BaseApp):
             cached_img is not None
             and getattr(self, "_cached_state_key", None) == state_key
             and not marquee_advancing
+            and not vscroll_active
         ):
             self.display.image.paste(cached_img, (0, 0))
             if cached_has_mq:

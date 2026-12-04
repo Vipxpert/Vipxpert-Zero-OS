@@ -211,16 +211,64 @@ class OSKernel:
                         await asyncio.sleep(0.0007)
                 else:
                     frame_interval = getattr(self.ui_manager, 'frame_interval', 0.05)
-                    elapsed_f = current_time - self.ui_manager.last_render_time
-                    if elapsed_f >= frame_interval and self.display.frame_queue.empty():
-                        if elapsed_f > frame_interval * 2.0:
+                    # Comment (invariant): When only text marquees are active in 1-bit mode (not needs_render, no transition/toast/vertical smooth-scroll), phase-lock wakeups directly to Display's 51.73Hz (19.331ms) PLL grid (_marq_grid_t) instead of waking asynchronously at 120Hz (8.33ms), eliminating 2-2-3 pulldown judder and wasted 0px compositor passes when two marquees scroll simultaneously.
+                    cur_app = getattr(self.ui_manager, 'current_app', None)
+                    anim_px = getattr(cur_app, '_anim_scroll_px', None)
+                    is_vscroll = bool(getattr(cur_app, '_hold_scroll_dir', 0)) or bool(getattr(cur_app, '_key_down_dir', 0))
+                    if not is_vscroll and anim_px is not None:
+                        tgt_idx = getattr(cur_app, 'scroll_offset', getattr(cur_app, 'top_index', 0))
+                        row_h = getattr(getattr(cur_app, 'layout', None), 'font_h', 12)
+                        is_vscroll = abs(float(anim_px) - float(tgt_idx * row_h)) > 0.35
+                    mq_slots = getattr(self.display, '_marquee_slots', None)
+                    grid_t = getattr(self.display, '_marq_grid_t', None)
+                    pure_marquee = (
+                        not self.ui_manager.needs_render
+                        and has_marquee
+                        and bool(mq_slots)
+                        and grid_t is not None
+                        and not is_vscroll
+                        and getattr(self.ui_manager, '_trans_prev_img', None) is None
+                        and getattr(self.ui_manager, '_toast_message', None) is None
+                        and getattr(self.ui_manager, 'active_overlay', None) is None
+                    )
+                    if pure_marquee:
+                        import src.ui.components as _uic
+                        spd = max(0.5, float(getattr(_uic, "DEFAULT_MARQUEE_SPEED", 3.0)))
+                        pll_period = (2.0 / 51.73) if spd <= 2.1 else (1.0 / 51.73)
+                        eff_period = max(frame_interval, pll_period)
+                        target_dl = grid_t + eff_period
+                        if current_time >= (target_dl - 0.0003) and self.display.frame_queue.empty():
                             self.ui_manager.last_render_time = current_time
+                            await self.ui_manager.composite_frame()
+                        next_grid = getattr(self.display, '_marq_grid_t', current_time)
+                        rem = (next_grid + eff_period) - time.monotonic()
+                        await asyncio.sleep(max(0.0006, min(0.025, rem - 0.00035)))
+                    elif is_vscroll and shm_m is not None:
+                        # Comment (invariant): In 1-bit mode (pwm_m == 0), Core-1 increments shm[20:24] immediately upon latching shm_ver before its ~12ms 6-page I2C0 flush; triggering composite_frame right after shm[20:24] increments pipelines CPU render during the I2C0 flush with zero dropped frames and zero 4ms queue timeouts.
+                        hw_tk = int.from_bytes(shm_m[20:24], "little")
+                        last_v_tk = getattr(self, '_last_vscroll_hw_tk', -1)
+                        if (
+                            self.ui_manager.needs_render
+                            or hw_tk != last_v_tk
+                            or (current_time - self.ui_manager.last_render_time) >= 0.020
+                        ):
+                            self._last_vscroll_hw_tk = hw_tk
+                            self.ui_manager.last_render_time = current_time
+                            await self.ui_manager.composite_frame()
+                            await asyncio.sleep(0.0012)
                         else:
-                            self.ui_manager.last_render_time += frame_interval
-                        await self.ui_manager.composite_frame()
-                    # Comment (optimization): Sleep directly to the next frame deadline (rem - 0.25ms) instead of rem * 0.85, avoiding 3-4 spurious asyncio wakeups per frame (~400Hz churn at 120 FPS).
-                    rem = frame_interval - (time.monotonic() - self.ui_manager.last_render_time)
-                    await asyncio.sleep(max(0.0006, min(0.015, rem - 0.00025)))
+                            await asyncio.sleep(0.0008)
+                    else:
+                        elapsed_f = current_time - self.ui_manager.last_render_time
+                        if elapsed_f >= frame_interval and self.display.frame_queue.empty():
+                            if elapsed_f > frame_interval * 2.0:
+                                self.ui_manager.last_render_time = current_time
+                            else:
+                                self.ui_manager.last_render_time += frame_interval
+                            await self.ui_manager.composite_frame()
+                        # Comment (optimization): Sleep directly to the next frame deadline (rem - 0.25ms) instead of rem * 0.85, avoiding 3-4 spurious asyncio wakeups per frame (~400Hz churn at 120 FPS).
+                        rem = frame_interval - (time.monotonic() - self.ui_manager.last_render_time)
+                        await asyncio.sleep(max(0.0006, min(0.015, rem - 0.00025)))
             else:
                 # Comment (optimization): Wait on _render_event (bounded by next_marquee_wake or 0.25s) instead of polling at 66.7Hz when the screen is static, preserving 0ms wakeup latency on input/render requests.
                 ev = getattr(self.ui_manager, '_render_event', None)
