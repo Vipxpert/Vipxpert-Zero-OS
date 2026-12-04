@@ -1,10 +1,14 @@
 # /vipxpert_minimal_os/src/apps/lock_app.py
-import ctypes
-import time
-import math
-import random
 import asyncio
+import collections
+import ctypes
+import json
+import math
+import os
+import random
 import threading
+import time
+from src.scenes.savers import get_rust_scenes_lib
 from src.ui.base_app import BaseApp
 from src.ui.components import scroll_text
 
@@ -2138,16 +2142,15 @@ finally:
 
             rlib = self.display._get_rust_oled_lib() if hasattr(self.display, "_get_rust_oled_lib") else None
             if rlib is not None and hasattr(rlib, "render_dso_scope_1bit") and getattr(self.display.image, "size", None) == (128, 64) and getattr(self.display.image, "mode", None) == "1":
-                import ctypes as _ct
                 if not hasattr(self, "_rust_scope_pts_buf"):
-                    self._rust_scope_pts_buf = (_ct.c_float * 120)()
+                    self._rust_scope_pts_buf = (ctypes.c_float * 120)()
                     self._rust_scope_disp_bufs = {}
                 pts_c = self._rust_scope_pts_buf
                 pts_c[:] = pts120[:120]
                 disp_c = self._rust_scope_disp_bufs.get(phase_tag)
                 init_d = 0
                 if disp_c is None:
-                    disp_c = (_ct.c_float * 120)()
+                    disp_c = (ctypes.c_float * 120)()
                     self._rust_scope_disp_bufs[phase_tag] = disp_c
                     init_d = 1
                 self._wave_disp_state[phase_tag] = disp_c
@@ -2157,7 +2160,7 @@ finally:
                 parity_v = getattr(self.display, "_frame_seq", 0) & 1
                 fb_buf = getattr(self.display, "_rust_oled_out", None)
                 if fb_buf is None:
-                    fb_buf = _ct.create_string_buffer(1024)
+                    fb_buf = ctypes.create_string_buffer(1024)
                     self.display._rust_oled_out = fb_buf
                 fb_buf.raw = self.display.image.tobytes()
                 rect_buf = self.display._rust_scope_rect_buf
@@ -2254,7 +2257,6 @@ finally:
         if show_live or pk_all > 0.02:
             self.display.has_active_marquee = True
 
-        from src.scenes.savers import get_rust_scenes_lib
         rs_lib = get_rust_scenes_lib()
         if (
             rs_lib is not None
@@ -2385,9 +2387,8 @@ finally:
         phys_dt = now_v - getattr(self, "_last_viz_phys_t", 0.0)
         shm_v = getattr(self.display, "_shm", None)
         if shm_v is not None:
-            import struct as _stv
-            pwm_m_v = _stv.unpack("<I", shm_v[8:12])[0]
-            hw_tk_v = _stv.unpack("<I", shm_v[20:24])[0]
+            pwm_m_v = int.from_bytes(shm_v[8:12], "little")
+            hw_tk_v = int.from_bytes(shm_v[20:24], "little")
         else:
             pwm_m_v, hw_tk_v = 0, getattr(self.display, "_frame_seq", 0)
         # Comment (invariant): When 3-phase UI PWM is active (pwm_m_v == 1), Core-1 latches shm_ver strictly at 51.73Hz (pwm_phase == 2, every 19.33ms); stepping bar geometry once per hw_tk_v eliminates 120Hz vs 51.73Hz beat-aliasing on falling bars/caps and skips redundant intermediate 3-plane compilations.
@@ -2407,13 +2408,15 @@ finally:
         else:
             dt_ticks = 0.0
             live_bins = getattr(self, lb_attr)
-        if not hasattr(self, "_viz_diag"):
-            self._viz_diag = []
+        # Comment (optimization): Bounded O(1) deque(maxlen=300) avoids copying a 300-entry list 120-240 times/sec via self._viz_diag[-300:].
+        v_diag = getattr(self, "_viz_diag", None)
+        if v_diag is None:
+            v_diag = collections.deque(maxlen=300)
+            self._viz_diag = v_diag
         if now_v - getattr(self, "_viz_diag_chk_t", 0.0) >= 0.25:
-            import os
             self._viz_diag_chk_t = now_v
             if os.path.exists("/tmp/oled_diag_reset_viz"):
-                self._viz_diag = []
+                v_diag.clear()
                 try:
                     os.remove("/tmp/oled_diag_reset_viz")
                 except Exception:
@@ -2421,18 +2424,18 @@ finally:
             if os.path.exists("/tmp/oled_diag_dump_viz"):
                 try:
                     os.remove("/tmp/oled_diag_dump_viz")
-                    import json as _j
+                    d_list = list(v_diag)
                     with open("/tmp/oled_viz_diag.json.tmp", "w") as vf:
-                        _j.dump(self._viz_diag[:-4] if len(self._viz_diag) > 8 else self._viz_diag, vf)
+                        json.dump(d_list[:-4] if len(d_list) > 8 else d_list, vf)
                     os.replace("/tmp/oled_viz_diag.json.tmp", "/tmp/oled_viz_diag.json")
                 except Exception:
                     pass
-        self._viz_diag.append((
+        v_diag.append((
             round(raw_dt * 1000.0, 2),
             int(getattr(self.display, "_frame_seq", 0)),
             int(getattr(self.display, "_last_p0_lit", -1)),
-            str(sc_id),
-            str(cap_style),
+            sc_id,
+            cap_style,
             round(float(live_bins[0]), 3) if live_bins else 0.0,
             round(float(peaks[0]), 3) if peaks else 0.0,
             round(float(getattr(self.ui, "frame_interval", 0.0)) * 1000.0, 2),
@@ -2443,8 +2446,6 @@ finally:
             float(getattr(self, "_prof_bars_ms", 0.0)),
             float(getattr(self, "_prof_hud_ms", 0.0)),
         ))
-        if len(self._viz_diag) > 300:
-            self._viz_diag = self._viz_diag[-300:]
 
         rlib = self.display._get_rust_oled_lib() if hasattr(self.display, "_get_rust_oled_lib") else None
         if (
@@ -2453,18 +2454,17 @@ finally:
             and getattr(self.display.image, "size", None) == (128, 64)
             and getattr(self.display.image, "mode", None) == "1"
         ):
-            import ctypes as _ct
             if not hasattr(self, "_rust_bar_states"):
-                self._rust_bar_live_buf = (_ct.c_float * 20)()
+                self._rust_bar_live_buf = (ctypes.c_float * 20)()
                 self._rust_bar_states = {}
             st_tuple = self._rust_bar_states.get(chan_key)
             init_st = 0
             if st_tuple is None:
                 st_tuple = (
-                    (_ct.c_float * 20)(),
-                    (_ct.c_float * 20)(),
-                    (_ct.c_float * 20)(),
-                    (_ct.c_float * 20)(),
+                    (ctypes.c_float * 20)(),
+                    (ctypes.c_float * 20)(),
+                    (ctypes.c_float * 20)(),
+                    (ctypes.c_float * 20)(),
                 )
                 self._rust_bar_states[chan_key] = st_tuple
                 init_st = 1
@@ -2483,7 +2483,7 @@ finally:
             parity_v = getattr(self.display, "_frame_seq", 0) & 1
             fb_buf = getattr(self.display, "_rust_oled_out", None)
             if fb_buf is None:
-                fb_buf = _ct.create_string_buffer(1024)
+                fb_buf = ctypes.create_string_buffer(1024)
                 self.display._rust_oled_out = fb_buf
             fb_buf.raw = self.display.image.tobytes()
             rect_buf = self.display._rust_bar_rect_buf
@@ -2512,13 +2512,13 @@ finally:
                 c_style_id,
                 s_mode_id,
                 parity_v,
-                _ct.byref(any_high_c),
+                ctypes.byref(any_high_c),
                 rect_buf,
                 64,
             )
             self.display.image.frombytes(fb_buf.raw)
             if step_bars_now:
-                setattr(self, lb_attr, [float(env_c[_bi]) for _bi in range(20)])
+                setattr(self, lb_attr, env_c[:])
                 if not show_live and chan_key == "M":
                     self.viz_bins = list(getattr(self, lb_attr))
             if any_high_c.value:
@@ -2679,7 +2679,6 @@ finally:
                 p_s = 1.0 - ((1.0 - u_s) ** 3)
                 d_dir = getattr(self, "_scn_trans_dir", 1)
                 shift = int(round(64.0 * p_s))
-                from src.scenes.savers import get_rust_scenes_lib
                 rlib = get_rust_scenes_lib()
                 if (
                     rlib is not None
