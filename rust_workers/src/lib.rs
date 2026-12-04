@@ -245,7 +245,7 @@ fn pack_dither_pages(
 }
 
 /// Zero-PIL full-screen grayscale -> SH1106 3-phase PWM / Hybrid-Dither page compiler.
-/// mode: 0=off, 1=dithering, 2=pwm, 3=hybrid
+/// mode: 0=off, 1=dithering, 2=pwm, 3=hybrid (whole-page), 4=hybrid1 (H-1 smooth tiles), 5=hybrid2 (H-2 page-spread tiles), 6=hybrid3 (H-3 checkerboard tiles)
 /// algo: 0=matrix tile (tile_ptr), 1=atkinson, 2=sierra, 3=floyd
 /// Returns: 0 (static 1-plane in out_hi), 2 (3-phase PWM in out_hi/out_ph1/out_lo),
 ///          or 0x100 (static dither in out_hi + Hybrid kept_gray==0 hold trigger).
@@ -296,7 +296,8 @@ pub unsafe extern "C" fn compile_gray_fullscreen(
         return 0;
     }
 
-    if mode == 1 || (mode == 3 && in_dither != 0) {
+    let is_hybrid = matches!(mode, 3 | 4 | 5 | 6);
+    if mode == 1 || (is_hybrid && in_dither != 0) {
         let mut dith = [0u8; 1024];
         if let Some(lut) = d_lut {
             pack_dither_pages(gray, ov, inv, algo, lut, tile, &mut dith);
@@ -305,7 +306,7 @@ pub unsafe extern "C" fn compile_gray_fullscreen(
         return 0;
     }
 
-    // Mode 2 (Pure PWM) or Mode 3 (Hybrid): pack 3-phase planes directly from grayscale + overlay
+    // Mode 2 (Pure PWM) or Modes 3..6 (Hybrid): pack 3-phase planes directly from grayscale + overlay
     let mut page_costs = [0u32; 8];
     let mut total_cost: u32 = 0;
     for p in 0..8usize {
@@ -343,46 +344,624 @@ pub unsafe extern "C" fn compile_gray_fullscreen(
         total_cost += p_cost;
     }
 
-    if mode == 2 || total_cost <= pwm_budget || d_lut.is_none() {
+    apply_hybrid_tile_budget(
+        hi,
+        ph1,
+        lo,
+        &page_costs,
+        total_cost,
+        gray,
+        ov,
+        t0,
+        t2,
+        inv,
+        mode,
+        algo,
+        d_lut,
+        tile,
+        pwm_budget,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_hybrid_tile_budget(
+    hi: &mut [u8],
+    ph1: &mut [u8],
+    lo: &mut [u8],
+    page_costs: &[u32; 8],
+    total_cost: u32,
+    gray: &[u8],
+    ov: Option<&[u8]>,
+    t0: u8,
+    t2: u8,
+    inv: bool,
+    mode: u8,
+    algo: u8,
+    d_lut: Option<&[u8]>,
+    tile: Option<&[u8]>,
+    pwm_budget: u32,
+) -> u32 {
+    if mode == 2 || d_lut.is_none() || (mode != 6 && total_cost <= pwm_budget) {
         return 2;
     }
 
-    // Mode 3 Hybrid overflow: keep lightest gray pages in PWM and dither only overflow pages
-    let mut order = [0usize, 1, 2, 3, 4, 5, 6, 7];
-    order.sort_by_key(|&p| page_costs[p]);
-    let mut used_b: u32 = 0;
-    let mut kept_gray: u32 = 0;
-    let mut overflow = [false; 8];
-    for &p in &order {
-        let cost = page_costs[p];
-        if cost == 0 {
-            continue;
+    if mode == 3 {
+        let mut order = [0usize, 1, 2, 3, 4, 5, 6, 7];
+        order.sort_by_key(|&p| page_costs[p]);
+        let mut used_b: u32 = 0;
+        let mut kept_gray: u32 = 0;
+        let mut overflow = [false; 8];
+        for &p in &order {
+            let cost = page_costs[p];
+            if cost == 0 {
+                continue;
+            }
+            if used_b + cost <= pwm_budget {
+                used_b += cost;
+                kept_gray += 1;
+            } else {
+                overflow[p] = true;
+            }
         }
-        if used_b + cost <= pwm_budget {
-            used_b += cost;
-            kept_gray += 1;
+
+        let mut dith = [0u8; 1024];
+        pack_dither_pages(gray, ov, inv, algo, d_lut.unwrap(), tile, &mut dith);
+
+        if kept_gray == 0 {
+            hi.copy_from_slice(&dith);
+            return 0x100;
+        }
+
+        for p in 0..8usize {
+            if overflow[p] {
+                let off = p * 128;
+                hi[off..off + 128].copy_from_slice(&dith[off..off + 128]);
+                ph1[off..off + 128].copy_from_slice(&dith[off..off + 128]);
+                lo[off..off + 128].copy_from_slice(&dith[off..off + 128]);
+            }
+        }
+        return 2;
+    }
+
+    // Comment (decision): Modes 4..6 distribute PWM vs dither on 16x8 tiles (16 cols > 10B span-coalescing gap in find_dirty_spans_1bit) so dithered tiles transmit 0 PWM delta bytes without horizontal page banding.
+    let mut tile_costs = [0u32; 64];
+    let mut tile_mid = [0u32; 64];
+    let mut tile_grad = [0u32; 64];
+    for p in 0..8usize {
+        let y_base = p * 8;
+        let off = p * 128;
+        for tx in 0..8usize {
+            let idx = p * 8 + tx;
+            let x0 = tx * 16;
+            let mut c = 0u32;
+            let mut mid = 0u32;
+            let mut grad = 0u32;
+            for dx in 0..16usize {
+                let x = x0 + dx;
+                if (hi[off + x] ^ lo[off + x]) != 0 {
+                    c += 1;
+                }
+                for bit in 0..8usize {
+                    let y = y_base + bit;
+                    let v = gray[y * 128 + x];
+                    if !overlay_bit(ov, x, y) && v >= t0 && v < t2 {
+                        mid += 1;
+                    }
+                    if x > 0 {
+                        grad += v.abs_diff(gray[y * 128 + x - 1]) as u32;
+                    }
+                    if y > 0 {
+                        grad += v.abs_diff(gray[(y - 1) * 128 + x]) as u32;
+                    }
+                }
+            }
+            tile_costs[idx] = c;
+            tile_mid[idx] = mid;
+            tile_grad[idx] = grad;
+        }
+    }
+
+    // Comment (invariant): Each disjoint SH1106 span costs ~12B of command/ioctl overhead; cap disjoint PWM spans at 6 (<=12 I2C msgs = <=2 8-msg ioctls) so H-1/H-2/H-3 hold 154.9Hz without I2C bus overruns.
+    const SPAN_OVH: i32 = 12;
+    const MAX_SPANS: u32 = 6;
+    let mut kept = [false; 64];
+    let mut used_wire: u32 = 0;
+    let mut active_spans: u32 = 0;
+    let mut kept_tiles: u32 = 0;
+
+    let try_keep = |idx: usize, kept: &mut [bool; 64], used_wire: &mut u32, active_spans: &mut u32, kept_tiles: &mut u32| -> bool {
+        let c = tile_costs[idx];
+        if c == 0 || kept[idx] {
+            return false;
+        }
+        let p = idx >> 3;
+        let tx = idx & 7;
+        let lk = tx > 0 && kept[p * 8 + tx - 1];
+        let rk = tx < 7 && kept[p * 8 + tx + 1];
+        let dsp: i32 = match (lk, rk) {
+            (false, false) => 1,
+            (true, true) => -1,
+            _ => 0,
+        };
+        let nsp = (*active_spans as i32 + dsp) as u32;
+        let nw = (*used_wire as i32 + c as i32 + dsp * SPAN_OVH).max(0) as u32;
+        if nsp <= MAX_SPANS && nw <= pwm_budget {
+            kept[idx] = true;
+            *active_spans = nsp;
+            *used_wire = nw;
+            *kept_tiles += 1;
+            true
         } else {
-            overflow[p] = true;
+            false
         }
+    };
+
+    if mode == 4 {
+        let mut base_score = [0u32; 64];
+        for i in 0..64usize {
+            if tile_costs[i] > 0 {
+                base_score[i] = ((tile_mid[i] + 1) * 256) / (16 + (tile_grad[i] >> 6));
+            }
+        }
+        for _step in 0..64usize {
+            let mut best_idx = 64usize;
+            let mut best_sc = 0u32;
+            for idx in 0..64usize {
+                let c = tile_costs[idx];
+                if c == 0 || kept[idx] { continue; }
+                let p = idx >> 3;
+                let tx = idx & 7;
+                let lk = tx > 0 && kept[p * 8 + tx - 1];
+                let rk = tx < 7 && kept[p * 8 + tx + 1];
+                let dsp: i32 = match (lk, rk) { (false, false) => 1, (true, true) => -1, _ => 0 };
+                let nsp = (active_spans as i32 + dsp) as u32;
+                let nw = (used_wire as i32 + c as i32 + dsp * SPAN_OVH).max(0) as u32;
+                if nsp > MAX_SPANS || nw > pwm_budget { continue; }
+                let sc = if lk || rk { base_score[idx] * 2 } else { base_score[idx] };
+                if sc > best_sc {
+                    best_sc = sc;
+                    best_idx = idx;
+                }
+            }
+            if best_idx >= 64 { break; }
+            try_keep(best_idx, &mut kept, &mut used_wire, &mut active_spans, &mut kept_tiles);
+        }
+    } else if mode == 5 {
+        let mut pages = [0usize; 8];
+        let mut page_mid = [0u32; 8];
+        for p in 0..8usize {
+            pages[p] = p;
+            for tx in 0..8usize { page_mid[p] += tile_mid[p * 8 + tx]; }
+        }
+        pages.sort_by(|&a, &b| page_mid[b].cmp(&page_mid[a]).then_with(|| a.cmp(&b)));
+        for &p in &pages {
+            if page_costs[p] == 0 { continue; }
+            let mut best_tx = 8usize;
+            let mut best_m = 0u32;
+            for tx in 0..8usize {
+                let idx = p * 8 + tx;
+                if tile_costs[idx] > 0 && tile_mid[idx] >= best_m {
+                    best_m = tile_mid[idx];
+                    best_tx = tx;
+                }
+            }
+            if best_tx < 8 {
+                try_keep(p * 8 + best_tx, &mut kept, &mut used_wire, &mut active_spans, &mut kept_tiles);
+            }
+        }
+        let mut rem = [0usize; 64];
+        for i in 0..64 { rem[i] = i; }
+        rem.sort_by(|&a, &b| tile_mid[b].cmp(&tile_mid[a]).then_with(|| a.cmp(&b)));
+        for &idx in &rem {
+            try_keep(idx, &mut kept, &mut used_wire, &mut active_spans, &mut kept_tiles);
+        }
+    } else {
+        let mut cand = [0usize; 32];
+        let mut n_cand = 0usize;
+        for p in 0..8usize {
+            for tx in 0..8usize {
+                let idx = p * 8 + tx;
+                if tile_costs[idx] > 0 && ((p + (tx >> 1)) & 1) == 0 {
+                    cand[n_cand] = idx;
+                    n_cand += 1;
+                }
+            }
+        }
+        cand[..n_cand].sort_by(|&a, &b| tile_mid[b].cmp(&tile_mid[a]).then_with(|| a.cmp(&b)));
+        for &idx in &cand[..n_cand] {
+            try_keep(idx, &mut kept, &mut used_wire, &mut active_spans, &mut kept_tiles);
+        }
+    }
+
+    let mut dither_tile = [false; 64];
+    for idx in 0..64usize {
+        if tile_costs[idx] > 0 && !kept[idx] {
+            dither_tile[idx] = true;
+        }
+    }
+
+    if !dither_tile.iter().any(|&d| d) {
+        return 2;
     }
 
     let mut dith = [0u8; 1024];
     pack_dither_pages(gray, ov, inv, algo, d_lut.unwrap(), tile, &mut dith);
 
-    if kept_gray == 0 {
+    if kept_tiles == 0 && total_cost > pwm_budget {
         hi.copy_from_slice(&dith);
         return 0x100;
     }
 
     for p in 0..8usize {
-        if overflow[p] {
-            let off = p * 128;
-            hi[off..off + 128].copy_from_slice(&dith[off..off + 128]);
-            ph1[off..off + 128].copy_from_slice(&dith[off..off + 128]);
-            lo[off..off + 128].copy_from_slice(&dith[off..off + 128]);
+        let off = p * 128;
+        for tx in 0..8usize {
+            if dither_tile[p * 8 + tx] {
+                let s = off + tx * 16;
+                hi[s..s + 16].copy_from_slice(&dith[s..s + 16]);
+                ph1[s..s + 16].copy_from_slice(&dith[s..s + 16]);
+                lo[s..s + 16].copy_from_slice(&dith[s..s + 16]);
+            }
         }
     }
     2
+}
+
+#[inline]
+fn draw_line_1bit_buf(fb: &mut [u8; 1024], mut x0: i32, mut y0: i32, x1: i32, y1: i32) {
+    let dx = (x1 - x0).abs();
+    let sx = if x0 < x1 { 1 } else { -1 };
+    let dy = -(y1 - y0).abs();
+    let sy = if y0 < y1 { 1 } else { -1 };
+    let mut err = dx + dy;
+    loop {
+        if (0..128).contains(&x0) && (0..64).contains(&y0) {
+            let xu = x0 as usize;
+            fb[(y0 as usize) * 16 + (xu >> 3)] |= 0x80u8 >> (xu & 7);
+        }
+        if x0 == x1 && y0 == y1 {
+            break;
+        }
+        let e2 = err * 2;
+        if e2 >= dy {
+            err += dy;
+            x0 += sx;
+        }
+        if e2 <= dx {
+            err += dx;
+            y0 += sy;
+        }
+    }
+}
+
+/// Zero-PIL 3D wireframe + Lambertian 3-phase multi-shade polygon rasterizer in Rust (N006).
+/// dither_mode: 0=off/wireframe, 1=pwm, 2=spatial, 3=temporal.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn rasterize_wireframe_3d_1bit(
+    in_base_1bit: *const u8,
+    verts: *const f32,
+    n_verts: u32,
+    edges: *const u16,
+    n_edges: u32,
+    faces: *const i16,
+    n_faces: u32,
+    angle_x: f32,
+    angle_y: f32,
+    angle_z: f32,
+    scale: f32,
+    cx: i32,
+    cy: i32,
+    dist: f32,
+    dither_mode: u8,
+    parity: u8,
+    out_hi_1bit: *mut u8,
+    out_ph1_1bit: *mut u8,
+    out_lo_1bit: *mut u8,
+) -> u8 {
+    if out_hi_1bit.is_null() {
+        return 0;
+    }
+    let hi = &mut *(out_hi_1bit as *mut [u8; 1024]);
+    if !in_base_1bit.is_null() {
+        hi.copy_from_slice(std::slice::from_raw_parts(in_base_1bit, 1024));
+    } else {
+        hi.fill(0);
+    }
+    let has_pwm_out = dither_mode == 1 && !out_ph1_1bit.is_null() && !out_lo_1bit.is_null();
+    if has_pwm_out {
+        (&mut *(out_ph1_1bit as *mut [u8; 1024])).copy_from_slice(hi);
+        (&mut *(out_lo_1bit as *mut [u8; 1024])).copy_from_slice(hi);
+    }
+    let nv = (n_verts as usize).min(64);
+    if verts.is_null() || nv == 0 {
+        return 0;
+    }
+    let v_in = std::slice::from_raw_parts(verts, nv * 3);
+    let (sx_a, cx_a) = angle_x.sin_cos();
+    let (sy_a, cy_a) = angle_y.sin_cos();
+    let (sz_a, cz_a) = angle_z.sin_cos();
+    let mut rot_v = [(0.0f32, 0.0f32, 0.0f32); 64];
+    let mut proj = [(0i32, 0i32); 64];
+    for i in 0..nv {
+        let (vx, vy, vz) = (v_in[i * 3], v_in[i * 3 + 1], v_in[i * 3 + 2]);
+        let y1 = vy * cx_a - vz * sx_a;
+        let z1 = vy * sx_a + vz * cx_a;
+        let x2 = vx * cy_a + z1 * sy_a;
+        let z2 = -vx * sy_a + z1 * cy_a;
+        let x3 = x2 * cz_a - y1 * sz_a;
+        let y3 = x2 * sz_a + y1 * cz_a;
+        rot_v[i] = (x3, y3, z2);
+        let fov = dist / (dist - z2 * 0.45).max(1.8);
+        proj[i] = ((cx as f32 + x3 * scale * fov).round() as i32, (cy as f32 + y3 * scale * fov).round() as i32);
+    }
+
+    let nf = (n_faces as usize).min(64);
+    let mut drew_pwm = 0u8;
+    if !faces.is_null() && nf > 0 && matches!(dither_mode, 1 | 2 | 3) {
+        let f_in = std::slice::from_raw_parts(faces, nf * 4);
+        let mut vis = [(0.0f32, 0usize, 0usize, [0usize; 4], 0.5f32); 64];
+        let mut n_vis = 0usize;
+        for f_idx in 0..nf {
+            let a = f_in[f_idx * 4];
+            let b = f_in[f_idx * 4 + 1];
+            let c = f_in[f_idx * 4 + 2];
+            let d = f_in[f_idx * 4 + 3];
+            if a < 0 || b < 0 || c < 0 { continue; }
+            let (i0, i1, i2) = (a as usize, b as usize, c as usize);
+            if i0 >= nv || i1 >= nv || i2 >= nv { continue; }
+            let (x0, y0) = proj[i0];
+            let (x1, y1) = proj[i1];
+            let (x2, y2) = proj[i2];
+            if (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0) >= 0 {
+                continue;
+            }
+            let (cnt, i3) = if d >= 0 && (d as usize) < nv { (4usize, d as usize) } else { (3usize, 0usize) };
+            let avg_z = if cnt == 4 {
+                (rot_v[i0].2 + rot_v[i1].2 + rot_v[i2].2 + rot_v[i3].2) * 0.25
+            } else {
+                (rot_v[i0].2 + rot_v[i1].2 + rot_v[i2].2) / 3.0
+            };
+            let (ux, uy, uz) = (rot_v[i1].0 - rot_v[i0].0, rot_v[i1].1 - rot_v[i0].1, rot_v[i1].2 - rot_v[i0].2);
+            let (wx, wy, wz) = (rot_v[i2].0 - rot_v[i0].0, rot_v[i2].1 - rot_v[i0].1, rot_v[i2].2 - rot_v[i0].2);
+            let (nx, ny, nz) = (uy * wz - uz * wy, uz * wx - ux * wz, ux * wy - uy * wx);
+            let n_len = (nx * nx + ny * ny + nz * nz).sqrt().max(1e-6);
+            let lambert = ((nx / n_len) * -0.38 + (ny / n_len) * -0.48 + (nz / n_len) * 0.79).max(0.0);
+            let shade = (0.48 + 0.42 * lambert).clamp(0.48, 0.90);
+            vis[n_vis] = (avg_z, f_idx, cnt, [i0, i1, i2, i3], shade);
+            n_vis += 1;
+        }
+        vis[..n_vis].sort_by(|a, b| a.0.total_cmp(&b.0));
+        const BAYER4: [[u8; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+        for vi in 0..n_vis {
+            let (_, f_idx, cnt, fv, shade) = vis[vi];
+            let mut poly = [(0i32, 0i32); 4];
+            let mut min_y = 63i32;
+            let mut max_y = 0i32;
+            for k in 0..cnt {
+                poly[k] = proj[fv[k]];
+                min_y = min_y.min(poly[k].1);
+                max_y = max_y.max(poly[k].1);
+            }
+            min_y = min_y.max(0);
+            max_y = max_y.min(63);
+            let t_eff = (shade * 16.0).round().clamp(2.0, 14.0) as u8;
+            let on_ph1 = shade >= 0.66;
+            let on_lo = shade >= 0.84;
+            for y in min_y..=max_y {
+                let mut nodes = [0i32; 4];
+                let mut nn = 0usize;
+                let mut j = cnt - 1;
+                for i in 0..cnt {
+                    let (xi, yi) = poly[i];
+                    let (xj, yj) = poly[j];
+                    if (yi < y && y <= yj) || (yj < y && y <= yi) {
+                        nodes[nn] = xi + (((y - yi) as f32) * ((xj - xi) as f32) / ((yj - yi) as f32)) as i32;
+                        nn += 1;
+                    }
+                    j = i;
+                }
+                nodes[..nn].sort_unstable();
+                let row = (y as usize) * 16;
+                let mut k = 0usize;
+                while k + 1 < nn {
+                    let sx0 = nodes[k].max(0) as usize;
+                    let sx1 = nodes[k + 1].min(127) as usize;
+                    for x in sx0..=sx1 {
+                        let byte_i = row + (x >> 3);
+                        let bit_m = 0x80u8 >> (x & 7);
+                        if dither_mode == 1 {
+                            hi[byte_i] |= bit_m;
+                            if has_pwm_out {
+                                let ph1 = &mut *(out_ph1_1bit as *mut [u8; 1024]);
+                                let lo = &mut *(out_lo_1bit as *mut [u8; 1024]);
+                                if on_ph1 { ph1[byte_i] |= bit_m; } else { ph1[byte_i] &= !bit_m; }
+                                if on_lo { lo[byte_i] |= bit_m; } else { lo[byte_i] &= !bit_m; }
+                            }
+                        } else if dither_mode == 2 {
+                            if BAYER4[(y as usize) & 3][x & 3] < t_eff { hi[byte_i] |= bit_m; } else { hi[byte_i] &= !bit_m; }
+                        } else if ((x as usize + y as usize + parity as usize + f_idx) & 1) == 0 {
+                            hi[byte_i] |= bit_m;
+                        } else {
+                            hi[byte_i] &= !bit_m;
+                        }
+                    }
+                    k += 2;
+                }
+            }
+        }
+        if dither_mode == 1 && has_pwm_out {
+            drew_pwm = 1;
+        }
+    }
+
+    let ne = (n_edges as usize).min(128);
+    if !edges.is_null() && ne > 0 {
+        let e_in = std::slice::from_raw_parts(edges, ne * 2);
+        for ei in 0..ne {
+            let i = e_in[ei * 2] as usize;
+            let j = e_in[ei * 2 + 1] as usize;
+            if i < nv && j < nv {
+                let (x0, y0) = proj[i];
+                let (x1, y1) = proj[j];
+                draw_line_1bit_buf(hi, x0, y0, x1, y1);
+                if drew_pwm != 0 {
+                    draw_line_1bit_buf(&mut *(out_ph1_1bit as *mut [u8; 1024]), x0, y0, x1, y1);
+                    draw_line_1bit_buf(&mut *(out_lo_1bit as *mut [u8; 1024]), x0, y0, x1, y1);
+                }
+            }
+        }
+    }
+    drew_pwm
+}
+
+/// Zero-PIL mixed 1-bit + 3-phase PWM + Hybrid tile-dither SH1106 plane compiler in Rust (N006).
+/// Returns: 0 (static 1-plane), 1 (UI/rect 3-phase PWM), 2 (gray/hybrid 3-phase PWM), or 0x100 (dither hold trigger).
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn compile_mixed_hybrid_planes(
+    base_1bit: *const u8,
+    ph1_1bit: *const u8,
+    lo_1bit: *const u8,
+    src_gray: *const u8,
+    rects: *const i16,
+    n_rects: u32,
+    t0: u8,
+    t2: u8,
+    invert: u8,
+    mode: u8,
+    algo: u8,
+    d_lut_ptr: *const u8,
+    tile_ptr: *const u8,
+    pwm_budget: u32,
+    in_dither: u8,
+    out_hi: *mut u8,
+    out_ph1: *mut u8,
+    out_lo: *mut u8,
+) -> u32 {
+    if base_1bit.is_null() || out_hi.is_null() || out_ph1.is_null() || out_lo.is_null() {
+        return 0;
+    }
+    let src_b = std::slice::from_raw_parts(base_1bit, 1024);
+    let mut hi_bits = [0u8; 1024];
+    let mut ph1_bits = [0u8; 1024];
+    let mut lo_bits = [0u8; 1024];
+    hi_bits.copy_from_slice(src_b);
+    let has_gray_planes = !ph1_1bit.is_null() && !lo_1bit.is_null();
+    if has_gray_planes {
+        ph1_bits.copy_from_slice(std::slice::from_raw_parts(ph1_1bit, 1024));
+        lo_bits.copy_from_slice(std::slice::from_raw_parts(lo_1bit, 1024));
+    } else {
+        ph1_bits.copy_from_slice(src_b);
+        lo_bits.copy_from_slice(src_b);
+    }
+
+    if !rects.is_null() && n_rects > 0 {
+        let r_slice = std::slice::from_raw_parts(rects, (n_rects as usize) * 5);
+        for ri in 0..(n_rects as usize) {
+            let base = ri * 5;
+            let rx1 = r_slice[base] as i32;
+            let ry1 = r_slice[base + 1] as i32;
+            let rx2 = r_slice[base + 2] as i32;
+            let ry2 = r_slice[base + 3] as i32;
+            let sh_q100 = r_slice[base + 4];
+            clear_rect_1bit_buf(&mut lo_bits, rx1, ry1, rx2, ry2);
+            if sh_q100 <= 55 {
+                clear_rect_1bit_buf(&mut ph1_bits, rx1, ry1, rx2, ry2);
+            }
+        }
+    }
+
+    let inv = invert != 0;
+    if inv {
+        for i in 0..1024usize {
+            hi_bits[i] = !hi_bits[i];
+            ph1_bits[i] = !ph1_bits[i];
+            lo_bits[i] = !lo_bits[i];
+        }
+    }
+
+    let hi = std::slice::from_raw_parts_mut(out_hi, 1024);
+    let ph1 = std::slice::from_raw_parts_mut(out_ph1, 1024);
+    let lo = std::slice::from_raw_parts_mut(out_lo, 1024);
+    pack_1bit_slice(&hi_bits, hi);
+    if !has_gray_planes && n_rects == 0 {
+        return 0;
+    }
+    pack_1bit_slice(&ph1_bits, ph1);
+    pack_1bit_slice(&lo_bits, lo);
+    if !has_gray_planes {
+        return 1;
+    }
+
+    let is_hybrid = matches!(mode, 3 | 4 | 5 | 6);
+    let d_lut = if d_lut_ptr.is_null() { None } else { Some(std::slice::from_raw_parts(d_lut_ptr, 256)) };
+    let tile = if tile_ptr.is_null() { None } else { Some(std::slice::from_raw_parts(tile_ptr, 8192)) };
+    if !is_hybrid || d_lut.is_none() {
+        return 2;
+    }
+
+    let mut synth_g = [0u8; 8192];
+    if !src_gray.is_null() {
+        synth_g.copy_from_slice(std::slice::from_raw_parts(src_gray, 8192));
+    }
+    for y in 0..64usize {
+        let row1 = y * 16;
+        let rowg = y * 128;
+        for x in 0..128usize {
+            let m = 0x80u8 >> (x & 7);
+            let b_idx = row1 + (x >> 3);
+            let h_on = (hi_bits[b_idx] & m) != 0;
+            let p_on = (ph1_bits[b_idx] & m) != 0;
+            let l_on = (lo_bits[b_idx] & m) != 0;
+            if h_on != l_on {
+                let cur_v = synth_g[rowg + x];
+                if cur_v == 0 || cur_v == 255 {
+                    synth_g[rowg + x] = if p_on { 170 } else { 85 };
+                }
+            } else if src_gray.is_null() {
+                synth_g[rowg + x] = if h_on { 255 } else { 0 };
+            }
+        }
+    }
+
+    if in_dither != 0 {
+        let mut dith = [0u8; 1024];
+        pack_dither_pages(&synth_g, None, inv, algo, d_lut.unwrap(), tile, &mut dith);
+        hi.copy_from_slice(&dith);
+        return 0;
+    }
+
+    let mut page_costs = [0u32; 8];
+    let mut total_cost: u32 = 0;
+    for p in 0..8usize {
+        let off = p * 128;
+        let mut pc = 0u32;
+        for x in 0..128usize {
+            if (hi[off + x] ^ lo[off + x]) != 0 {
+                pc += 1;
+            }
+        }
+        page_costs[p] = pc;
+        total_cost += pc;
+    }
+
+    apply_hybrid_tile_budget(
+        hi,
+        ph1,
+        lo,
+        &page_costs,
+        total_cost,
+        &synth_g,
+        None,
+        t0,
+        t2,
+        inv,
+        mode,
+        algo,
+        d_lut,
+        tile,
+        pwm_budget,
+    )
 }
 
 // --- Zero-GIL Linux GPIO v2 ioctl 4x4 Matrix Keypad Scanner ---

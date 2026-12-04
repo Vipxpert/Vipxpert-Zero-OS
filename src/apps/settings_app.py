@@ -108,9 +108,9 @@ class SettingsApp(ListMenuApp):
         self.ui.request_render()
 
     def _open_gray_mode_calibrator(self):
-        """Launches live Gray Mode (Hybrid/Pure PWM/Dithering/1-Bit) 3D + 4-shade demo & tuning screen."""
+        """Launches live Gray Mode (Hybrid/H-1/H-2/H-3/Pure PWM/Dithering/1-Bit) 3D + 4-shade demo & tuning screen."""
         cur_gm = self.db.get_setting("oled_gray_mode", getattr(self.display, "gray_mode", "hybrid"))
-        if cur_gm not in ("hybrid", "pwm", "dithering", "off"):
+        if cur_gm not in ("hybrid", "hybrid1", "hybrid2", "hybrid3", "pwm", "dithering", "off"):
             cur_gm = "hybrid"
         self._gmcal_orig_gm = cur_gm
         self._gmcal_orig_dm = self.db.get_setting("oled_dither_mode", getattr(self.display, "dither_mode", "pwm"))
@@ -195,7 +195,7 @@ class SettingsApp(ListMenuApp):
             return
         if self.current_menu == "gray_mode_cal":
             if action in ("CLICK", "HOLD") and char in ("4", "6"):
-                opts = ["hybrid", "pwm", "dithering", "off"]
+                opts = ["hybrid", "hybrid1", "hybrid2", "hybrid3", "pwm", "dithering", "off"]
                 idx = (opts.index(self._gmcal_gm) + (-1 if char == "4" else 1)) % len(opts) if self._gmcal_gm in opts else 0
                 self._gmcal_gm = opts[idx]
                 self.display.gray_mode = self._gmcal_gm
@@ -210,7 +210,8 @@ class SettingsApp(ListMenuApp):
                 self.display.dither_mode = dm
                 self.current_menu = "gray_cfg"
                 self._rebuild_menu(preserve_cursor=True)
-                self.show_info_toast(f"Gray: {self._gmcal_gm}")
+                lbl_map = {"hybrid": "Hybrid", "hybrid1": "H-1 Smooth", "hybrid2": "H-2 Spread", "hybrid3": "H-3 Mix", "pwm": "Pure PWM", "dithering": "Dithering", "off": "Off"}
+                self.show_info_toast(f"Gray: {lbl_map.get(self._gmcal_gm, self._gmcal_gm)}")
                 self.ui.request_render()
             elif action == "CLICK" and char == "D":
                 self.display.gray_mode = getattr(self, "_gmcal_orig_gm", "hybrid")
@@ -435,8 +436,8 @@ class SettingsApp(ListMenuApp):
         self.ui.request_render()
 
     def _tune_gray_mode(self, direction: int = 1):
-        """Steps Universal Gray Engine mode (hybrid ★, pwm, dithering) live without touching oled_pwm_dt."""
-        opts = ["hybrid", "pwm", "dithering"]
+        """Steps Universal Gray Engine mode (hybrid ★, H-1, H-2, H-3, pwm, dithering) live without touching oled_pwm_dt."""
+        opts = ["hybrid", "hybrid1", "hybrid2", "hybrid3", "pwm", "dithering"]
         cur = self.db.get_setting("oled_gray_mode", getattr(self.display, "gray_mode", "hybrid"))
         idx = (opts.index(cur) + direction) % len(opts) if cur in opts else 0
         nxt = opts[idx]
@@ -555,7 +556,7 @@ class SettingsApp(ListMenuApp):
             return
         if self.current_menu == "gray_mode_cal":
             gm = getattr(self, "_gmcal_gm", "hybrid")
-            lbl = {"hybrid": "Hybrid ★", "pwm": "Pure PWM", "dithering": "Dithering", "off": "Off (1-Bit)"}.get(gm, gm)
+            lbl = {"hybrid": "Hybrid ★", "hybrid1": "H-1 Smooth", "hybrid2": "H-2 Spread", "hybrid3": "H-3 Mix", "pwm": "Pure PWM", "dithering": "Dithering", "off": "Off (1-Bit)"}.get(gm, gm)
             self.display.draw_text(2, 0, f"Mode: {lbl}", font_type="small")
             self.display.draw_text(2, 12, "4/6:Mode C:Ok D:X", font_type="small")
             # Comment (order): Draw solid white box outline before render_wireframe_3d() so it is captured in ph0/ph1/lo; then composite the 4-shade bar via draw_gray_frame() so Hybrid/PWM/Dithering/Off all render true 4-shade planes.
@@ -563,7 +564,8 @@ class SettingsApp(ListMenuApp):
             if hasattr(self.display, "render_wireframe_3d"):
                 verts = [(-1,-1,-1),(1,-1,-1),(1,1,-1),(-1,1,-1),(-1,-1,1),(1,-1,1),(1,1,1),(-1,1,1)]
                 edges = [(0,1),(1,2),(2,3),(3,0),(4,5),(5,6),(6,7),(7,4),(0,4),(1,5),(2,6),(3,7)]
-                ang = getattr(self.display, "_frame_seq", 0) * 0.06
+                # Comment (invariant): Scale rotation by wall-clock get_anim_phase(3.6) rather than raw _frame_seq; OSKernel shifts from 120Hz (shm_pwm=0) to 51.73Hz V-Sync (shm_pwm=1/2) when PWM engages, which otherwise slows frame-counted motion by 2.32x.
+                ang = self.display.get_anim_phase(3.6) if hasattr(self.display, "get_anim_phase") else (time.monotonic() * 3.6)
                 self.display.render_wireframe_3d(verts, edges, ang * 0.6, ang, cx=98, cy=43, scale=17.0, dist=3.2)
             if hasattr(self.display, "draw_gray_frame"):
                 row = bytes([0] * 15 + [85] * 15 + [170] * 15 + [255] * 15)
@@ -1293,7 +1295,7 @@ class SettingsApp(ListMenuApp):
         elif self.current_menu == "gray_cfg":
             self.title = "Gray & PWM"
             gm = self.db.get_setting("oled_gray_mode", getattr(self.display, "gray_mode", "hybrid"))
-            gm_lbl = {"hybrid": "Hybrid ★", "pwm": "Pure PWM", "dithering": "Dither", "off": "1-Bit"}.get(gm, "Hybrid ★")
+            gm_lbl = {"hybrid": "Hybrid ★", "hybrid1": "H-1 Smooth", "hybrid2": "H-2 Spread", "hybrid3": "H-3 Mix", "pwm": "Pure PWM", "dithering": "Dither", "off": "1-Bit"}.get(gm, "Hybrid ★")
             alg = self.db.get_setting("oled_dither_algo", getattr(self.display, "dither_algo", "bayer8"))
             lo_v = int(self.db.get_setting("oled_dither_lo", str(getattr(self.display, "dither_lo", 42))))
             hi_v = int(self.db.get_setting("oled_dither_hi", str(getattr(self.display, "dither_hi", 70))))

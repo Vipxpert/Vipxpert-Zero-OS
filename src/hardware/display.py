@@ -137,7 +137,7 @@ class Display:
                 ).fetchall())
                 if "oled_pwm_dt" in _rows and 0.004 < float(_rows["oled_pwm_dt"]) < 0.012:
                     init_dt = float(_rows["oled_pwm_dt"])
-                if _rows.get("oled_gray_mode") in ("hybrid", "pwm", "dithering", "off"):
+                if _rows.get("oled_gray_mode") in ("hybrid", "hybrid1", "hybrid2", "hybrid3", "pwm", "dithering", "off"):
                     self.gray_mode = _rows["oled_gray_mode"]
                 if _rows.get("oled_dither_algo") in ("bayer8", "bayer4", "bayer2", "cluster", "ign", "floyd", "atkinson", "sierra", "temporal", "bluenoise"):
                     self.dither_algo = _rows["oled_dither_algo"]
@@ -1193,6 +1193,7 @@ class Display:
         self._last_p0_lit = -1
         self._pwm_rects = []
         self._pwm_gray_planes = None
+        self._gray_frame_mode = None
         self._last_fast_gray_bytes = None
         now = time.monotonic()
         import src.ui.components as ui_components
@@ -1461,7 +1462,7 @@ class Display:
                 if not (48 <= pwm_budget <= 1024):
                     pwm_budget = 224
                 in_dither = False
-                if gm == "hybrid":
+                if gm in ("hybrid", "hybrid1", "hybrid2", "hybrid3"):
                     now_h = time.monotonic()
                     hold_until = getattr(self, "_hybrid_dither_hold_until", 0.0)
                     in_dither = getattr(self, "_hybrid_in_dither", False)
@@ -1484,7 +1485,7 @@ class Display:
                 self._last_pwm_sig = None
 
                 algo_id, d_lut_b, tile_b = self._get_rust_dither_params(sc_src)
-                mode_id = {"off": 0, "dithering": 1, "pwm": 2, "hybrid": 3}.get(gm, 3)
+                mode_id = {"off": 0, "dithering": 1, "pwm": 2, "hybrid": 3, "hybrid1": 4, "hybrid2": 5, "hybrid3": 6}.get(gm, 3)
                 if ov_bytes is not None:
                     z1024 = getattr(self, "_zero_1024", None)
                     if z1024 is None:
@@ -1527,10 +1528,10 @@ class Display:
         self._last_frame_bytes = raw_bytes
         self._last_pwm_sig = pwm_sig
 
-        rlib_pwm = self._get_rust_oled_lib() if (pwm_rects and not gray_planes and len(raw_bytes) == 1024) else None
-        if rlib_pwm is not None and hasattr(rlib_pwm, "compile_1bit_pwm_planes"):
+        rlib_mix = self._get_rust_oled_lib() if ((pwm_rects or gray_planes) and len(raw_bytes) == 1024) else None
+        if rlib_mix is not None and hasattr(rlib_mix, "compile_mixed_hybrid_planes"):
             r_in = self._rust_pwm_rect_in_buf
-            n_r = min(128, len(pwm_rects))
+            n_r = min(128, len(pwm_rects)) if pwm_rects else 0
             for ri in range(n_r):
                 rx1, ry1, rx2, ry2, rsh = pwm_rects[ri]
                 ro = ri * 5
@@ -1539,31 +1540,74 @@ class Display:
                 r_in[ro + 2] = int(rx2)
                 r_in[ro + 3] = int(ry2)
                 r_in[ro + 4] = int(round(float(rsh) * 100.0))
-            rlib_pwm.compile_1bit_pwm_planes(
+            _force_pwm = getattr(self, "_gray_force_pwm", False)
+            self._gray_force_pwm = False
+            _cur_gm = "pwm" if _force_pwm else (getattr(self, "_gray_frame_mode", None) or getattr(self, "gray_mode", "hybrid"))
+            _shm_b = getattr(self, "_shm", None)
+            pwm_budget = struct.unpack("<I", _shm_b[36:40])[0] if (_shm_b is not None and len(_shm_b) >= 40) else 224
+            if not (48 <= pwm_budget <= 1024):
+                pwm_budget = 224
+            in_dither = False
+            if gray_planes and _cur_gm in ("hybrid", "hybrid1", "hybrid2", "hybrid3"):
+                now_h = time.monotonic()
+                hold_until = getattr(self, "_hybrid_dither_hold_until", 0.0)
+                in_dither = getattr(self, "_hybrid_in_dither", False)
+                if in_dither and now_h >= hold_until:
+                    self._hybrid_in_dither = False
+                    in_dither = False
+                    if pwm_budget < 256:
+                        pwm_budget = 256
+                        if _shm_b is not None and len(_shm_b) >= 40:
+                            _shm_b[36:40] = struct.pack("<I", 256)
+                elif not in_dither and pwm_budget < 80:
+                    self._hybrid_dither_hold_until = now_h + 1.0
+                    self._hybrid_in_dither = True
+                    in_dither = True
+            ph1_b = gray_planes[0].tobytes() if gray_planes else None
+            lo_b = gray_planes[1].tobytes() if gray_planes else None
+            src_g_b = gray_planes[3].tobytes() if (gray_planes and len(gray_planes) >= 4 and gray_planes[3] is not None) else None
+            t0 = max(1, min(250, int(getattr(self, "pwm_t0", 48))))
+            t2 = max(t0 + 2, min(254, int(getattr(self, "pwm_t2", 208))))
+            algo_id, d_lut_b, tile_b = self._get_rust_dither_params(bool(getattr(self, "_gray_scaled_source", False)))
+            mode_id = {"off": 0, "dithering": 1, "pwm": 2, "hybrid": 3, "hybrid1": 4, "hybrid2": 5, "hybrid3": 6}.get(_cur_gm, 3)
+            res_flag = rlib_mix.compile_mixed_hybrid_planes(
                 raw_bytes,
-                1 if self.invert_mode else 0,
-                r_in,
+                ph1_b,
+                lo_b,
+                src_g_b,
+                r_in if n_r > 0 else None,
                 n_r,
+                t0,
+                t2,
+                1 if self.invert_mode else 0,
+                mode_id,
+                algo_id,
+                d_lut_b,
+                tile_b,
+                pwm_budget,
+                1 if in_dither else 0,
                 self._rust_hi_buf,
                 self._rust_ph1_buf,
                 self._rust_lo_buf,
             )
+            if (res_flag & 0x100) != 0:
+                self._hybrid_dither_hold_until = time.monotonic() + 1.0
+                self._hybrid_in_dither = True
+            shm_pwm_flag = res_flag & 0xFF
             hi_raw = self._rust_hi_buf.raw
-            ph1_raw = self._rust_ph1_buf.raw
-            lo_raw = self._rust_lo_buf.raw
             self._ui_pages_hi = [(raw_bytes[p * 128 : (p + 1) * 128], hi_raw[p * 128 : (p + 1) * 128]) for p in range(8)]
-            shm = getattr(self, "_shm", None)
-            if shm is not None:
+            if _shm_b is not None:
                 w_slot = getattr(self, "_shm_write_slot", 0) ^ 1
                 self._shm_write_slot = w_slot
                 base_off = 64 if w_slot == 0 else 3136
-                shm[base_off : base_off + 1024] = hi_raw
-                shm[base_off + 1024 : base_off + 2048] = ph1_raw
-                shm[base_off + 2048 : base_off + 3072] = lo_raw
-                ver = (struct.unpack("<I", shm[0:4])[0] + 1) & 0x7FFFFFFF
+                _shm_b[base_off : base_off + 1024] = hi_raw
+                if shm_pwm_flag in (1, 2):
+                    _shm_b[base_off + 1024 : base_off + 2048] = self._rust_ph1_buf.raw
+                    _shm_b[base_off + 2048 : base_off + 3072] = self._rust_lo_buf.raw
+                ver = (struct.unpack("<I", _shm_b[0:4])[0] + 1) & 0x7FFFFFFF
                 if ver == 0:
                     ver = 1
-                shm[0:20] = struct.pack("<IIIII", ver, getattr(self, "_frame_seq", 0), 1, 1 if self.is_asleep else 0, w_slot)
+                _shm_b[0:20] = struct.pack("<IIIII", ver, getattr(self, "_frame_seq", 0), shm_pwm_flag, 1 if self.is_asleep else 0, w_slot)
             return
 
         hi_img = ImageOps.invert(self.image.convert("L")).convert("1") if self.invert_mode else self.image
@@ -1594,7 +1638,8 @@ class Display:
             # Comment (invariant): Enforce the closed-loop hardware-adaptive Hybrid PWM-vs-Dither budget (read from shm[36:40]); keep per-page Hybrid PWM active when pwm_budget >= 80 so _hardware_render_loop scales up to full bus capacity (~250-290B), and promote to whole-frame dither only under extreme motion saturation (pwm_budget < 80) with a 1.0s hold and 224B probe recovery.
             _force_pwm = getattr(self, "_gray_force_pwm", False)
             self._gray_force_pwm = False
-            if gray_planes and not _force_pwm and getattr(self, "gray_mode", "hybrid") == "hybrid" and hasattr(self, "_apply_dither_img"):
+            _cur_gm = getattr(self, "_gray_frame_mode", None) or getattr(self, "gray_mode", "hybrid")
+            if gray_planes and not _force_pwm and _cur_gm in ("hybrid", "hybrid1", "hybrid2", "hybrid3") and hasattr(self, "_apply_dither_img"):
                 _shm_b = getattr(self, "_shm", None)
                 pwm_budget = struct.unpack("<I", _shm_b[36:40])[0] if (_shm_b is not None and len(_shm_b) >= 40) else 224
                 if not (48 <= pwm_budget <= 1024):
@@ -1615,32 +1660,17 @@ class Display:
                     self._hybrid_in_dither = True
                     in_dither = True
                 overflow_pages = None
+                dither_tiles = None
+                src_l = gray_planes[3] if (len(gray_planes) >= 4 and gray_planes[3] is not None) else None
                 if not in_dither:
-                    page_costs = []
-                    for p in range(8):
-                        x_b = (int.from_bytes(c_hi[p][1], "little") ^ int.from_bytes(c_lo[p][1], "little")).to_bytes(128, "little")
-                        page_costs.append(128 - x_b.count(0))
-                    # Comment (decision): Per-page Hybrid PWM+dither packs the lightest gray pages into pwm_budget for 3-phase PWM and swaps only overflow pages to static 8-bit dither (0 PWM delta bytes) so part of the frame stays in PWM during heavy gray scenes.
-                    if sum(page_costs) > pwm_budget:
-                        used_b = 0
-                        kept_gray = 0
-                        overflow_pages = set()
-                        for p in sorted(range(8), key=lambda idx: page_costs[idx]):
-                            cost = page_costs[p]
-                            if cost == 0:
-                                continue
-                            if used_b + cost <= pwm_budget:
-                                used_b += cost
-                                kept_gray += 1
-                            else:
-                                overflow_pages.add(p)
-                        if kept_gray == 0:
-                            self._hybrid_dither_hold_until = now_h + 1.0
-                            self._hybrid_in_dither = True
-                            in_dither = True
-                            overflow_pages = None
-                if in_dither or overflow_pages:
-                    src_l = gray_planes[3] if (len(gray_planes) >= 4 and gray_planes[3] is not None) else None
+                    force_full, overflow_pages, dither_tiles = self._select_hybrid_dither_tiles(_cur_gm, c_hi, c_lo, src_l, pwm_budget)
+                    if force_full:
+                        self._hybrid_dither_hold_until = now_h + 1.0
+                        self._hybrid_in_dither = True
+                        in_dither = True
+                        overflow_pages = None
+                        dither_tiles = None
+                if in_dither or overflow_pages or dither_tiles:
                     if src_l is not None:
                         if self.invert_mode:
                             src_l = ImageOps.invert(src_l)
@@ -1654,7 +1684,7 @@ class Display:
                             self._ui_pages_hi = c_hi
                             c_ph1 = None
                             c_lo = None
-                        else:
+                        elif overflow_pages:
                             c_hi = list(c_hi)
                             c_ph1 = list(c_ph1)
                             c_lo = list(c_lo)
@@ -1662,6 +1692,26 @@ class Display:
                                 c_hi[p] = c_dither[p]
                                 c_ph1[p] = c_dither[p]
                                 c_lo[p] = c_dither[p]
+                            self._ui_pages_hi = c_hi
+                        else:
+                            c_hi = list(c_hi)
+                            c_ph1 = list(c_ph1)
+                            c_lo = list(c_lo)
+                            for p in range(8):
+                                if any(dither_tiles[p * 8 : (p + 1) * 8]):
+                                    b_hi = bytearray(c_hi[p][1])
+                                    b_ph1 = bytearray(c_ph1[p][1])
+                                    b_lo = bytearray(c_lo[p][1])
+                                    d_b = c_dither[p][1]
+                                    for tx in range(8):
+                                        if dither_tiles[p * 8 + tx]:
+                                            s = tx * 16
+                                            b_hi[s : s + 16] = d_b[s : s + 16]
+                                            b_ph1[s : s + 16] = d_b[s : s + 16]
+                                            b_lo[s : s + 16] = d_b[s : s + 16]
+                                    c_hi[p] = (c_hi[p][0], bytes(b_hi))
+                                    c_ph1[p] = (c_ph1[p][0], bytes(b_ph1))
+                                    c_lo[p] = (c_lo[p][0], bytes(b_lo))
                             self._ui_pages_hi = c_hi
 
         shm = getattr(self, "_shm", None)
@@ -1760,9 +1810,141 @@ class Display:
             except Exception:
                 pass
 
+    # Comment (decision): Per-page Hybrid ('hybrid') packs the lightest gray pages into pwm_budget for 3-phase PWM and swaps overflow pages to static 8-bit dither, whereas 'hybrid1'/'hybrid2'/'hybrid3' distribute PWM vs static dither on 16x8 tiles (16 cols > 10B span-coalescing gap in find_dirty_spans_1bit) to eliminate horizontal page banding while saving I2C burst bytes.
+    def _select_hybrid_dither_tiles(self, gm: str, c_hi, c_lo, src_l, pwm_budget: int):
+        """Selects whole overflow pages (hybrid) or 16x8 tiles (hybrid1/hybrid2/hybrid3) to dither within pwm_budget."""
+        page_costs = []
+        for p in range(8):
+            x_b = (int.from_bytes(c_hi[p][1], "little") ^ int.from_bytes(c_lo[p][1], "little")).to_bytes(128, "little")
+            page_costs.append(128 - x_b.count(0))
+        total_cost = sum(page_costs)
+        if gm != "hybrid3" and total_cost <= pwm_budget:
+            return False, None, None
+        if gm == "hybrid":
+            used_b = 0
+            kept_gray = 0
+            overflow_pages = set()
+            for p in sorted(range(8), key=lambda idx: page_costs[idx]):
+                cost = page_costs[p]
+                if cost == 0:
+                    continue
+                if used_b + cost <= pwm_budget:
+                    used_b += cost
+                    kept_gray += 1
+                else:
+                    overflow_pages.add(p)
+            if kept_gray == 0:
+                return True, None, None
+            return False, overflow_pages, None
+
+        t0 = max(1, min(250, int(getattr(self, "pwm_t0", 48))))
+        t2 = max(t0 + 2, min(254, int(getattr(self, "pwm_t2", 208))))
+        g_raw = src_l.tobytes() if (src_l is not None and src_l.size == (128, 64)) else None
+        tile_costs = [0] * 64
+        tile_mid = [0] * 64
+        tile_grad = [0] * 64
+        for p in range(8):
+            y_base = p * 8
+            hi_p = c_hi[p][1]
+            lo_p = c_lo[p][1]
+            for tx in range(8):
+                idx = p * 8 + tx
+                x0 = tx * 16
+                c = 0
+                mid = 0
+                grad = 0
+                for dx in range(16):
+                    x = x0 + dx
+                    if hi_p[x] != lo_p[x]:
+                        c += 1
+                    if g_raw is not None:
+                        for bit in range(8):
+                            y = y_base + bit
+                            v = g_raw[y * 128 + x]
+                            if t0 <= v < t2:
+                                mid += 1
+                            if x > 0:
+                                grad += abs(v - g_raw[y * 128 + x - 1])
+                            if y > 0:
+                                grad += abs(v - g_raw[(y - 1) * 128 + x])
+                tile_costs[idx] = c
+                tile_mid[idx] = mid if g_raw is not None else c
+                tile_grad[idx] = grad
+
+        # Comment (invariant): Charge 12B per disjoint SH1106 span and cap at MAX_SPANS=6 (<=12 I2C msgs = <=2 8-msg ioctls) to match Rust compile_gray_fullscreen and hold 154.9Hz.
+        span_ovh = 12
+        max_spans = 6
+        kept = [False] * 64
+        used_wire = 0
+        active_spans = 0
+        kept_tiles = 0
+
+        def _delta_cost(idx: int):
+            p, tx = idx >> 3, idx & 7
+            lk = tx > 0 and kept[p * 8 + tx - 1]
+            rk = tx < 7 and kept[p * 8 + tx + 1]
+            dsp = -1 if (lk and rk) else (0 if (lk or rk) else 1)
+            nsp = active_spans + dsp
+            nw = max(0, used_wire + tile_costs[idx] + dsp * span_ovh)
+            return nsp, nw, (lk or rk)
+
+        def _try_keep(idx: int) -> bool:
+            nonlocal used_wire, active_spans, kept_tiles
+            if tile_costs[idx] == 0 or kept[idx]:
+                return False
+            nsp, nw, _ = _delta_cost(idx)
+            if nsp <= max_spans and nw <= pwm_budget:
+                kept[idx] = True
+                active_spans = nsp
+                used_wire = nw
+                kept_tiles += 1
+                return True
+            return False
+
+        if gm == "hybrid1":
+            base_sc = [(((tile_mid[i] + 1) * 256) // (16 + (tile_grad[i] >> 6))) if tile_costs[i] > 0 else 0 for i in range(64)]
+            for _ in range(64):
+                best_idx = -1
+                best_val = 0
+                for idx in range(64):
+                    if tile_costs[idx] == 0 or kept[idx]:
+                        continue
+                    nsp, nw, adj = _delta_cost(idx)
+                    if nsp > max_spans or nw > pwm_budget:
+                        continue
+                    sc = base_sc[idx] * 2 if adj else base_sc[idx]
+                    if sc > best_val:
+                        best_val = sc
+                        best_idx = idx
+                if best_idx < 0:
+                    break
+                _try_keep(best_idx)
+        elif gm == "hybrid2":
+            page_order = sorted(range(8), key=lambda p: (-sum(tile_mid[p * 8 : (p + 1) * 8]), p))
+            for p in page_order:
+                if page_costs[p] == 0:
+                    continue
+                cand = [p * 8 + tx for tx in range(8) if tile_costs[p * 8 + tx] > 0]
+                if cand:
+                    best_idx = max(cand, key=lambda i: (tile_mid[i], -i))
+                    _try_keep(best_idx)
+            for idx in sorted(range(64), key=lambda i: (-tile_mid[i], i)):
+                _try_keep(idx)
+        else:
+            cand = [p * 8 + tx for p in range(8) for tx in range(8) if tile_costs[p * 8 + tx] > 0 and ((p + (tx >> 1)) & 1) == 0]
+            for idx in sorted(cand, key=lambda i: (-tile_mid[i], i)):
+                _try_keep(idx)
+
+        dither_tile = [tile_costs[i] > 0 and not kept[i] for i in range(64)]
+        if not any(dither_tile):
+            return False, None, None
+        if kept_tiles == 0 and total_cost > pwm_budget:
+            return True, None, None
+        return False, None, dither_tile
+
     def set_gray_engine_config(self, gray_mode: str = None, dither_algo: str = None, dither_lo: int = None, dither_hi: int = None, dither_ramp: bool = None, pwm_t0: int = None, pwm_t1: int = None, pwm_t2: int = None):
         """Updates universal Gray Engine parameters live and invalidates cached dither tiles/LUTs."""
-        if gray_mode in ("hybrid", "pwm", "dithering", "off"):
+        if gray_mode in ("hybrid", "hybrid1", "hybrid2", "hybrid3", "pwm", "dithering", "off"):
             self.gray_mode = gray_mode
         if dither_algo in ("bayer8", "bayer4", "bayer2", "cluster", "ign", "floyd", "atkinson", "sierra", "temporal", "bluenoise"):
             self.dither_algo = dither_algo
@@ -2065,10 +2247,10 @@ class Display:
                     px[x, y] = 1 if ((x + y + parity) & 1) == 0 else 0
 
     def draw_gray_frame(self, x0: int, y0: int, w: int, h: int, gray_bytes: bytes, mode_override: str = None, scaled_source: bool = False):
-        # Universal 8-Bit Grayscale Engine (supports gray_mode: 'hybrid' [default], 'pwm', 'dithering')
+        # Universal 8-Bit Grayscale Engine (supports gray_mode: 'hybrid' [default], 'hybrid1', 'hybrid2', 'hybrid3', 'pwm', 'dithering')
         if not self.device or not self.draw:
             return
-        gm = mode_override if mode_override in ("hybrid", "pwm", "dithering", "off") else getattr(self, "gray_mode", "hybrid")
+        gm = mode_override if mode_override in ("hybrid", "hybrid1", "hybrid2", "hybrid3", "pwm", "dithering", "off") else getattr(self, "gray_mode", "hybrid")
         if (
             x0 == 0 and y0 == 0 and w == 128 and h == 64
             and len(gray_bytes) == 8192
@@ -2084,6 +2266,7 @@ class Display:
                 return
         g_img = Image.frombytes("L", (w, h), gray_bytes)
         self._gray_force_pwm = (gm == "pwm")
+        self._gray_frame_mode = gm
         self._gray_scaled_source = bool(scaled_source)
         if gm == "off":
             bw_lut = getattr(self, "_bw_thresh_lut", None)
@@ -2134,6 +2317,17 @@ class Display:
         self._pwm_gray_planes = (ph1_full, lo_full, (prev_sig, hash(gray_bytes)), src_full)
         self.has_active_marquee = True
 
+    def get_anim_phase(self, rad_per_sec: float = 3.6) -> float:
+        """Returns monotonic wall-clock animation phase so motion speed stays constant across 120Hz 1-bit and 51.73Hz PWM cadences."""
+        now = getattr(self, "_frame_now", None)
+        if now is None:
+            now = time.monotonic()
+        t0 = getattr(self, "_anim_epoch_t", None)
+        if t0 is None:
+            self._anim_epoch_t = now
+            return 0.0
+        return (now - t0) * float(rad_per_sec)
+
     def render_wireframe_3d(self, vertices, edges, angle_x: float, angle_y: float, angle_z: float = 0.0, scale: float = 18.0, cx: int = 64, cy: int = 32, faces=None, dist: float = 4.2):
         """
         System-Wide 3D Wireframe & Solid-Shaded Engine (Cube & Octahedron).
@@ -2141,6 +2335,77 @@ class Display:
         and 'temporal' 2x2) as draw_shaded_rect()!
         """
         if not self.device or not self.draw:
+            return
+        if faces is None:
+            if len(vertices) == 8:
+                faces = ((0,1,2,3), (4,7,6,5), (0,4,5,1), (2,6,7,3), (0,3,7,4), (1,5,6,2))
+            elif len(vertices) == 6:
+                faces = ((0,2,4), (0,4,3), (0,3,5), (0,5,2), (1,4,2), (1,3,4), (1,5,3), (1,2,5))
+        dither_mode = self._resolve_gray_mode(allow_off_fallback=False)
+        rlib = self._get_rust_oled_lib()
+        if rlib is not None and hasattr(rlib, "rasterize_wireframe_3d_1bit") and len(vertices) <= 64 and len(edges) <= 128:
+            import ctypes as _ct
+            if dither_mode in ("pwm", "temporal"):
+                self.has_active_marquee = True
+            m_id = {"pwm": 1, "spatial": 2, "temporal": 3}.get(dither_mode, 0) if faces else 0
+            nv = len(vertices)
+            v_arr = (_ct.c_float * (nv * 3))()
+            for idx, (vx, vy, vz) in enumerate(vertices):
+                v_arr[idx * 3] = float(vx)
+                v_arr[idx * 3 + 1] = float(vy)
+                v_arr[idx * 3 + 2] = float(vz)
+            ne = len(edges)
+            e_arr = (_ct.c_uint16 * (ne * 2))()
+            for idx, (ei, ej) in enumerate(edges):
+                e_arr[idx * 2] = int(ei)
+                e_arr[idx * 2 + 1] = int(ej)
+            nf = min(64, len(faces)) if faces else 0
+            f_arr = (_ct.c_int16 * max(4, nf * 4))()
+            for idx in range(nf):
+                fv = faces[idx]
+                f_arr[idx * 4] = int(fv[0])
+                f_arr[idx * 4 + 1] = int(fv[1])
+                f_arr[idx * 4 + 2] = int(fv[2])
+                f_arr[idx * 4 + 3] = int(fv[3]) if len(fv) >= 4 else -1
+            b_hi = getattr(self, "_rust_3d_hi_buf", None)
+            if b_hi is None:
+                b_hi = _ct.create_string_buffer(1024)
+                b_ph1 = _ct.create_string_buffer(1024)
+                b_lo = _ct.create_string_buffer(1024)
+                self._rust_3d_hi_buf = b_hi
+                self._rust_3d_ph1_buf = b_ph1
+                self._rust_3d_lo_buf = b_lo
+            else:
+                b_ph1 = self._rust_3d_ph1_buf
+                b_lo = self._rust_3d_lo_buf
+            drew_pwm = rlib.rasterize_wireframe_3d_1bit(
+                self.image.tobytes(),
+                v_arr,
+                nv,
+                e_arr,
+                ne,
+                f_arr if nf > 0 else None,
+                nf,
+                _ct.c_float(angle_x),
+                _ct.c_float(angle_y),
+                _ct.c_float(angle_z),
+                _ct.c_float(scale),
+                int(cx),
+                int(cy),
+                _ct.c_float(dist),
+                m_id,
+                getattr(self, "_frame_seq", 0) & 1,
+                b_hi,
+                b_ph1,
+                b_lo,
+            )
+            self.image = Image.frombytes("1", (128, 64), b_hi.raw)
+            self.draw = ImageDraw.Draw(self.image)
+            self._canvas_is_black = False
+            if drew_pwm:
+                ph1_img = Image.frombytes("1", (128, 64), b_ph1.raw)
+                lo_img = Image.frombytes("1", (128, 64), b_lo.raw)
+                self._pwm_gray_planes = (ph1_img, lo_img, (round(angle_x, 3), round(angle_y, 3), round(scale, 1), nv))
             return
         import math
         cx_a, sx_a = math.cos(angle_x), math.sin(angle_x)
