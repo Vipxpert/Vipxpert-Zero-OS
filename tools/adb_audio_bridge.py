@@ -37,18 +37,39 @@ def write_state(payload: dict):
         pass
 
 
+_CACHED_ADB_IF_DIR = ""
+
+
+def _read_sysfs_hex(path: str) -> str:
+    with open(path, "r", encoding="ascii", errors="ignore") as f:
+        return f.read().strip().lower()
+
+
+def _is_adb_interface_dir(if_dir: str) -> bool:
+    try:
+        return (
+            _read_sysfs_hex(os.path.join(if_dir, "bInterfaceClass")) == "ff"
+            and _read_sysfs_hex(os.path.join(if_dir, "bInterfaceSubClass")) == "42"
+            and _read_sysfs_hex(os.path.join(if_dir, "bInterfaceProtocol")) == "01"
+        )
+    except Exception:
+        return False
+
+
 def _has_usb_adb_hardware() -> bool:
     """Zero-fork sysfs check: returns True only when a physical USB interface exposes Android ADB (Class ff, SubClass 42, Protocol 01)."""
-    import glob
-    for if_dir in glob.glob("/sys/bus/usb/devices/*:*"):
-        try:
-            cls = open(os.path.join(if_dir, "bInterfaceClass")).read().strip().lower()
-            sub = open(os.path.join(if_dir, "bInterfaceSubClass")).read().strip().lower()
-            pro = open(os.path.join(if_dir, "bInterfaceProtocol")).read().strip().lower()
-            if cls == "ff" and sub == "42" and pro == "01":
-                return True
-        except Exception:
-            continue
+    global _CACHED_ADB_IF_DIR
+    if _CACHED_ADB_IF_DIR and _is_adb_interface_dir(_CACHED_ADB_IF_DIR):
+        return True
+    _CACHED_ADB_IF_DIR = ""
+    try:
+        with os.scandir("/sys/bus/usb/devices") as it:
+            for entry in it:
+                if ":" in entry.name and _is_adb_interface_dir(entry.path):
+                    _CACHED_ADB_IF_DIR = entry.path
+                    return True
+    except Exception:
+        pass
     return False
 
 
@@ -213,7 +234,9 @@ class AdbAudioBridge:
                     if even_len > 0:
                         samples = array.array("h")
                         samples.frombytes(chunk[:even_len])
-                        peak = max((abs(x) for x in samples), default=0)
+                        hi = max(samples)
+                        lo = min(samples)
+                        peak = hi if hi >= -lo else -lo
                         if peak > max_peak_seen:
                             max_peak_seen = peak
                     if peak >= SILENCE_PEAK_THRESHOLD:
