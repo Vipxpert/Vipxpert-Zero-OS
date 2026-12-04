@@ -26,7 +26,7 @@ class AmbientHudScene(ScenePlugin):
         pwr = getattr(self.ui, "power_state", {})
         bat_s = f"{pwr.get('percent', 0.0):.0f}%" if (not pwr.get("error", True) or pwr.get("voltage", 0.0) > 0.5) else ""
         self.display.draw.rectangle((0, 0, 127, 12), fill=1)
-        self.display.draw.text((2, 0), f"AMB {'ON' if amb_on else 'STBY'} | {dac_badge} {bat_s}", font=self.display.font_small, fill=0)
+        self.app.draw_inverted_text(2, 0, f"AMB {'ON' if amb_on else 'STBY'} | {dac_badge} {bat_s}")
         self.display.draw_text(2, 14, f"Mic: +{gain}dB ({rng})")
         self.display.draw_text(2, 26, f"Mix: {t_vol}%  Wind:{wind}Hz")
         vol_str = getattr(self.ui, "pi_volume_str", "N/A")

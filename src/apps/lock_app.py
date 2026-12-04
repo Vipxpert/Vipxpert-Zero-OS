@@ -2881,23 +2881,8 @@ finally:
 
 
     def _draw_inverted_text(self, x: int, y: int, s_txt: str):
-        """Blits black (fill=0) text onto white header bars via a bounded FIFO 1-bit glyph mask cache (~90x faster than FreeType per-frame)."""
-        if not s_txt:
-            return
-        cache = getattr(self, "_inv_sprite_cache", None)
-        if cache is None:
-            cache = {}
-            self._inv_sprite_cache = cache
-        sp = cache.get(s_txt)
-        if sp is None:
-            if len(cache) >= 128:
-                cache.pop(next(iter(cache)), None)
-            font = self.display.font_small
-            w_p = max(1, int(round(font.getlength(s_txt))) if hasattr(font, "getlength") else len(s_txt) * 6)
-            sp = Image.new("1", (w_p + 2, 13), 0)
-            ImageDraw.Draw(sp).text((0, 0), s_txt, font=font, fill=1)
-            cache[s_txt] = sp
-        self.display.image.paste(0, (int(x), int(y)), mask=sp)
+        """Delegates inverted header text to single-source BaseApp.draw_inverted_text()."""
+        self.draw_inverted_text(x, y, s_txt)
 
     def _draw_power_scope(self):
         self._sync_scope_burst()

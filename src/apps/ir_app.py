@@ -858,15 +858,25 @@ class IRCommandGridApp(BaseApp):
         return out
 
     def _text_w(self, text: str) -> int:
+        if not text:
+            return 0
+        w_cache = getattr(self.display, '_text_w_cache', None)
+        if w_cache is None:
+            w_cache = {}
+            self.display._text_w_cache = w_cache
+        cached = w_cache.get(text)
+        if cached is not None:
+            return cached
         font = getattr(self.display, 'font_small', None)
-        if font is not None and hasattr(font, 'getlength'):
-            return int(round(font.getlength(text)))
-        return len(text) * 6
+        val = int(round(font.getlength(text))) if (font is not None and hasattr(font, 'getlength')) else len(text) * 6
+        if len(w_cache) > 256:
+            w_cache.clear()
+        w_cache[text] = val
+        return val
 
     def _draw_state(self):
         super()._draw_state()
         draw = self.display.draw
-        font = self.display.font_small
 
         # 1. Top Inverted Header (y=0..11): Device/Mode left, Status or Page right
         draw.rectangle((0, 0, 127, 11), fill=1)
@@ -882,8 +892,8 @@ class IRCommandGridApp(BaseApp):
         else:
             left_raw = self.device.get('name', 'IR')
         title_str = self._fit_text(left_raw, right_x - 6)
-        draw.text((2, 0), title_str, font=font, fill=0)
-        draw.text((right_x, 0), right_str, font=font, fill=0)
+        self.draw_inverted_text(2, 0, title_str)
+        self.draw_inverted_text(right_x, 0, right_str)
 
         # 2. 3x3 9-Slot Keypad Grid (x: 0..42, 43..85, 86..127 | y: 13..29, 30..46, 47..63)
         col_bounds = ((0, 42), (43, 85), (86, 127))
@@ -910,10 +920,16 @@ class IRCommandGridApp(BaseApp):
                 lw = self._text_w(label)
                 tx = x0 + max(2, ((x1 - x0 + 1) - lw) // 2)
                 ty = y0 + 2
-                draw.text((tx, ty), label, font=font, fill=0 if is_active else 1)
+                if is_active:
+                    self.draw_inverted_text(tx, ty, label)
+                else:
+                    self.display.draw_text(tx, ty, label)
             else:
                 slot_lbl = str(slot + 1)
                 lw = self._text_w(slot_lbl)
                 tx = x0 + ((x1 - x0 + 1) - lw) // 2
                 ty = y0 + 2
-                draw.text((tx, ty), slot_lbl, font=font, fill=0 if is_active else 1)
+                if is_active:
+                    self.draw_inverted_text(tx, ty, slot_lbl)
+                else:
+                    self.display.draw_text(tx, ty, slot_lbl)

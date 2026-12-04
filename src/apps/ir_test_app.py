@@ -158,7 +158,7 @@ class IRTestApp(BaseApp):
                 self.display.draw_text(16, 24, "Point IR Remote")
 
         # 1. Top Inverted Protocol Banner Text (y=0..11)
-        self.display.draw.text((2, 0), f"{self.decoded_str}{rx_tag}", font=self.display.font_small, fill=0)
+        self.draw_inverted_text(2, 0, f"{self.decoded_str}{rx_tag}")
 
         # 3. Bottom Controls & Timing Readout (y=51)
         zm_ms = self.zoom_us // 1000
