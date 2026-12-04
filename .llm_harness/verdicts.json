@@ -428,6 +428,42 @@
     "main.py": "79efb5c3fa78d10407ebda9a25bcf6f2c1b891f4"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "ir_analyzer.py\tcart_launcher_icons": {
+   "path": "ir_analyzer.py",
+   "verdict": "RUST_DONE",
+   "note": "Delegates LIRC pulse parsing and protocol decoding to Rust IRTransceiver in bin/libvip_scenes_fast.so",
+   "session": "cart_launcher_icons",
+   "script": "CDR-1870",
+   "time": 1796359923.069577,
+   "inventory": {
+    "ir_analyzer.py": "9d48fdce889ef4911a27ee030082536b5f994d96"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "ir_analyzer_duration.py\tcart_launcher_icons": {
+   "path": "ir_analyzer_duration.py",
+   "verdict": "RUST_DONE",
+   "note": "Delegates baseline/capture pulse parsing and protocol decoding to Rust IRTransceiver",
+   "session": "cart_launcher_icons",
+   "script": "CDR-1870",
+   "time": 1796359923.0705976,
+   "inventory": {
+    "ir_analyzer_duration.py": "5f279b729ee484594ab7c29c72ac1fa54253fc1b"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "ir_timeline.py\tcart_launcher_icons": {
+   "path": "ir_timeline.py",
+   "verdict": "RUST_DONE",
+   "note": "Uses Rust IRTransceiver.parse_pulses for zero-split LIRC edge counting",
+   "session": "cart_launcher_icons",
+   "script": "CDR-1870",
+   "time": 1796359923.0709267,
+   "inventory": {
+    "ir_timeline.py": "93424abfac8100d080d9475c380e3ddbddf7b79a"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
