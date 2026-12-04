@@ -171,12 +171,12 @@
   "src/core/database.py\tcart_launcher_icons": {
    "path": "src/core/database.py",
    "verdict": "CLEAN_IO",
-   "note": "O(1) RAM write-through _settings_cache warmed once on first get_setting(); relational IR/BT/music queries run only on user CRUD actions",
+   "note": "Thread-local pooled SQLite connection with WAL mode, synchronous=NORMAL, O(1) RAM _settings_cache, and no-op write coalescing",
    "session": "cart_launcher_icons",
-   "script": "VP-1854",
-   "time": 1796356088.95666,
+   "script": "CDR-1862",
+   "time": 1796358627.4658046,
    "inventory": {
-    "src/core/database.py": "2f5bff1d8c4ec8f08a1c0501c99b73627ae21451"
+    "src/core/database.py": "c67e7a3c2e08bfd7894ed88ffb969808a804a21e"
    },
    "campaign": "rust_hotpath_audit"
   },
