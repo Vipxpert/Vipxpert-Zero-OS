@@ -1,5 +1,9 @@
 # /vipxpert_minimal_os/src/scenes/savers/ambient_pond.py
+import ctypes
+import math
 import random
+from PIL import Image, ImageDraw
+from src.scenes.savers import get_rust_scenes_lib
 from src.ui.scene_manager import ScenePlugin
 
 
@@ -21,8 +25,6 @@ class AmbientPondScene(ScenePlugin):
 
     def draw(self):
         # Minimalist Solid-Geometry Rain Pond (Native 1:1 128x64 crisp circles/ellipses/arcs in 100% dot-free 51.7Hz PWM)
-        import math
-        from PIL import Image, ImageDraw
         self.app._ensure_ambient_physics()
         self.display.has_active_marquee = True
         dt = self.app.get_scene_dt(self.SCENE_ID, ref_fps=30.0)
@@ -34,8 +36,6 @@ class AmbientPondScene(ScenePlugin):
 
         # Comment (invariant): Never call draw_shaded_rect(0, 46, 127, 63, ...) here; in UI PWM mode (not is_fs_pwm), _flush_precompiled_pages skips Pages 6 & 7 (y=48..63) on ph0/ph1 and flushes lo_copy (solid 0) on ph2, permanently blacking out the bottom third of the pond!
         # Comment (invariant): Keep native 128x64 solid PWM gray columns strictly <= 180B (no supersampling blur, no noisy polygon outlines) so Display.show() stays 100% in dot-free 51.73Hz 3-phase PWM and never falls back to 20Hz stipple dithering.
-        import ctypes
-        from src.scenes.savers import get_rust_scenes_lib
         dt_sec = max(0.002, min(0.08, dt / 30.0))
 
         Y_SQUASH = 0.72
@@ -88,13 +88,24 @@ class AmbientPondScene(ScenePlugin):
                 for j in range(12):
                     k_arr[idx * 12 + j] = float(k[j])
 
-            rip_l = [rp if len(rp) >= 5 else [float(rp[0]), float(rp[1]), float(rp[2]), float(rp[3]), 1.0] for rp in self.app.pond_ripples if rp and isinstance(rp[0], (int, float))][-3:]
-            n_r = self._rust_n_r
-            n_r.value = len(rip_l)
+            raw_rips = self.app.pond_ripples
             r_arr = self._rust_r_arr
-            for idx, rp in enumerate(rip_l):
-                for j in range(5):
-                    r_arr[idx * 5 + j] = float(rp[j])
+            r_cnt = 0
+            start_r = max(0, len(raw_rips) - 3)
+            for r_i in range(start_r, len(raw_rips)):
+                rp = raw_rips[r_i]
+                if rp and isinstance(rp[0], (int, float)):
+                    base_r = r_cnt * 5
+                    r_arr[base_r] = float(rp[0])
+                    r_arr[base_r + 1] = float(rp[1])
+                    r_arr[base_r + 2] = float(rp[2])
+                    r_arr[base_r + 3] = float(rp[3])
+                    r_arr[base_r + 4] = float(rp[4]) if len(rp) >= 5 else 1.0
+                    r_cnt += 1
+                    if r_cnt == 3:
+                        break
+            n_r = self._rust_n_r
+            n_r.value = r_cnt
 
             pad_l = self.app.pond_pads_subpx
             n_p = len(pad_l)
@@ -108,21 +119,37 @@ class AmbientPondScene(ScenePlugin):
                 for j in range(10):
                     p_arr[idx * 10 + j] = float(1.0 if (j == 7 and lf[j]) else (0.0 if j == 7 else lf[j]))
 
-            peb_l = [pb for pb in self.app.pond_pebbles if len(pb) == 5][-3:]
-            n_pb = self._rust_n_pb
-            n_pb.value = len(peb_l)
+            raw_pebs = self.app.pond_pebbles
             pb_arr = self._rust_pb_arr
-            for idx, pb in enumerate(peb_l):
-                for j in range(5):
-                    pb_arr[idx * 5 + j] = float(pb[j])
+            pb_cnt = 0
+            start_pb = max(0, len(raw_pebs) - 3)
+            for p_i in range(start_pb, len(raw_pebs)):
+                pb = raw_pebs[p_i]
+                if len(pb) == 5:
+                    base_p = pb_cnt * 5
+                    for j in range(5):
+                        pb_arr[base_p + j] = float(pb[j])
+                    pb_cnt += 1
+                    if pb_cnt == 3:
+                        break
+            n_pb = self._rust_n_pb
+            n_pb.value = pb_cnt
 
-            dng_l = self.app.pond_danger_zones[-4:]
-            n_dg = self._rust_n_dg
-            n_dg.value = len(dng_l)
+            raw_dngs = self.app.pond_danger_zones
             dg_arr = self._rust_dg_arr
-            for idx, dz in enumerate(dng_l):
-                for j in range(4):
-                    dg_arr[idx * 4 + j] = float(dz[j])
+            dg_cnt = 0
+            start_dg = max(0, len(raw_dngs) - 4)
+            for d_i in range(start_dg, len(raw_dngs)):
+                dz = raw_dngs[d_i]
+                if len(dz) >= 4:
+                    base_d = dg_cnt * 4
+                    for j in range(4):
+                        dg_arr[base_d + j] = float(dz[j])
+                    dg_cnt += 1
+                    if dg_cnt == 4:
+                        break
+            n_dg = self._rust_n_dg
+            n_dg.value = dg_cnt
 
             drp_l = self.app.pond_drops
             n_dr = len(drp_l)
@@ -158,13 +185,45 @@ class AmbientPondScene(ScenePlugin):
                 for j in range(12):
                     if j != 7:
                         koi_l[idx][j] = k_arr[idx * 12 + j]
-            self.app.pond_ripples = [[r_arr[idx * 5 + j] for j in range(5)] for idx in range(n_r.value)]
+            nr_out = n_r.value
+            while len(raw_rips) > nr_out:
+                raw_rips.pop()
+            for idx in range(nr_out):
+                base_r = idx * 5
+                if idx < len(raw_rips) and isinstance(raw_rips[idx], list) and len(raw_rips[idx]) == 5:
+                    rp_it = raw_rips[idx]
+                    for j in range(5):
+                        rp_it[j] = r_arr[base_r + j]
+                elif idx < len(raw_rips):
+                    raw_rips[idx] = [r_arr[base_r + j] for j in range(5)]
+                else:
+                    raw_rips.append([r_arr[base_r + j] for j in range(5)])
             for idx in range(n_p):
                 for j in range(10):
                     if j != 7:
                         pad_l[idx][j] = p_arr[idx * 10 + j]
-            self.app.pond_pebbles = [[pb_arr[idx * 5 + j] for j in range(5)] for idx in range(n_pb.value)]
-            self.app.pond_danger_zones = [[dg_arr[idx * 4 + j] for j in range(4)] for idx in range(n_dg.value)]
+            npb_out = n_pb.value
+            while len(raw_pebs) > npb_out:
+                raw_pebs.pop()
+            for idx in range(npb_out):
+                base_p = idx * 5
+                if idx < len(raw_pebs) and len(raw_pebs[idx]) == 5:
+                    pb_it = raw_pebs[idx]
+                    for j in range(5):
+                        pb_it[j] = pb_arr[base_p + j]
+                else:
+                    raw_pebs.append([pb_arr[base_p + j] for j in range(5)])
+            ndg_out = n_dg.value
+            while len(raw_dngs) > ndg_out:
+                raw_dngs.pop()
+            for idx in range(ndg_out):
+                base_d = idx * 4
+                if idx < len(raw_dngs) and len(raw_dngs[idx]) == 4:
+                    dz_it = raw_dngs[idx]
+                    for j in range(4):
+                        dz_it[j] = dg_arr[base_d + j]
+                else:
+                    raw_dngs.append([dg_arr[base_d + j] for j in range(4)])
             for idx in range(n_dr):
                 for j in range(7):
                     drp_l[idx][j] = dr_arr[idx * 7 + j]

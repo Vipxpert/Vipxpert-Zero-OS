@@ -69,6 +69,7 @@ class Keypad:
         self.sample_delay = 0.00035       # 350us between batch reads (~1.55ms total per row, ~6.4ms full matrix)
         self.master_poll_interval = 0.004 # 4ms inter-sweep rest (~93Hz full-matrix cadence, <10ms worst-case latency)
         self.release_debounce_sweeps = 1  # Bridge 1 transient open sweep (~9ms) so worn domes never chatter/drop
+        self._empty_keys = frozenset()
 
     def _try_open_rust_keypad(self):
         self._rust_kp_lib = None
@@ -165,7 +166,7 @@ class Keypad:
                 int(self.min_valid_samples),
             )
             if mask == 0:
-                return set()
+                return self._empty_keys
             hit_coords = [(idx >> 2, idx & 3) for idx in range(16) if (mask & (1 << idx))]
             return self._filter_ghost_hits(hit_coords)
         if not self.request:
@@ -266,7 +267,10 @@ class Keypad:
 
         while self.is_running:
             pressed_keys = self.scan_matrix_sync()
-            self._process_scan_keys(pressed_keys, time.monotonic())
+            if pressed_keys or self._active_keys:
+                self._process_scan_keys(pressed_keys, time.monotonic())
+            elif self._raw_active_keys:
+                self._raw_active_keys = self._empty_keys
 
             sleep_time = self.master_poll_interval
             if hasattr(self, 'ui_manager') and getattr(self.ui_manager, 'is_screen_off', False) and not self._active_keys:

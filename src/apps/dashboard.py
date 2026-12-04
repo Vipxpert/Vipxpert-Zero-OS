@@ -1,7 +1,11 @@
 # /vipxpert_minimal_os/src/apps/dashboard.py
+import array
+import asyncio
+import fcntl
 import os
 import socket
-import asyncio
+import struct
+import time
 from src.ui.base_app import BaseApp
 
 class DashboardApp(BaseApp):
@@ -12,10 +16,11 @@ class DashboardApp(BaseApp):
     LIVE_REFRESH_INTERVAL = 5.0
 
     def __init__(self, display, ui_manager):
-        from src.ui.components import SmoothScrollController
+        import src.ui.components as _uic
         super().__init__(display)
         self.ui = ui_manager
-        self._scroll_ctrl = SmoothScrollController(track_cursor=False)
+        self._uic = _uic
+        self._scroll_ctrl = _uic.SmoothScrollController(track_cursor=False)
         self.cpu_temp = "0.0°C"
         self.ram_usage = "N/A"
         self.ip4_address = "Loading..."
@@ -124,9 +129,6 @@ class DashboardApp(BaseApp):
         # ZeroTier IPv4 via native SIOCGIFCONF ioctl (0 kernel forks, <1ms)
         self.zt_ip_address = None
         try:
-            import fcntl
-            import struct
-            import array
             with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
                 buf = array.array('B', b'\0' * 4096)
                 out_bytes = struct.unpack('iL', fcntl.ioctl(
@@ -218,9 +220,8 @@ class DashboardApp(BaseApp):
 
     def _build_layout(self):
         """Compiles dashboard rows and time-driven marquee slices on every compositor frame."""
-        import time as _tm
-        import src.ui.components as _uic
-        now_t = _tm.monotonic()
+        _uic = self._uic
+        now_t = time.monotonic()
         if getattr(self, 'ip4_address', None) is None:
             self.ip4_address = "Loading..."
             self.cpu_temp = "--.-°C"
@@ -372,8 +373,7 @@ class DashboardApp(BaseApp):
 
     def _draw_state(self):
         """Compositor hook to compile time-driven marquee slices and paint the dashboard layout to RAM."""
-        import time as _tm
-        now_t = getattr(self.display, "_frame_now", _tm.monotonic())
+        now_t = getattr(self.display, "_frame_now", None) or time.monotonic()
         media = self.ui.media_arbiter.get_now_playing()
         raw_title = media.get('title', 'No Media')
         title_s = str(raw_title.value if hasattr(raw_title, 'value') else raw_title)
@@ -384,6 +384,7 @@ class DashboardApp(BaseApp):
         status_s = str(raw_status.value if hasattr(raw_status, 'value') else raw_status)
         raw_codec = self.ui.bt_daemon.media_state.get('codec', 'N/A')
         codec_s = str(raw_codec.value if hasattr(raw_codec, 'value') else raw_codec)
+        pwr = getattr(self.ui, 'power_state', None) or {}
 
         state_key = (
             title_s,
@@ -401,7 +402,8 @@ class DashboardApp(BaseApp):
             getattr(self.ui, 'i2s_manually_killed', False),
             getattr(self, 'scroll_offset', 0),
             int(round(float(getattr(self, '_anim_scroll_px', 0.0)))),
-            int(now_t // 2),
+            round(float(pwr.get('percent', 0.0)), 1),
+            pwr.get('icon', ''),
         )
 
         # Comment (invariant): Never take the static frame-cache early return while SmoothScrollController is active (hold-scroll in flight or tap-ease settling); otherwise frames with step_px==0 skip _build_layout() and freeze the scroll.
@@ -447,8 +449,17 @@ class DashboardApp(BaseApp):
         self._build_layout()
         self.layout.render()
         self._cached_state_key = state_key
-        self._cached_has_marquee = bool(getattr(self.display, "has_active_marquee", False))
-        try:
-            self._cached_frame_img = self.display.image.copy()
-        except Exception:
+        has_mq_after = bool(getattr(self.display, "has_active_marquee", False))
+        self._cached_has_marquee = has_mq_after
+        # Comment (optimization): Avoid allocating 51.73 PIL Image.copy() buffers/sec while marquees or smooth-scroll are actively moving; snapshot the 128x64 frame only when stationary or once all active marquee slots enter their 1.2s read-pause.
+        should_cache_img = not vscroll_active
+        if should_cache_img and has_mq_after:
+            slots_after = getattr(self.display, "_marquee_slots", None) or {}
+            should_cache_img = bool(slots_after) and all(now_t < float(sl.get("pause_until", 0.0)) for sl in slots_after.values())
+        if should_cache_img:
+            try:
+                self._cached_frame_img = self.display.image.copy()
+            except Exception:
+                self._cached_frame_img = None
+        else:
             self._cached_frame_img = None
