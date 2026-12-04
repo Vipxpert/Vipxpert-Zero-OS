@@ -135,12 +135,12 @@
   "src/apps/dashboard.py\tcart_launcher_icons": {
    "path": "src/apps/dashboard.py",
    "verdict": "CLEAN_IO",
-   "note": "1Hz sysfs/procfs reads + SmoothScrollController + battery-keyed PIL frame cache skipped during active scroll",
+   "note": "Static paused-media rows, 3-lap telemetry marquee cap, and battery-keyed PIL frame cache",
    "session": "cart_launcher_icons",
-   "script": "GCRP-1979",
-   "time": 1796378680.7233546,
+   "script": "GRP-1987",
+   "time": 1796380364.1715224,
    "inventory": {
-    "src/apps/dashboard.py": "af252a41a3138731da80274b98e736f975fcf028"
+    "src/apps/dashboard.py": "ec9301d97569d61607cdc72ff94d789fb6b1f0f1"
    },
    "campaign": "rust_hotpath_audit"
   },
@@ -279,12 +279,12 @@
   "src/apps/lock_app.py\tcart_launcher_icons": {
    "path": "src/apps/lock_app.py",
    "verdict": "RUST_DONE",
-   "note": "DSO, pitch_silk, spectrum bars, O(1) viz_diag deque, and vertical slide transition run in Rust",
+   "note": "DSO, pitch_silk, spectrum, O(1) viz_diag deque, and zero-copy scope stride run in Rust",
    "session": "cart_launcher_icons",
-   "script": "GRP-1981",
-   "time": 1796378785.7011886,
+   "script": "GRP-1987",
+   "time": 1796380364.172892,
    "inventory": {
-    "src/apps/lock_app.py": "8d6f0946f7163d07f501d91ff4645c2f7bbb6cb1"
+    "src/apps/lock_app.py": "ed1e8cd77f3c0725c438bdb6d6084681d20033e3"
    },
    "campaign": "rust_hotpath_audit"
   },
