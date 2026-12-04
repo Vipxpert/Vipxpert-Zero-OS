@@ -135,12 +135,12 @@
   "src/apps/dashboard.py\tcart_launcher_icons": {
    "path": "src/apps/dashboard.py",
    "verdict": "CLEAN_IO",
-   "note": "1Hz sysfs/procfs reads + cached 128x64 PIL frame across unchanged telemetry/scroll ticks",
+   "note": "1Hz sysfs/procfs reads + SmoothScrollController + cached 128x64 PIL frame across unchanged telemetry/scroll ticks",
    "session": "cart_launcher_icons",
-   "script": "VP-1853",
-   "time": 1796356053.2206988,
+   "script": "P-1957",
+   "time": 1796375029.5804837,
    "inventory": {
-    "src/apps/dashboard.py": "fe9590d6a4a1ee478d9aa0e9eb56c6a3f17b08f2"
+    "src/apps/dashboard.py": "38d36ac09cd09b074aeeb2f6592533c563660c83"
    },
    "campaign": "rust_hotpath_audit"
   },
@@ -510,6 +510,30 @@
    "time": 1796373329.327878,
    "inventory": {
     "src/scenes/music/amb_music_hybrid.py": "6ea387dd4d6ac39a2bd510b17ef4127970e87041"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "rust_workers/Cargo.toml\tcart_launcher_icons": {
+   "path": "rust_workers/Cargo.toml",
+   "verdict": "RUST_DONE",
+   "note": "Release profile opt-level=3, thin LTO, panic=abort, strip=true, and minimal wasmi features",
+   "session": "cart_launcher_icons",
+   "script": "P-1957",
+   "time": 1796375029.5808542,
+   "inventory": {
+    "rust_workers/Cargo.toml": "3e76a6fb698df00cec19ca52649822127f4d0f87"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/core/bluez_avrcp_patch.py\tcart_launcher_icons": {
+   "path": "src/core/bluez_avrcp_patch.py",
+   "verdict": "CLEAN_IO",
+   "note": "One-time boot binary patcher for BlueZ 5.72 AVRCP Control channel fallback",
+   "session": "cart_launcher_icons",
+   "script": "P-1957",
+   "time": 1796375029.5810966,
+   "inventory": {
+    "src/core/bluez_avrcp_patch.py": "5fd97b1f29e12a2bc524cb6d76cf9e714f85e7e6"
    },
    "campaign": "rust_hotpath_audit"
   }
