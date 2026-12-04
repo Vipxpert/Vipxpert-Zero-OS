@@ -2830,41 +2830,78 @@ finally:
             self.display.draw_text(2, 51, "[0]Tare Base  [1-3]Mode")
             return
 
-        self.display.draw.rectangle((0, 0, 127, 11), fill=1)
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
+        rlib = get_rust_scenes_lib()
+        sampled = hist[::self.scope_stride][-60:] if len(hist) >= 2 else ()
+        if rlib is not None and hasattr(rlib, "render_power_wave_1bit"):
+            sbuf = getattr(self, "_rust_scope_1bit", None)
+            if sbuf is None:
+                sbuf = ctypes.create_string_buffer(1024)
+                self._rust_scope_1bit = sbuf
+                self._rust_pwr_arr = (ctypes.c_double * 64)()
+            n_s = len(sampled)
+            if n_s >= 2:
+                parr = self._rust_pwr_arr
+                for idx, pt in enumerate(sampled):
+                    parr[idx] = float(pt[1])
+                rlib.render_power_wave_1bit(parr, n_s, sbuf)
+            else:
+                rlib.render_power_wave_1bit(None, 0, sbuf)
+            self.display.image.frombytes(sbuf.raw)
+        else:
+            self.display.draw.rectangle((0, 0, 127, 11), fill=1)
+            gx1, gy1, gx2, gy2 = 2, 13, 125, 50
+            self.display.draw.rectangle((gx1, gy1, gx2, gy2), outline=1, fill=0)
+            if len(sampled) >= 2:
+                c_vals = [pt[1] for pt in sampled]
+                c_lo, c_hi = min(c_vals), max(c_vals)
+                span = max(40.0, c_hi - c_lo)
+                mid = (c_hi + c_lo) * 0.5
+                lo_b, hi_b = mid - span * 0.55, mid + span * 0.55
+                w_px, h_px = gx2 - gx1 - 2, gy2 - gy1 - 2
+                pts = []
+                for idx, (_, c_val) in enumerate(sampled):
+                    px = gx1 + 1 + int((idx / max(1, len(sampled) - 1)) * w_px)
+                    norm = max(0.0, min(1.0, (c_val - lo_b) / max(1.0, hi_b - lo_b)))
+                    py = gy2 - 1 - int(norm * h_px)
+                    pts.append((px, py))
+                for i in range(len(pts) - 1):
+                    self.display.draw.line((pts[i], pts[i + 1]), fill=1)
         self.display.draw.text((2, 0), f"{v_now:.2f}V {c_now:+.0f}mA {rt_str}", font=self.display.font_small, fill=0)
-        gx1, gy1, gx2, gy2 = 2, 13, 125, 50
-        self.display.draw.rectangle((gx1, gy1, gx2, gy2), outline=1, fill=0)
-        if len(hist) >= 2:
-            sampled = hist[::self.scope_stride][-60:]
-            c_vals = [pt[1] for pt in sampled]
-            c_lo, c_hi = min(c_vals), max(c_vals)
-            span = max(40.0, c_hi - c_lo)
-            mid = (c_hi + c_lo) * 0.5
-            lo_b, hi_b = mid - span * 0.55, mid + span * 0.55
-            w_px, h_px = gx2 - gx1 - 2, gy2 - gy1 - 2
-            pts = []
-            for idx, (_, c_val) in enumerate(sampled):
-                px = gx1 + 1 + int((idx / max(1, len(sampled) - 1)) * w_px)
-                norm = max(0.0, min(1.0, (c_val - lo_b) / max(1.0, hi_b - lo_b)))
-                py = gy2 - 1 - int(norm * h_px)
-                pts.append((px, py))
-            for i in range(len(pts) - 1):
-                self.display.draw.line((pts[i], pts[i + 1]), fill=1)
         st_tag = "HOLD" if paused else f"{self.scope_stride}x"
         self.display.draw_text(2, 51, f"{mw_now:+d}mW [{st_tag}] 1-3:Vw 0:Tr")
 
     def _draw_mic_ultrasonic(self):
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
         self._sync_scope_burst()
         self.display.has_active_marquee = True
         d = self.usonic_data
         pk_khz, pk_db = d["peak_hz"] / 1000.0, d["peak_db"]
         het_tag = "HET:ON" if self.usonic_listen else "5:Listen"
+        rlib = get_rust_scenes_lib()
         if self.usonic_view == 1:
-            self.display.draw.rectangle((0, 0, 127, 11), fill=1)
+            bins_u = d["us_bins"]
+            if rlib is not None and hasattr(rlib, "render_mic_bins_1bit"):
+                sbuf = getattr(self, "_rust_scope_1bit", None)
+                if sbuf is None:
+                    sbuf = ctypes.create_string_buffer(1024)
+                    self._rust_scope_1bit = sbuf
+                barr = getattr(self, "_rust_mic_bins", None)
+                if barr is None or len(barr) < len(bins_u):
+                    barr = (ctypes.c_int32 * max(32, len(bins_u)))()
+                    self._rust_mic_bins = barr
+                for i, bh in enumerate(bins_u):
+                    barr[i] = int(bh)
+                rlib.render_mic_bins_1bit(barr, len(bins_u), 0, 0, 0.0, 0.0, sbuf)
+                self.display.image.frombytes(sbuf.raw)
+            else:
+                self.display.draw.rectangle((0, 0, 127, 11), fill=1)
+                for i, bh in enumerate(bins_u):
+                    bx = 3 + i * 6
+                    self.display.draw.rectangle((bx, 49 - bh, bx + 4, 49), fill=1)
             self.display.draw.text((2, 0), f"2:USONIC {pk_khz:.1f}kHz {pk_db:.0f}dB", font=self.display.font_small, fill=0)
-            for i, bh in enumerate(d["us_bins"]):
-                bx = 3 + i * 6
-                self.display.draw.rectangle((bx, 49 - bh, bx + 4, 49), fill=1)
             self.display.draw_text(2, 51, f"17.6k..23.6k [{het_tag}]")
             return
         if self.usonic_view == 2:
@@ -2878,46 +2915,84 @@ finally:
             self.display.draw_text(2, 51, "[5]Listen [4/6]LO [1-3]Vw")
             return
         us_badge = "USONIC!" if d["alert"] else f"{pk_khz:.1f}kHz"
-        self.display.draw.rectangle((0, 0, 127, 11), fill=1)
+        bins_f = d["full_bins"]
+        if rlib is not None and hasattr(rlib, "render_mic_bins_1bit"):
+            sbuf = getattr(self, "_rust_scope_1bit", None)
+            if sbuf is None:
+                sbuf = ctypes.create_string_buffer(1024)
+                self._rust_scope_1bit = sbuf
+            barr = getattr(self, "_rust_mic_bins", None)
+            if barr is None or len(barr) < len(bins_f):
+                barr = (ctypes.c_int32 * max(32, len(bins_f)))()
+                self._rust_mic_bins = barr
+            for i, bh in enumerate(bins_f):
+                barr[i] = int(bh)
+            rlib.render_mic_bins_1bit(barr, len(bins_f), 30, 1, float(d["vu_l"]), float(d["vu_r"]), sbuf)
+            self.display.image.frombytes(sbuf.raw)
+        else:
+            self.display.draw.rectangle((0, 0, 127, 11), fill=1)
+            lw, rw = int(max(1, d["vu_l"] * 54)), int(max(1, d["vu_r"] * 54))
+            self.display.draw.rectangle((2, 13, 2 + lw, 15), fill=1)
+            self.display.draw.rectangle((66, 13, 66 + rw, 15), fill=1)
+            for i, bh in enumerate(bins_f):
+                bx = 3 + i * 6
+                self.display.draw.rectangle((bx, 49 - min(30, bh), bx + 4, 49), fill=1)
         self.display.draw.text((2, 0), f"1:MIC FFT+VU  [{us_badge}]", font=self.display.font_small, fill=0)
-        lw, rw = int(max(1, d["vu_l"] * 54)), int(max(1, d["vu_r"] * 54))
-        self.display.draw.rectangle((2, 13, 2 + lw, 15), fill=1)
-        self.display.draw.rectangle((66, 13, 66 + rw, 15), fill=1)
-        for i, bh in enumerate(d["full_bins"]):
-            bx = 3 + i * 6
-            self.display.draw.rectangle((bx, 49 - min(30, bh), bx + 4, 49), fill=1)
         self.display.draw_text(2, 51, f"[{het_tag}] 1:FFT 2:US 3:Het")
 
     def _draw_ir_scope(self):
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
         self._sync_scope_burst()
-        self.display.draw.rectangle((0, 0, 127, 11), fill=1)
         rx_tag = " [RX!]" if self.ir_flashing else ""
-        self.display.draw.text((2, 0), f"{self.ir_decoded}{rx_tag}", font=self.display.font_small, fill=0)
-        x1, y_hi, x2, y_lo = 2, 16, 125, 44
-        self.display.draw.rectangle((x1 - 1, y_hi - 3, x2 + 1, y_lo + 4), outline=1, fill=0)
         pulses = self.ir_pulses
-        if pulses:
-            w_px, t_cur, t_start = x2 - x1, 0, self.ir_pan_us
-            t_end = t_start + max(1000, self.ir_zoom_us)
-            prev_y = y_lo
-            for p in pulses:
-                dur = min(abs(p), 15000)
-                seg_s, seg_e = t_cur, t_cur + dur
-                t_cur = seg_e
-                y_lvl = y_hi if p > 0 else y_lo
-                if seg_e <= t_start:
-                    prev_y = y_lvl
-                    continue
-                if seg_s >= t_end:
-                    break
-                px0 = x1 + int(max(0.0, min(1.0, (seg_s - t_start) / float(t_end - t_start))) * w_px)
-                px1 = x1 + int(max(0.0, min(1.0, (seg_e - t_start) / float(t_end - t_start))) * w_px)
-                if y_lvl != prev_y:
-                    self.display.draw.line((px0, prev_y, px0, y_lvl), fill=1)
-                self.display.draw.line((px0, y_lvl, max(px0, px1), y_lvl), fill=1)
-                prev_y = y_lvl
+        rlib = get_rust_scenes_lib()
+        if rlib is not None and hasattr(rlib, "render_ir_logic_1bit"):
+            sbuf = getattr(self, "_rust_scope_1bit", None)
+            if sbuf is None:
+                sbuf = ctypes.create_string_buffer(1024)
+                self._rust_scope_1bit = sbuf
+            if pulses:
+                n_p = len(pulses)
+                parr = getattr(self, "_rust_ir_arr", None)
+                if parr is None or len(parr) < n_p:
+                    parr = (ctypes.c_int32 * max(256, n_p))()
+                    self._rust_ir_arr = parr
+                for idx, pv in enumerate(pulses):
+                    parr[idx] = int(pv)
+                rlib.render_ir_logic_1bit(parr, n_p, int(self.ir_pan_us), int(self.ir_zoom_us), sbuf)
+                self.display.image.frombytes(sbuf.raw)
+            else:
+                rlib.render_ir_logic_1bit(None, 0, int(self.ir_pan_us), int(self.ir_zoom_us), sbuf)
+                self.display.image.frombytes(sbuf.raw)
+                self.display.draw_text(16, 24, "Point IR Remote")
         else:
-            self.display.draw_text(16, 24, "Point IR Remote")
+            self.display.draw.rectangle((0, 0, 127, 11), fill=1)
+            x1, y_hi, x2, y_lo = 2, 16, 125, 44
+            self.display.draw.rectangle((x1 - 1, y_hi - 3, x2 + 1, y_lo + 4), outline=1, fill=0)
+            if pulses:
+                w_px, t_cur, t_start = x2 - x1, 0, self.ir_pan_us
+                t_end = t_start + max(1000, self.ir_zoom_us)
+                prev_y = y_lo
+                for p in pulses:
+                    dur = min(abs(p), 15000)
+                    seg_s, seg_e = t_cur, t_cur + dur
+                    t_cur = seg_e
+                    y_lvl = y_hi if p > 0 else y_lo
+                    if seg_e <= t_start:
+                        prev_y = y_lvl
+                        continue
+                    if seg_s >= t_end:
+                        break
+                    px0 = x1 + int(max(0.0, min(1.0, (seg_s - t_start) / float(t_end - t_start))) * w_px)
+                    px1 = x1 + int(max(0.0, min(1.0, (seg_e - t_start) / float(t_end - t_start))) * w_px)
+                    if y_lvl != prev_y:
+                        self.display.draw.line((px0, prev_y, px0, y_lvl), fill=1)
+                    self.display.draw.line((px0, y_lvl, max(px0, px1), y_lvl), fill=1)
+                    prev_y = y_lvl
+            else:
+                self.display.draw_text(16, 24, "Point IR Remote")
+        self.display.draw.text((2, 0), f"{self.ir_decoded}{rx_tag}", font=self.display.font_small, fill=0)
         zm_ms = self.ir_zoom_us // 1000
         if pulses and len(pulses) >= 2:
             self.display.draw_text(2, 51, f"+{abs(pulses[0])}/-{abs(pulses[1])}us [{zm_ms}m] 5:TX")
@@ -2925,6 +3000,8 @@ finally:
             self.display.draw_text(2, 51, f"[{zm_ms}ms] 46:Pan 79:Zm 5:TX")
 
     def _draw_ble_radar(self):
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
         self._sync_scope_burst()
         self.display.has_active_marquee = True
         now = time.monotonic()
@@ -2943,33 +3020,53 @@ finally:
                     self.display.draw_text(2, 13 + row_i * 12, f"{dev['tag'][:6]} {dev['mac'][-5:]} {dev['rssi']}dB {age}s")
             self.display.draw_text(2, 51, f"[{g_tag}] 1:Radar 0:Clr")
             return
-        self.display.draw.rectangle((0, 0, 127, 11), fill=1)
         if ranked:
             idx = min(self.ble_sel_idx, len(ranked) - 1)
             tgt = ranked[idx]
-            rssi = tgt["rssi"]
+            rssi = int(tgt["rssi"])
             dist_m = 10.0 ** ((-56.0 - float(rssi)) / 22.0)
-            self.display.draw.text((2, 0), f"1:RADAR {tgt['tag'][:7]} {rssi}dBm", font=self.display.font_small, fill=0)
-            cx, cy = 24, 31
-            for r in (6, 12, 17):
-                self.display.draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=1)
-            blip_r = int(max(1.0, min(16.0, (abs(rssi) - 38.0) * 0.35)))
             ph_ble, _ = self.advance_scene_phase("ble_radar", ref_fps=30.0)
             ang = (ph_ble * 0.12) % 6.283
-            bx, by = int(cx + math.cos(ang) * blip_r), int(cy + math.sin(ang) * blip_r)
-            self.display.draw.rectangle((bx - 1, by - 1, bx + 1, by + 1), fill=1)
+            hist = tgt.get("hist", [])
+            rlib = get_rust_scenes_lib()
+            if rlib is not None and hasattr(rlib, "render_ble_radar_1bit"):
+                sbuf = getattr(self, "_rust_scope_1bit", None)
+                if sbuf is None:
+                    sbuf = ctypes.create_string_buffer(1024)
+                    self._rust_scope_1bit = sbuf
+                n_h = min(40, len(hist))
+                if n_h >= 2:
+                    harr = getattr(self, "_rust_ble_hist", None)
+                    if harr is None:
+                        harr = (ctypes.c_double * 40)()
+                        self._rust_ble_hist = harr
+                    for hi in range(n_h):
+                        harr[hi] = float(hist[hi])
+                    rlib.render_ble_radar_1bit(rssi, float(ang), harr, n_h, sbuf)
+                else:
+                    rlib.render_ble_radar_1bit(rssi, float(ang), None, 0, sbuf)
+                self.display.image.frombytes(sbuf.raw)
+            else:
+                self.display.draw.rectangle((0, 0, 127, 11), fill=1)
+                cx, cy = 24, 31
+                for r in (6, 12, 17):
+                    self.display.draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=1)
+                blip_r = int(max(1.0, min(16.0, (abs(rssi) - 38.0) * 0.35)))
+                bx, by = int(cx + math.cos(ang) * blip_r), int(cy + math.sin(ang) * blip_r)
+                self.display.draw.rectangle((bx - 1, by - 1, bx + 1, by + 1), fill=1)
+                if len(hist) >= 2:
+                    for hi in range(len(hist) - 1):
+                        x0 = 46 + hi * 2
+                        if x0 + 2 > 125:
+                            break
+                        y0 = 48 - int(max(0.0, min(1.0, (hist[hi] + 95.0) / 55.0)) * 11)
+                        y1 = 48 - int(max(0.0, min(1.0, (hist[hi + 1] + 95.0) / 55.0)) * 11)
+                        self.display.draw.line((x0, y0, x0 + 2, y1), fill=1)
+            self.display.draw.text((2, 0), f"1:RADAR {tgt['tag'][:7]} {rssi}dBm", font=self.display.font_small, fill=0)
             self.display.draw_text(46, 13, f"{tgt['name'][:13]}")
             self.display.draw_text(46, 25, f"Dist: ~{dist_m:.1f}m ({idx+1}/{len(ranked)})")
-            hist = tgt.get("hist", [])
-            if len(hist) >= 2:
-                for hi in range(len(hist) - 1):
-                    x0 = 46 + hi * 2
-                    if x0 + 2 > 125:
-                        break
-                    y0 = 48 - int(max(0.0, min(1.0, (hist[hi] + 95.0) / 55.0)) * 11)
-                    y1 = 48 - int(max(0.0, min(1.0, (hist[hi + 1] + 95.0) / 55.0)) * 11)
-                    self.display.draw.line((x0, y0, x0 + 2, y1), fill=1)
         else:
+            self.display.draw.rectangle((0, 0, 127, 11), fill=1)
             self.display.draw.text((2, 0), "1:BLE PROXIMITY RADAR", font=self.display.font_small, fill=0)
             self.display.draw_text(10, 26, "Scanning BLE Packets...")
         self.display.draw_text(2, 51, f"[{g_tag}] 4/6:Tgt 2:List")

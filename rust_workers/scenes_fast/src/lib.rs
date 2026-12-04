@@ -1519,3 +1519,352 @@ pub unsafe extern "C" fn render_analog_clock_1bit(
         draw_line_1bit(out, cx, cy, (32.0 + sec_a.sin() * 19.0) as i32, (25.0 - sec_a.cos() * 19.0) as i32);
     }
 }
+
+#[inline]
+fn fill_rect_1bit(buf: &mut [u8], x0: i32, y0: i32, x1: i32, y1: i32) {
+    let xa = x0.min(x1).max(0);
+    let xb = x0.max(x1).min(127);
+    let ya = y0.min(y1).max(0);
+    let yb = y0.max(y1).min(63);
+    for y in ya..=yb {
+        for x in xa..=xb {
+            set_px_1bit(buf, x, y);
+        }
+    }
+}
+
+#[inline]
+fn outline_rect_1bit(buf: &mut [u8], x0: i32, y0: i32, x1: i32, y1: i32) {
+    draw_line_1bit(buf, x0, y0, x1, y0);
+    draw_line_1bit(buf, x1, y0, x1, y1);
+    draw_line_1bit(buf, x1, y1, x0, y1);
+    draw_line_1bit(buf, x0, y1, x0, y0);
+}
+
+fn outline_ellipse_pil_1bit(buf: &mut [u8], mut x0: i64, mut y0: i64, mut x1: i64, mut y1: i64) {
+    let mut a = (x1 - x0).abs();
+    let b = (y1 - y0).abs();
+    let mut b1 = b & 1;
+    let mut dx = 4 * (1 - a) * b * b;
+    let mut dy = 4 * (b1 + 1) * a * a;
+    let mut err = dx + dy + b1 * a * a;
+    if x0 > x1 {
+        x0 = x1;
+        x1 += a;
+    }
+    if y0 > y1 {
+        y0 = y1;
+    }
+    y0 += (b + 1) / 2;
+    y1 = y0 - b1;
+    a = 8 * a * a;
+    b1 = 8 * b * b;
+    loop {
+        set_px_1bit(buf, x1 as i32, y0 as i32);
+        set_px_1bit(buf, x0 as i32, y0 as i32);
+        set_px_1bit(buf, x0 as i32, y1 as i32);
+        set_px_1bit(buf, x1 as i32, y1 as i32);
+        let e2 = 2 * err;
+        if e2 <= dy {
+            y0 += 1;
+            y1 -= 1;
+            dy += a;
+            err += dy;
+        }
+        if e2 >= dx || 2 * err > dy {
+            x0 += 1;
+            x1 -= 1;
+            dx += b1;
+            err += dx;
+        }
+        if x0 > x1 {
+            break;
+        }
+    }
+    while y0 - y1 <= b {
+        set_px_1bit(buf, (x0 - 1) as i32, y0 as i32);
+        set_px_1bit(buf, (x1 + 1) as i32, y0 as i32);
+        set_px_1bit(buf, (x0 - 1) as i32, y1 as i32);
+        set_px_1bit(buf, (x1 + 1) as i32, y1 as i32);
+        y0 += 1;
+        y1 -= 1;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn step_bounce_1bit(
+    x_ptr: *mut f64,
+    y_ptr: *mut f64,
+    vx_ptr: *mut f64,
+    vy_ptr: *mut f64,
+    bw: i32,
+    bh: i32,
+    shape_ptr: *mut i32,
+    flash_ptr: *mut f64,
+    corners_ptr: *mut i32,
+    walls_ptr: *mut i32,
+    dt: f64,
+    out_1bit_1024: *mut u8,
+) -> i32 {
+    if x_ptr.is_null()
+        || y_ptr.is_null()
+        || vx_ptr.is_null()
+        || vy_ptr.is_null()
+        || shape_ptr.is_null()
+        || flash_ptr.is_null()
+        || corners_ptr.is_null()
+        || walls_ptr.is_null()
+        || out_1bit_1024.is_null()
+    {
+        return 0;
+    }
+    let out = std::slice::from_raw_parts_mut(out_1bit_1024, 1024);
+    out.fill(0);
+
+    let mut x = *x_ptr + (*vx_ptr) * dt;
+    let mut y = *y_ptr + (*vy_ptr) * dt;
+    let mut vx = *vx_ptr;
+    let mut vy = *vy_ptr;
+    let max_x = (127 - bw) as f64;
+    let max_y = (63 - bh) as f64;
+    let mut hit_x = false;
+    let mut hit_y = false;
+    if x <= 0.0 {
+        x = 0.0;
+        vx = vx.abs();
+        hit_x = true;
+    } else if x >= max_x {
+        x = max_x;
+        vx = -vx.abs();
+        hit_x = true;
+    }
+    if y <= 0.0 {
+        y = 0.0;
+        vy = vy.abs();
+        hit_y = true;
+    } else if y >= max_y {
+        y = max_y;
+        vy = -vy.abs();
+        hit_y = true;
+    }
+
+    let mut shape = *shape_ptr;
+    let mut flash = *flash_ptr;
+    if hit_x && hit_y {
+        *corners_ptr += 1;
+        *walls_ptr += 1;
+        shape = (shape + 1).rem_euclid(3);
+        flash = 4.0;
+    } else if hit_x || hit_y {
+        *walls_ptr += 1;
+        if (x <= 1.5 || x >= max_x - 1.5) && (y <= 1.5 || y >= max_y - 1.5) {
+            *corners_ptr += 1;
+            flash = 4.0;
+        }
+    }
+
+    *x_ptr = x;
+    *y_ptr = y;
+    *vx_ptr = vx;
+    *vy_ptr = vy;
+    *shape_ptr = shape;
+
+    let bx = x as i32;
+    let by = y as i32;
+    if flash > 0.0 {
+        *flash_ptr = (flash - dt).max(0.0);
+        fill_rect_1bit(out, bx, by, bx + bw, by + bh);
+        return 1; // caller stamps cached "HIT!" text mask at (bx+3, by+1)
+    }
+    *flash_ptr = 0.0;
+    if shape == 0 {
+        outline_rect_1bit(out, bx, by, bx + bw, by + bh);
+        return 2; // caller stamps cached "VIP" text mask at (bx+4, by+1)
+    } else if shape == 1 {
+        let mx = bx + bw / 2;
+        let my = by + bh / 2;
+        draw_line_1bit(out, mx, by, bx + bw, my);
+        draw_line_1bit(out, bx + bw, my, mx, by + bh);
+        draw_line_1bit(out, mx, by + bh, bx, my);
+        draw_line_1bit(out, bx, my, mx, by);
+    } else {
+        outline_ellipse_pil_1bit(out, bx as i64, by as i64, (bx + bw) as i64, (by + bh) as i64);
+        set_px_1bit(out, bx + bw / 2, by + bh / 2);
+    }
+    0
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn render_power_wave_1bit(
+    c_vals: *const f64,
+    n_vals: usize,
+    out_1bit_1024: *mut u8,
+) {
+    if out_1bit_1024.is_null() {
+        return;
+    }
+    let out = std::slice::from_raw_parts_mut(out_1bit_1024, 1024);
+    out.fill(0);
+    fill_rect_1bit(out, 0, 0, 127, 11);
+    let (gx1, gy1, gx2, gy2) = (2i32, 13i32, 125i32, 50i32);
+    outline_rect_1bit(out, gx1, gy1, gx2, gy2);
+    if c_vals.is_null() || n_vals < 2 {
+        return;
+    }
+    let vals = std::slice::from_raw_parts(c_vals, n_vals);
+    let mut c_lo = vals[0];
+    let mut c_hi = vals[0];
+    for &v in &vals[1..] {
+        if v < c_lo {
+            c_lo = v;
+        }
+        if v > c_hi {
+            c_hi = v;
+        }
+    }
+    let span = (c_hi - c_lo).max(40.0);
+    let mid = (c_hi + c_lo) * 0.5;
+    let lo_b = mid - span * 0.55;
+    let hi_b = mid + span * 0.55;
+    let denom = (hi_b - lo_b).max(1.0);
+    let w_px = (gx2 - gx1 - 2) as f64;
+    let h_px = (gy2 - gy1 - 2) as f64;
+    let inv_n = 1.0 / ((n_vals - 1).max(1) as f64);
+
+    let mut prev_x = 0i32;
+    let mut prev_y = 0i32;
+    for (idx, &c_val) in vals.iter().enumerate() {
+        let px = gx1 + 1 + ((idx as f64) * inv_n * w_px) as i32;
+        let norm = ((c_val - lo_b) / denom).clamp(0.0, 1.0);
+        let py = gy2 - 1 - (norm * h_px) as i32;
+        if idx > 0 {
+            draw_line_1bit(out, prev_x, prev_y, px, py);
+        }
+        prev_x = px;
+        prev_y = py;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn render_mic_bins_1bit(
+    bins: *const i32,
+    n_bins: usize,
+    max_h: i32,
+    draw_vu: u8,
+    vu_l: f64,
+    vu_r: f64,
+    out_1bit_1024: *mut u8,
+) {
+    if out_1bit_1024.is_null() {
+        return;
+    }
+    let out = std::slice::from_raw_parts_mut(out_1bit_1024, 1024);
+    out.fill(0);
+    fill_rect_1bit(out, 0, 0, 127, 11);
+    if draw_vu != 0 {
+        let lw = ((vu_l * 54.0).max(1.0) as i32).min(58);
+        let rw = ((vu_r * 54.0).max(1.0) as i32).min(58);
+        fill_rect_1bit(out, 2, 13, 2 + lw, 15);
+        fill_rect_1bit(out, 66, 13, 66 + rw, 15);
+    }
+    if !bins.is_null() && n_bins > 0 {
+        let b_sl = std::slice::from_raw_parts(bins, n_bins);
+        for (i, &bh_raw) in b_sl.iter().enumerate() {
+            let bx = 3 + (i as i32) * 6;
+            if bx > 123 {
+                break;
+            }
+            let bh = if max_h > 0 { bh_raw.min(max_h).max(0) } else { bh_raw.max(0) };
+            fill_rect_1bit(out, bx, 49 - bh, bx + 4, 49);
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn render_ir_logic_1bit(
+    pulses: *const i32,
+    n_pulses: usize,
+    pan_us: i32,
+    zoom_us: i32,
+    out_1bit_1024: *mut u8,
+) {
+    if out_1bit_1024.is_null() {
+        return;
+    }
+    let out = std::slice::from_raw_parts_mut(out_1bit_1024, 1024);
+    out.fill(0);
+    fill_rect_1bit(out, 0, 0, 127, 11);
+    let (x1, y_hi, x2, y_lo) = (2i32, 16i32, 125i32, 44i32);
+    outline_rect_1bit(out, x1 - 1, y_hi - 3, x2 + 1, y_lo + 4);
+    if pulses.is_null() || n_pulses == 0 {
+        return;
+    }
+    let p_sl = std::slice::from_raw_parts(pulses, n_pulses);
+    let w_px = (x2 - x1) as f64;
+    let t_start = pan_us as i64;
+    let span = zoom_us.max(1000) as i64;
+    let t_end = t_start + span;
+    let inv_span = 1.0 / (span as f64);
+    let mut t_cur = 0i64;
+    let mut prev_y = y_lo;
+    for &p in p_sl {
+        let dur = (p.unsigned_abs().min(15000)) as i64;
+        let seg_s = t_cur;
+        let seg_e = t_cur + dur;
+        t_cur = seg_e;
+        let y_lvl = if p > 0 { y_hi } else { y_lo };
+        if seg_e <= t_start {
+            prev_y = y_lvl;
+            continue;
+        }
+        if seg_s >= t_end {
+            break;
+        }
+        let u0 = (((seg_s - t_start) as f64) * inv_span).clamp(0.0, 1.0);
+        let u1 = (((seg_e - t_start) as f64) * inv_span).clamp(0.0, 1.0);
+        let px0 = x1 + (u0 * w_px) as i32;
+        let px1 = x1 + (u1 * w_px) as i32;
+        if y_lvl != prev_y {
+            draw_line_1bit(out, px0, prev_y, px0, y_lvl);
+        }
+        draw_line_1bit(out, px0, y_lvl, px1.max(px0), y_lvl);
+        prev_y = y_lvl;
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn render_ble_radar_1bit(
+    rssi: i32,
+    ang: f64,
+    hist: *const f64,
+    n_hist: usize,
+    out_1bit_1024: *mut u8,
+) {
+    if out_1bit_1024.is_null() {
+        return;
+    }
+    let out = std::slice::from_raw_parts_mut(out_1bit_1024, 1024);
+    out.fill(0);
+    fill_rect_1bit(out, 0, 0, 127, 11);
+    let (cx, cy) = (24i64, 31i64);
+    for r in [6i64, 12, 17] {
+        outline_ellipse_pil_1bit(out, cx - r, cy - r, cx + r, cy + r);
+    }
+    let blip_r = (((rssi.abs() as f64) - 38.0) * 0.35).clamp(1.0, 16.0) as i32;
+    let bx = (cx as f64 + ang.cos() * (blip_r as f64)) as i32;
+    let by = (cy as f64 + ang.sin() * (blip_r as f64)) as i32;
+    fill_rect_1bit(out, bx - 1, by - 1, bx + 1, by + 1);
+    if !hist.is_null() && n_hist >= 2 {
+        let h_sl = std::slice::from_raw_parts(hist, n_hist);
+        for hi in 0..(n_hist - 1) {
+            let x0 = 46 + (hi as i32) * 2;
+            if x0 + 2 > 125 {
+                break;
+            }
+            let y0 = 48 - ((((h_sl[hi] + 95.0) / 55.0).clamp(0.0, 1.0)) * 11.0) as i32;
+            let y1 = 48 - ((((h_sl[hi + 1] + 95.0) / 55.0).clamp(0.0, 1.0)) * 11.0) as i32;
+            draw_line_1bit(out, x0, y0, x0 + 2, y1);
+        }
+    }
+}

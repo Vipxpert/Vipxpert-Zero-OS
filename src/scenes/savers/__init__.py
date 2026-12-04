@@ -71,6 +71,36 @@ def get_rust_scenes_lib():
                 ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_uint8, ctypes.c_char_p,
             ]
             lib.render_analog_clock_1bit.restype = None
+
+        if hasattr(lib, "step_bounce_1bit"):
+            lib.step_bounce_1bit.argtypes = [
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_double),
+                ctypes.c_int32, ctypes.c_int32,
+                ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_double),
+                ctypes.POINTER(ctypes.c_int32), ctypes.POINTER(ctypes.c_int32),
+                ctypes.c_double, ctypes.c_char_p,
+            ]
+            lib.step_bounce_1bit.restype = ctypes.c_int32
+            lib.render_power_wave_1bit.argtypes = [
+                ctypes.POINTER(ctypes.c_double), ctypes.c_size_t, ctypes.c_char_p,
+            ]
+            lib.render_power_wave_1bit.restype = None
+            lib.render_mic_bins_1bit.argtypes = [
+                ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t, ctypes.c_int32,
+                ctypes.c_uint8, ctypes.c_double, ctypes.c_double, ctypes.c_char_p,
+            ]
+            lib.render_mic_bins_1bit.restype = None
+            lib.render_ir_logic_1bit.argtypes = [
+                ctypes.POINTER(ctypes.c_int32), ctypes.c_size_t,
+                ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p,
+            ]
+            lib.render_ir_logic_1bit.restype = None
+            lib.render_ble_radar_1bit.argtypes = [
+                ctypes.c_int32, ctypes.c_double,
+                ctypes.POINTER(ctypes.c_double), ctypes.c_size_t, ctypes.c_char_p,
+            ]
+            lib.render_ble_radar_1bit.restype = None
         _RUST_SCENES_LIB = lib
     except Exception:
         _RUST_SCENES_LIB = None
