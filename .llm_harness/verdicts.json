@@ -251,6 +251,90 @@
     "src/ui/components.py": "a73527a77e0077edfa40a9c70df3643e7bfa7715"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/cartridge_app.py\tcart_launcher_icons": {
+   "path": "src/apps/cartridge_app.py",
+   "verdict": "RUST_DONE",
+   "note": "Runs cart_wasm4, cart_libretro, and cart_catalog in Rust with zero-copy /dev/shm frame pumping",
+   "session": "cart_launcher_icons",
+   "script": "VP-1857",
+   "time": 1796357049.8607757,
+   "inventory": {
+    "src/apps/cartridge_app.py": "b4c76b2e1684fae7ad775b1cbbc798a9f96e40c6"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/launcher_app.py\tcart_launcher_icons": {
+   "path": "src/apps/launcher_app.py",
+   "verdict": "RUST_DONE",
+   "note": "Delegates 100% to Rust-backed IconDockCarousel and cached 1-bit vector icon stamps",
+   "session": "cart_launcher_icons",
+   "script": "VP-1857",
+   "time": 1796357049.8642983,
+   "inventory": {
+    "src/apps/launcher_app.py": "821b17f7e5aa3e99ea2a6d79926b611b81de9a19"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/lock_app.py\tcart_launcher_icons": {
+   "path": "src/apps/lock_app.py",
+   "verdict": "RUST_DONE",
+   "note": "DSO, pitch_silk, spectrum bars, 0.25s scope-burst cache, and vertical slide transition run in Rust",
+   "session": "cart_launcher_icons",
+   "script": "VP-1857",
+   "time": 1796357049.8650928,
+   "inventory": {
+    "src/apps/lock_app.py": "b6b93f9c1dd852444eda27803a227d4a29f7ec48"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/scenes/music/bad_apple/scene.py\tcart_launcher_icons": {
+   "path": "src/scenes/music/bad_apple/scene.py",
+   "verdict": "RUST_DONE",
+   "note": "Streams 128x64 mmap frames via Rust compile_gray_fullscreen with O(1) cached PWM planes",
+   "session": "cart_launcher_icons",
+   "script": "VP-1857",
+   "time": 1796357049.86541,
+   "inventory": {
+    "src/scenes/music/bad_apple/scene.py": "ce5f7dac4ba405f3867096cc444e48bb642ef540"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/ui/layout.py\tcart_launcher_icons": {
+   "path": "src/ui/layout.py",
+   "verdict": "CLEAN_IO",
+   "note": "Uses _text_w_cache and renders only visible viewport rows/modals",
+   "session": "cart_launcher_icons",
+   "script": "VP-1857",
+   "time": 1796357049.8656552,
+   "inventory": {
+    "src/ui/layout.py": "395b5ad736bbb2be3de0c1ee05fa32d927f564f0"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/wifi_app.py\tcart_launcher_icons": {
+   "path": "src/apps/wifi_app.py",
+   "verdict": "CLEAN_IO",
+   "note": "Event-driven async nmcli scanner and profile controller",
+   "session": "cart_launcher_icons",
+   "script": "VP-1857",
+   "time": 1796357049.8658955,
+   "inventory": {
+    "src/apps/wifi_app.py": "9b1146826b29e0b38656b284c96c19eabfae1759"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/hotspot_app.py\tcart_launcher_icons": {
+   "path": "src/apps/hotspot_app.py",
+   "verdict": "CLEAN_IO",
+   "note": "Event-driven nmcli AP toggle with 5s status check only when active",
+   "session": "cart_launcher_icons",
+   "script": "VP-1857",
+   "time": 1796357049.8661153,
+   "inventory": {
+    "src/apps/hotspot_app.py": "a73b744beb6726d22e923dace0a8a2d325961b9d"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
