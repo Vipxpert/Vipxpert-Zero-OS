@@ -95,42 +95,70 @@ class IRTestApp(BaseApp):
                 self.ui.request_render()
 
     def _draw_state(self):
+        import ctypes
+        from src.scenes.savers import get_rust_scenes_lib
         super()._draw_state()
-        # 1. Top Inverted Protocol Banner (y=0..11)
-        self.display.draw.rectangle((0, 0, 127, 11), fill=1)
         rx_tag = " [RX!]" if self.is_flashing else ""
-        self.display.draw.text((2, 0), f"{self.decoded_str}{rx_tag}", font=self.display.font_small, fill=0)
-
-        # 2. Mode2 Square-Wave Logic Analyzer Canvas (x=2..125, y=14..48)
-        x1, y_hi, x2, y_lo = 2, 16, 125, 44
-        self.display.draw.rectangle((x1 - 1, y_hi - 3, x2 + 1, y_lo + 4), outline=1, fill=0)
-
         pulses = self.last_pulses
-        if pulses:
-            w_px = x2 - x1
-            t_cur = 0
-            t_start = self.pan_us
-            t_end = t_start + max(1000, self.zoom_us)
-            prev_y = y_lo
-            for p in pulses:
-                dur = min(abs(p), 15000)
-                seg_s = t_cur
-                seg_e = t_cur + dur
-                t_cur = seg_e
-                y_lvl = y_hi if p > 0 else y_lo
-                if seg_e <= t_start:
-                    prev_y = y_lvl
-                    continue
-                if seg_s >= t_end:
-                    break
-                px0 = x1 + int(max(0.0, min(1.0, (seg_s - t_start) / float(t_end - t_start))) * w_px)
-                px1 = x1 + int(max(0.0, min(1.0, (seg_e - t_start) / float(t_end - t_start))) * w_px)
-                if y_lvl != prev_y:
-                    self.display.draw.line((px0, prev_y, px0, y_lvl), fill=1)
-                self.display.draw.line((px0, y_lvl, max(px0, px1), y_lvl), fill=1)
-                prev_y = y_lvl
+        rlib = get_rust_scenes_lib()
+        if (
+            rlib is not None
+            and hasattr(rlib, "render_ir_logic_1bit")
+            and getattr(self.display.image, "size", None) == (128, 64)
+            and getattr(self.display.image, "mode", None) == "1"
+        ):
+            sbuf = getattr(self, "_rust_ir_1bit", None)
+            if sbuf is None:
+                sbuf = ctypes.create_string_buffer(1024)
+                self._rust_ir_1bit = sbuf
+            if pulses:
+                n_p = len(pulses)
+                parr = getattr(self, "_rust_ir_arr", None)
+                if parr is None or len(parr) < n_p:
+                    parr = (ctypes.c_int32 * max(256, n_p))()
+                    self._rust_ir_arr = parr
+                for idx, pv in enumerate(pulses):
+                    parr[idx] = int(pv)
+                rlib.render_ir_logic_1bit(parr, n_p, int(self.pan_us), int(self.zoom_us), sbuf)
+                self.display.image.frombytes(sbuf.raw)
+            else:
+                rlib.render_ir_logic_1bit(None, 0, int(self.pan_us), int(self.zoom_us), sbuf)
+                self.display.image.frombytes(sbuf.raw)
+                self.display.draw_text(16, 24, "Point IR Remote")
         else:
-            self.display.draw_text(16, 24, "Point IR Remote")
+            # 2. Mode2 Square-Wave Logic Analyzer Canvas (x=2..125, y=14..48)
+            self.display.draw.rectangle((0, 0, 127, 11), fill=1)
+            x1, y_hi, x2, y_lo = 2, 16, 125, 44
+            self.display.draw.rectangle((x1 - 1, y_hi - 3, x2 + 1, y_lo + 4), outline=1, fill=0)
+
+            if pulses:
+                w_px = x2 - x1
+                t_cur = 0
+                t_start = self.pan_us
+                t_end = t_start + max(1000, self.zoom_us)
+                prev_y = y_lo
+                for p in pulses:
+                    dur = min(abs(p), 15000)
+                    seg_s = t_cur
+                    seg_e = t_cur + dur
+                    t_cur = seg_e
+                    y_lvl = y_hi if p > 0 else y_lo
+                    if seg_e <= t_start:
+                        prev_y = y_lvl
+                        continue
+                    if seg_s >= t_end:
+                        break
+                    px0 = x1 + int(max(0.0, min(1.0, (seg_s - t_start) / float(t_end - t_start))) * w_px)
+                    px1 = x1 + int(max(0.0, min(1.0, (seg_e - t_start) / float(t_end - t_start))) * w_px)
+                    if y_lvl != prev_y:
+                        self.display.draw.line((px0, prev_y, px0, y_lvl), fill=1)
+                    self.display.draw.line((px0, y_lvl, max(px0, px1), y_lvl), fill=1)
+                    prev_y = y_lvl
+            else:
+                self.display.draw_text(16, 24, "Point IR Remote")
+
+        # 1. Top Inverted Protocol Banner Text (y=0..11)
+        self.display.draw.text((2, 0), f"{self.decoded_str}{rx_tag}", font=self.display.font_small, fill=0)
 
         # 3. Bottom Controls & Timing Readout (y=51)
         zm_ms = self.zoom_us // 1000
