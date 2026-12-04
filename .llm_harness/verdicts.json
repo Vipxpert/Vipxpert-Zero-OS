@@ -335,6 +335,75 @@
     "src/apps/hotspot_app.py": "a73b744beb6726d22e923dace0a8a2d325961b9d"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "src/ui/base_app.py\tcart_launcher_icons": {
+   "path": "src/ui/base_app.py",
+   "verdict": "CLEAN_IO",
+   "note": "Thin abstract lifecycle base class with DRY foreground task freeze/thaw",
+   "session": "cart_launcher_icons",
+   "script": "VP-1858",
+   "time": 1796357098.2411118,
+   "inventory": {
+    "src/ui/base_app.py": "71a62bbc180b7f5380ea3cd4e9295907f4416958"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/ir_app.py\tcart_launcher_icons": {
+   "path": "src/apps/ir_app.py",
+   "verdict": "CLEAN_IO",
+   "note": "Event-driven CRUD and 3x3 IR command grid router delegating DSP to Rust IRTransceiver",
+   "session": "cart_launcher_icons",
+   "script": "VP-1858",
+   "time": 1796357098.2422616,
+   "inventory": {
+    "src/apps/ir_app.py": "e6d66f69ee876cf86c59980157a5efe3303b4e7b"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/bluetooth_app.py\tcart_launcher_icons": {
+   "path": "src/apps/bluetooth_app.py",
+   "verdict": "CLEAN_IO",
+   "note": "Event-driven DBus/bluetoothctl device and codec menu router",
+   "session": "cart_launcher_icons",
+   "script": "VP-1858",
+   "time": 1796357098.2431583,
+   "inventory": {
+    "src/apps/bluetooth_app.py": "3ed79b20c680fdeab68b1df49a4c11618399bbdc"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/core/bluetooth_daemon.py\tcart_launcher_icons": {
+   "path": "src/core/bluetooth_daemon.py",
+   "verdict": "CLEAN_IO",
+   "note": "Event-driven BlueZ DBus signal/property listener with zero polling loops",
+   "session": "cart_launcher_icons",
+   "script": "VP-1858",
+   "time": 1796357098.2438662,
+   "inventory": {
+    "src/core/bluetooth_daemon.py": "c4d62213b083ab553ff655a4486e354be653234b"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/scenes/music\tcart_launcher_icons": {
+   "path": "src/scenes/music",
+   "verdict": "RUST_DONE",
+   "note": "All music/hybrid scenes delegate waveform and spectrum rendering to Rust DSO/pitch_silk/spectrum engines",
+   "session": "cart_launcher_icons",
+   "script": "VP-1858",
+   "time": 1796357098.2728446,
+   "inventory": {
+    "src/scenes/music/__init__.py": "3748911917414fa6053fbe8a218effd62114c003",
+    "src/scenes/music/amb_music_hybrid.py": "6ea387dd4d6ac39a2bd510b17ef4127970e87041",
+    "src/scenes/music/ambient_hud.py": "8b83419918b0d4b68f36b16afffe69bd00b1a613",
+    "src/scenes/music/bad_apple/__init__.py": "2b92a4ea69bb555423a074f35a314d855d088804",
+    "src/scenes/music/bad_apple/frames_meta.json": "b9d1b3ba3604264aa95e776a53bcf4f5f184ed32",
+    "src/scenes/music/bad_apple/scene.py": "ce5f7dac4ba405f3867096cc444e48bb642ef540",
+    "src/scenes/music/bad_apple/video_rules.json": "1fa3c0989162e364fe400a24283abcd281746f2e",
+    "src/scenes/music/music_classic.py": "8f11d01ea42367dfddc06c446c086caafd2a1384",
+    "src/scenes/music/music_split.py": "d9feaafc06fe5cc628d30964df9361a5c41f3cb2",
+    "src/scenes/music/music_viz.py": "9bc2676c6866e07d41a83d4b374355bce0364493"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
