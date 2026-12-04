@@ -1,0 +1,3 @@
+# /vipxpert_minimal_os/rust_workers/scenes_fast/.cargo/config.toml
+[build]
+rustflags = ["-C", "target-cpu=cortex-a53", "-C", "target-feature=+neon,+crc"]

@@ -1,6 +1,7 @@
 # /vipxpert_minimal_os/src/core/database.py
 import sqlite3
 import os
+import threading
 from typing import Optional
 
 class DatabaseManager:
@@ -10,6 +11,7 @@ class DatabaseManager:
     """
     def __init__(self, db_path="vipxpert_os.db"):
         self.db_path = db_path
+        self._local = threading.local()
         self._settings_cache = {}
         self._settings_loaded = False
         self._init_db()
@@ -90,6 +92,8 @@ class DatabaseManager:
         s_val = str(value)
         if not hasattr(self, "_settings_cache"):
             self._settings_cache = {}
+        if getattr(self, "_settings_loaded", False) and self._settings_cache.get(key) == s_val:
+            return
         self._settings_cache[key] = s_val
         with self._get_connection() as conn:
             cursor = conn.cursor()
@@ -393,9 +397,26 @@ class DatabaseManager:
     # --- MUSIC API ---
 
     def _get_connection(self):
-        """Generates a fresh transaction connection with foreign key support."""
-        conn = sqlite3.connect(self.db_path)
-        conn.execute("PRAGMA foreign_keys = ON")
+        """Returns a thread-local SQLite connection configured with WAL mode, NORMAL sync, and foreign keys."""
+        local = getattr(self, "_local", None)
+        if local is None:
+            local = threading.local()
+            self._local = local
+        conn = getattr(local, "conn", None)
+        if conn is None or getattr(local, "db_path", None) != self.db_path:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            conn = sqlite3.connect(self.db_path, timeout=10.0)
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.execute("PRAGMA temp_store = MEMORY")
+            conn.execute("PRAGMA foreign_keys = ON")
+            local.conn = conn
+            local.db_path = self.db_path
+        conn.row_factory = None
         return conn
 
     def get_music_sessions(self):
