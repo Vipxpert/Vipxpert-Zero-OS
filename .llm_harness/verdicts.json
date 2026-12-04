@@ -3,13 +3,13 @@
   "src/scenes/savers\tcart_launcher_icons": {
    "path": "src/scenes/savers",
    "verdict": "RUST_DONE",
-   "note": "Cube3D, 0-LSB Rain Pond, Windy Grass, Starfield, and Corner Bounce all run in bin/libvip_scenes_fast.so",
+   "note": "Cube3D, 0-LSB Rain Pond, Windy Grass, Starfield, and Corner Bounce run in Rust; 3D Gray Bench uses static mesh tuples",
    "session": "cart_launcher_icons",
-   "script": "VP-1853",
-   "time": 1796356053.139367,
+   "script": "CDR-1867",
+   "time": 1796359695.7841003,
    "inventory": {
     "src/scenes/savers/__init__.py": "3edea0a458df35e884b222bab126ef5997e4984c",
-    "src/scenes/savers/ambient_3d_test.py": "d697ee7d6de44c5c0ff92209f6c925e197fa05f5",
+    "src/scenes/savers/ambient_3d_test.py": "c8044196a35573fed0d22413feee0bfac79669ea",
     "src/scenes/savers/ambient_bounce.py": "099ce2ff15a614a5f347a6b4d6b372f00de99267",
     "src/scenes/savers/ambient_cube3d.py": "5f9d5ebd68dda9e137889f7f429bbac3a0a306c3",
     "src/scenes/savers/ambient_grass.py": "d7ab3759e0142539db34ef0f60800d1bb3552ead",
@@ -21,14 +21,14 @@
   "src/scenes/clocks\tcart_launcher_icons": {
    "path": "src/scenes/clocks",
    "verdict": "RUST_DONE",
-   "note": "Analog Clock runs in render_analog_clock_1bit and Digital Clock caches rendered second frames",
+   "note": "Analog Clock runs in render_analog_clock_1bit and Digital Clock caches 128x64 1-bit frames per second",
    "session": "cart_launcher_icons",
-   "script": "VP-1853",
-   "time": 1796356053.176554,
+   "script": "CDR-1867",
+   "time": 1796359695.7330158,
    "inventory": {
     "src/scenes/clocks/__init__.py": "062f8b46238672f8dab3325295ec09d1f52a3034",
     "src/scenes/clocks/clock_analog.py": "a8f1aa0e4463c488993a6e55e4fcedb106901eca",
-    "src/scenes/clocks/clock_digital.py": "3c1385caa4daf50d57507bf0feb40598b9f0fa93"
+    "src/scenes/clocks/clock_digital.py": "93a1939f0a70c133dce0b25054c52cb1419370e0"
    },
    "campaign": "rust_hotpath_audit"
   },
@@ -387,10 +387,10 @@
   "src/scenes/music\tcart_launcher_icons": {
    "path": "src/scenes/music",
    "verdict": "RUST_DONE",
-   "note": "All music/hybrid scenes delegate waveform and spectrum rendering to Rust DSO/pitch_silk/spectrum engines",
+   "note": "Music/hybrid scenes delegate DSP rendering to Rust and TTL-cache per-scene settings",
    "session": "cart_launcher_icons",
-   "script": "VP-1858",
-   "time": 1796357098.2728446,
+   "script": "CDR-1867",
+   "time": 1796359695.8453972,
    "inventory": {
     "src/scenes/music/__init__.py": "3748911917414fa6053fbe8a218effd62114c003",
     "src/scenes/music/amb_music_hybrid.py": "6ea387dd4d6ac39a2bd510b17ef4127970e87041",
@@ -399,7 +399,7 @@
     "src/scenes/music/bad_apple/frames_meta.json": "b9d1b3ba3604264aa95e776a53bcf4f5f184ed32",
     "src/scenes/music/bad_apple/scene.py": "ce5f7dac4ba405f3867096cc444e48bb642ef540",
     "src/scenes/music/bad_apple/video_rules.json": "1fa3c0989162e364fe400a24283abcd281746f2e",
-    "src/scenes/music/music_classic.py": "8f11d01ea42367dfddc06c446c086caafd2a1384",
+    "src/scenes/music/music_classic.py": "1f4dd626eb72eaa201bbf93cece60cd4806a968a",
     "src/scenes/music/music_split.py": "d9feaafc06fe5cc628d30964df9361a5c41f3cb2",
     "src/scenes/music/music_viz.py": "9bc2676c6866e07d41a83d4b374355bce0364493"
    },
