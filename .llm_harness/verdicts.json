@@ -279,12 +279,12 @@
   "src/apps/lock_app.py\tcart_launcher_icons": {
    "path": "src/apps/lock_app.py",
    "verdict": "RUST_DONE",
-   "note": "DSO, pitch_silk, spectrum, O(1) viz_diag deque, zero-copy scope stride, and cached inverted header sprites",
+   "note": "DSO, pitch_silk, spectrum, O(1) viz_diag deque, zero-copy scope stride, and DRY BaseApp.draw_inverted_text headers",
    "session": "cart_launcher_icons",
-   "script": "GR-1990",
-   "time": 1796381919.9497526,
+   "script": "G-1996",
+   "time": 1796382416.1452336,
    "inventory": {
-    "src/apps/lock_app.py": "ed2811b3bd6848606f8b34211672896c964f37be"
+    "src/apps/lock_app.py": "c864d5119ce7d2ef59c6e13d4a3f09fd2f7b0f53"
    },
    "campaign": "rust_hotpath_audit"
   },
@@ -339,24 +339,24 @@
   "src/ui/base_app.py\tcart_launcher_icons": {
    "path": "src/ui/base_app.py",
    "verdict": "CLEAN_IO",
-   "note": "Thin abstract lifecycle base class with DRY foreground task freeze/thaw",
+   "note": "Thin abstract lifecycle base class with DRY foreground task freeze/thaw and shared draw_inverted_text sprite cache",
    "session": "cart_launcher_icons",
-   "script": "VP-1858",
-   "time": 1796357098.2411118,
+   "script": "G-1996",
+   "time": 1796382416.143717,
    "inventory": {
-    "src/ui/base_app.py": "71a62bbc180b7f5380ea3cd4e9295907f4416958"
+    "src/ui/base_app.py": "edecf9d0b67cb066db39bd57a15b8d1db49c4592"
    },
    "campaign": "rust_hotpath_audit"
   },
   "src/apps/ir_app.py\tcart_launcher_icons": {
    "path": "src/apps/ir_app.py",
    "verdict": "CLEAN_IO",
-   "note": "Event-driven CRUD and 3x3 IR command grid router delegating DSP to Rust IRTransceiver",
+   "note": "Event-driven CRUD and 3x3 IR command grid using shared _text_w_cache and cached sprite blits (0.742ms/11 labels)",
    "session": "cart_launcher_icons",
-   "script": "VP-1858",
-   "time": 1796357098.2422616,
+   "script": "G-1996",
+   "time": 1796382416.1490045,
    "inventory": {
-    "src/apps/ir_app.py": "e6d66f69ee876cf86c59980157a5efe3303b4e7b"
+    "src/apps/ir_app.py": "a1d7d41b89ceac11a0d1bc6dcc77e1e3e309b516"
    },
    "campaign": "rust_hotpath_audit"
   },
@@ -387,14 +387,14 @@
   "src/scenes/music\tcart_launcher_icons": {
    "path": "src/scenes/music",
    "verdict": "RUST_DONE",
-   "note": "Music/hybrid scenes delegate DSP rendering to Rust and TTL-cache per-scene settings",
+   "note": "Music/hybrid scenes delegate DSP rendering to Rust, TTL-cache settings, and use BaseApp.draw_inverted_text (0.162ms)",
    "session": "cart_launcher_icons",
-   "script": "CDR-1867",
-   "time": 1796359695.8453972,
+   "script": "G-1996",
+   "time": 1796382416.1743064,
    "inventory": {
     "src/scenes/music/__init__.py": "3748911917414fa6053fbe8a218effd62114c003",
     "src/scenes/music/amb_music_hybrid.py": "6ea387dd4d6ac39a2bd510b17ef4127970e87041",
-    "src/scenes/music/ambient_hud.py": "8b83419918b0d4b68f36b16afffe69bd00b1a613",
+    "src/scenes/music/ambient_hud.py": "b974028e614cc9f8280b1776d9dbcab8b22ac1bc",
     "src/scenes/music/bad_apple/__init__.py": "2b92a4ea69bb555423a074f35a314d855d088804",
     "src/scenes/music/bad_apple/frames_meta.json": "b9d1b3ba3604264aa95e776a53bcf4f5f184ed32",
     "src/scenes/music/bad_apple/scene.py": "ce5f7dac4ba405f3867096cc444e48bb642ef540",
@@ -408,12 +408,12 @@
   "src/apps/ir_test_app.py\tcart_launcher_icons": {
    "path": "src/apps/ir_test_app.py",
    "verdict": "RUST_DONE",
-   "note": "Delegates Mode2 square-wave logic trace rendering to Rust render_ir_logic_1bit in bin/libvip_scenes_fast.so",
+   "note": "Delegates Mode2 logic trace to Rust render_ir_logic_1bit and caches header via BaseApp.draw_inverted_text (0.208ms)",
    "session": "cart_launcher_icons",
-   "script": "CVP-1859",
-   "time": 1796357536.8354409,
+   "script": "G-1996",
+   "time": 1796382416.1494992,
    "inventory": {
-    "src/apps/ir_test_app.py": "be1ea71252425489191e6cd56cc33da801b310a5"
+    "src/apps/ir_test_app.py": "0a277168f7b392e5f50ece451cbff6a88fb473ac"
    },
    "campaign": "rust_hotpath_audit"
   },
