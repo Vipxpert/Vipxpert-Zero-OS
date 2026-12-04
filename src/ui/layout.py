@@ -14,6 +14,7 @@ class LayoutEngine:
         self.body_lines: List[Tuple[str, str, str]] = [] # [(Left Pinned, Main Text, Right Pinned)]
         self.full_scroll_lines: Optional[List[Tuple[str, str, str]]] = None
         self.scroll_px: Optional[float] = None
+        self.cursor_row: Optional[float] = None
         self.scrollbar: Optional[Tuple[int, int, float]] = None
         self.modal: Optional[Dict[str, Any]] = None
         self.toast_text: Optional[str] = None
@@ -104,6 +105,12 @@ class LayoutEngine:
                     break
                 _draw_row_2col(current_y, tl, tm, tr)
                 current_y += self.font_h
+
+        # Comment (decision): Draw gliding selection arrow at viewport-relative fractional row Y so cursor motion slides smoothly instead of teleporting between rows.
+        if self.cursor_row is not None:
+            arrow_y = start_y + int(round(float(self.cursor_row) * self.font_h))
+            arrow_y = max(start_y, min(max(start_y, end_y - self.font_h), arrow_y))
+            self.display.draw_text(0, arrow_y, ">")
 
         # 2. Header (Top Anchor + Optional Fixed Top-Right Battery Badge)
         if has_header:
@@ -245,6 +252,12 @@ class LayoutEngine:
                     fitted_body = _wrap_px(raw_body, body_inner_w, max_body_lines)
                 for i, m_line in enumerate(fitted_body):
                     self.display.draw_text(inner_x, body_top + (i * self.font_h), m_line)
+
+            m_cursor_row = self.modal.get('cursor_row')
+            if m_cursor_row is not None:
+                m_arrow_y = body_top + int(round(float(m_cursor_row) * self.font_h))
+                m_arrow_y = max(body_top, min(max(body_top, body_bottom - self.font_h), m_arrow_y))
+                self.display.draw_text(inner_x, m_arrow_y, ">")
 
             if has_m_sb:
                 m_tot, m_win, m_top = m_sb

@@ -119,6 +119,7 @@ class OSKernel:
             ("oled_dither_mode", str(prof["rec_dither"])),
             ("lock_viz_bands", str(prof["rec_bands"])),
             ("lock_viz_cap_style", str(prof["rec_caps"])),
+            ("ui_minimal_mode", "1" if prof["tier"] == "minimal" else "0"),
         )
         for k, v in defaults_if_unset:
             if self.db.get_setting(k, sentinel) == sentinel:

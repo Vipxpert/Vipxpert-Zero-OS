@@ -80,14 +80,15 @@ class RecentApp(BaseApp):
             return
         cur_id = ids[min(self.cursor_index, n - 1)]
         if key == "C":
-            # Trigger sleek card-zoom-to-fullscreen launch animation into the resumed app!
-            try:
-                self.ui._trans_prev_img = self.display.image.copy()
-                self.ui._trans_start_ts = time.monotonic()
-                self.ui._trans_kind = "zoom"
-                self.ui._trans_dur = 0.20
-            except Exception:
-                pass
+            # Trigger sleek card-zoom-to-fullscreen launch animation into the resumed app when Full animations are enabled.
+            if not self._is_minimal():
+                try:
+                    self.ui._trans_prev_img = self.display.image.copy()
+                    self.ui._trans_start_ts = time.monotonic()
+                    self.ui._trans_kind = "zoom"
+                    self.ui._trans_dur = 0.20
+                except Exception:
+                    pass
             await self.ui.switch_app(cur_id)
             return
         if key in ("0", "2"):

@@ -1325,6 +1325,9 @@ class UIManager:
         """
         if not text_s or alpha <= 0.02:
             return None
+        if self.is_minimal_ui():
+            alpha = 1.0
+            fx_mode = "bayer"
         raw_lines = [ln.strip()[:21] for ln in text_s.replace("\n", "|").split("|") if ln.strip()]
         if not raw_lines:
             return None
@@ -1461,6 +1464,7 @@ class UIManager:
         if not msg:
             return
         now = time.monotonic()
+        is_min = self.is_minimal_ui()
         # Comment (invariant): Universal Blocking-Toast Auto-Clear — legacy apps (IR Wi-Fi Restore/Disable, Bluetooth, Hotspot, CrudListApp) reset `self.is_working = False` or call `switch_app()` in `finally:` without calling `ui.clear_toast()`; auto-clearing whenever the spawning owner is no longer working or no longer mounted eliminates stuck blocking toasts across the entire OS!
         if self._toast_blocking:
             owner = self._toast_owner
@@ -1469,29 +1473,35 @@ class UIManager:
             ):
                 self.clear_toast()
                 return
-            alpha = min(1.0, (now - self._toast_birth_ts) / 0.14) if (now - self._toast_birth_ts) < 0.14 else 1.0
-            if alpha < 1.0:
-                self.display.has_active_marquee = True
+            if is_min:
+                alpha = 1.0
+            else:
+                alpha = min(1.0, (now - self._toast_birth_ts) / 0.14) if (now - self._toast_birth_ts) < 0.14 else 1.0
+                if alpha < 1.0:
+                    self.display.has_active_marquee = True
         else:
             if now >= self._toast_expire_ts:
                 self.clear_toast()
                 return
-            age = now - self._toast_birth_ts
-            rem = self._toast_expire_ts - now
-            if age < 0.14:
-                alpha = max(0.15, age / 0.14)
-                self.display.has_active_marquee = True
-            elif rem < 0.28:
-                alpha = max(0.08, rem / 0.28)
-                self.display.has_active_marquee = True
-            else:
+            if is_min:
                 alpha = 1.0
-                nxt_w = getattr(self.display, 'next_marquee_wake', 0.0)
-                fade_start = self._toast_expire_ts - 0.28
-                if nxt_w <= 0.0 or fade_start < nxt_w:
-                    self.display.next_marquee_wake = max(now + 0.02, fade_start)
+            else:
+                age = now - self._toast_birth_ts
+                rem = self._toast_expire_ts - now
+                if age < 0.14:
+                    alpha = max(0.15, age / 0.14)
+                    self.display.has_active_marquee = True
+                elif rem < 0.28:
+                    alpha = max(0.08, rem / 0.28)
+                    self.display.has_active_marquee = True
+                else:
+                    alpha = 1.0
+                    nxt_w = getattr(self.display, 'next_marquee_wake', 0.0)
+                    fade_start = self._toast_expire_ts - 0.28
+                    if nxt_w <= 0.0 or fade_start < nxt_w:
+                        self.display.next_marquee_wake = max(now + 0.02, fade_start)
 
-        fx_mode = self.db.get_setting("lock_hud_fx", "bayer")
+        fx_mode = "bayer" if is_min else self.db.get_setting("lock_hud_fx", "bayer")
         span = self.draw_fx_pill(msg, pos="bottom", alpha=alpha, anchor_cfg="center", fx_mode=fx_mode, is_guide=True, y_override=49)
         # Comment (invariant): Mirror active universal toast strip onto _pwm_gray_planes (ph1/lo) whenever 3-phase PWM shading is active on the frame so grayscale savers/visualizers never flicker through the toast box.
         gp = getattr(self.display, '_pwm_gray_planes', None)
@@ -1552,6 +1562,8 @@ class UIManager:
                 traceback.print_exc()
 
         # 2.5 Reversible App Launch & Screen Lock Transition Layer ('iris' ★ / 'bayer' / 'curtain' / 'off')
+        if self.is_minimal_ui():
+            self._trans_prev_img = None
         prev_im = getattr(self, "_trans_prev_img", None)
         if prev_im is not None:
             el_tr = time.monotonic() - self._trans_start_ts

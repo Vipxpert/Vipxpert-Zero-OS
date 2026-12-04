@@ -302,6 +302,11 @@ class DashboardApp(BaseApp):
         target_px = float(self.scroll_offset * font_h)
         dt = max(0.004, min(0.08, now_t - getattr(self, "_last_scroll_t", now_t - 0.016)))
         self._last_scroll_t = now_t
+        if now_t - getattr(self, "_dash_smooth_ts", 0.0) > 1.0:
+            self._dash_smooth_ts = now_t
+            is_min = self.ui.is_minimal_ui() if hasattr(self.ui, "is_minimal_ui") else False
+            db_obj = getattr(self.ui, "db", None)
+            self._dash_smooth_on = (not is_min) and ((db_obj.get_setting("ui_smooth_scroll", "1") != "0") if db_obj else True)
         smooth_on = getattr(self, "_dash_smooth_on", True)
         cur_px = float(getattr(self, "_anim_scroll_px", target_px))
         cur_px = max(0.0, min(float(max_scroll * font_h), cur_px))
