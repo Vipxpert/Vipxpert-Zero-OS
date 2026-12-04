@@ -476,6 +476,42 @@
     "tools/adb_audio_bridge.py": "66dffda2c0cf38a463f975bc6de38303acb5086d"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "tools/device_control.py\tcart_launcher_icons": {
+   "path": "tools/device_control.py",
+   "verdict": "CLEAN_IO",
+   "note": "On-demand Unix domain socket CLI adapter for automated UI verification",
+   "session": "cart_launcher_icons",
+   "script": "P-1947",
+   "time": 1796373329.323661,
+   "inventory": {
+    "tools/device_control.py": "e326c6411d32fa4f283c5e27a1578df9435eb876"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "scripts/catch_zeros.py\tcart_launcher_icons": {
+   "path": "scripts/catch_zeros.py",
+   "verdict": "CLEAN_IO",
+   "note": "Offline diagnostic PipeWire monitor zero-run analyzer",
+   "session": "cart_launcher_icons",
+   "script": "P-1947",
+   "time": 1796373329.3262506,
+   "inventory": {
+    "scripts/catch_zeros.py": "87e0bb4a6d136ed877fafd90cf214b904cfea148"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/scenes/music/amb_music_hybrid.py\tcart_launcher_icons": {
+   "path": "src/scenes/music/amb_music_hybrid.py",
+   "verdict": "RUST_DONE",
+   "note": "Thin viewport delegating spectrum/DSO rendering to LockScreenApp Rust workers",
+   "session": "cart_launcher_icons",
+   "script": "P-1947",
+   "time": 1796373329.327878,
+   "inventory": {
+    "src/scenes/music/amb_music_hybrid.py": "6ea387dd4d6ac39a2bd510b17ef4127970e87041"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
