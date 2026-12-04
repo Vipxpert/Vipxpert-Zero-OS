@@ -207,12 +207,12 @@
   "src/core/os_kernel.py\tcart_launcher_icons": {
    "path": "src/core/os_kernel.py",
    "verdict": "CLEAN_IO",
-   "note": "Event-driven asyncio.Event compositor sleep (0Hz static) + V-Sync lock on shm[20:24]",
+   "note": "Event-driven asyncio.Event compositor sleep (0Hz static) + 51.73Hz PLL marquee lock + Core-1 SHM-latch vertical scroll pipelining",
    "session": "cart_launcher_icons",
-   "script": "VP-1856",
-   "time": 1796356772.0409913,
+   "script": "P-1933",
+   "time": 1796371217.8444376,
    "inventory": {
-    "src/core/os_kernel.py": "a461168da23d3c74a194105721916da35885f2e1"
+    "src/core/os_kernel.py": "0992f07bd6057605988b754a74cf0f7b68da23a3"
    },
    "campaign": "rust_hotpath_audit"
   },
