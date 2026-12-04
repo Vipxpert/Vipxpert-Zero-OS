@@ -1,0 +1,183 @@
+{
+ "verdicts": {
+  "src/scenes/savers\tcart_launcher_icons": {
+   "path": "src/scenes/savers",
+   "verdict": "RUST_DONE",
+   "note": "Cube3D, 0-LSB Rain Pond, Windy Grass, Starfield, and Corner Bounce all run in bin/libvip_scenes_fast.so",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.139367,
+   "inventory": {
+    "src/scenes/savers/__init__.py": "3edea0a458df35e884b222bab126ef5997e4984c",
+    "src/scenes/savers/ambient_3d_test.py": "d697ee7d6de44c5c0ff92209f6c925e197fa05f5",
+    "src/scenes/savers/ambient_bounce.py": "099ce2ff15a614a5f347a6b4d6b372f00de99267",
+    "src/scenes/savers/ambient_cube3d.py": "5f9d5ebd68dda9e137889f7f429bbac3a0a306c3",
+    "src/scenes/savers/ambient_grass.py": "d7ab3759e0142539db34ef0f60800d1bb3552ead",
+    "src/scenes/savers/ambient_pond.py": "3ee245e9e315e101e36cc49dcf1a23e6e31c595d",
+    "src/scenes/savers/ambient_stars.py": "6c4f5fff446f3c5ddf1e109881ef73161cdb9c50"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/scenes/clocks\tcart_launcher_icons": {
+   "path": "src/scenes/clocks",
+   "verdict": "RUST_DONE",
+   "note": "Analog Clock runs in render_analog_clock_1bit and Digital Clock caches rendered second frames",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.176554,
+   "inventory": {
+    "src/scenes/clocks/__init__.py": "062f8b46238672f8dab3325295ec09d1f52a3034",
+    "src/scenes/clocks/clock_analog.py": "a8f1aa0e4463c488993a6e55e4fcedb106901eca",
+    "src/scenes/clocks/clock_digital.py": "3c1385caa4daf50d57507bf0feb40598b9f0fa93"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/scenes/scopes\tcart_launcher_icons": {
+   "path": "src/scenes/scopes",
+   "verdict": "RUST_DONE",
+   "note": "Power, Ultrasonic, IR Logic, and BLE Radar scopes all plot in bin/libvip_scenes_fast.so with 0.25s burst state cache",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.2058377,
+   "inventory": {
+    "src/scenes/scopes/__init__.py": "abab2f0a0462b832c543c073d9bd3dd5654cd963",
+    "src/scenes/scopes/ble_radar.py": "ad9d265ca1db030771935338dc88ca5e4aa816d8",
+    "src/scenes/scopes/ir_scope.py": "c24cee565fa2f9cf2677afb5e08d14098d412684",
+    "src/scenes/scopes/mic_ultrasonic.py": "e1f1d7bc76fab6f7946e9ff3d7624714c7b28a20",
+    "src/scenes/scopes/power_scope.py": "fe5a5ed2de6e0cfd9be316f80b4aca1ce992a11e"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/recent_app.py\tcart_launcher_icons": {
+   "path": "src/apps/recent_app.py",
+   "verdict": "RUST_DONE",
+   "note": "Uses Rust Q16 resize_l8_box thumbnail downscaler and cached cards",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.2080665,
+   "inventory": {
+    "src/apps/recent_app.py": "f14d7690e4d2ad06aeb300c95fd8486d23c40f08"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/ui/dock_carousel.py\tcart_launcher_icons": {
+   "path": "src/ui/dock_carousel.py",
+   "verdict": "RUST_DONE",
+   "note": "Uses Rust dock_downsample/begin/blit L8 compositor + cached 1-bit vector icon stamps",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.208599,
+   "inventory": {
+    "src/ui/dock_carousel.py": "05daab63cab020f8f49683a9fc1c85ac47dca8b3"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/hardware/ir_transceiver.py\tcart_launcher_icons": {
+   "path": "src/hardware/ir_transceiver.py",
+   "verdict": "RUST_DONE",
+   "note": "Pulse parser, multi-protocol decoder, EMI cleaner, and repeat normalizer run in Rust",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.2089586,
+   "inventory": {
+    "src/hardware/ir_transceiver.py": "302b42923a7b8cdcec1ed921c34bd4ffc574b1b4"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/hardware/keypad.py\tcart_launcher_icons": {
+   "path": "src/hardware/keypad.py",
+   "verdict": "RUST_DONE",
+   "note": "93Hz matrix scan runs via zero-GIL Rust keypad_scan_mask in libvip_oled_fast.so",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.2092376,
+   "inventory": {
+    "src/hardware/keypad.py": "66c7f17e17e48964332cc95ba156813bf15ccb4b"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/ui/ui_manager.py\tcart_launcher_icons": {
+   "path": "src/ui/ui_manager.py",
+   "verdict": "RUST_DONE",
+   "note": "App transitions, Bayer 4x4 pill dissolve, and 3-plane PWM suspend luma run in Rust",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.2129061,
+   "inventory": {
+    "src/ui/ui_manager.py": "70b1c96def7073809eaee54aa134c7079fbe25c8"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/hardware/power_monitor.py\tcart_launcher_icons": {
+   "path": "src/hardware/power_monitor.py",
+   "verdict": "CLEAN_IO",
+   "note": "Background thread executes <1.5ms STOP-separated SMBus INA219 transfers and sleeps at 0Hz when screen off",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.2175565,
+   "inventory": {
+    "src/hardware/power_monitor.py": "0255592761a33fefe9d18804945272d465ea399d"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/core/media_arbiter.py\tcart_launcher_icons": {
+   "path": "src/core/media_arbiter.py",
+   "verdict": "CLEAN_IO",
+   "note": "Event-driven asyncio UNIX socket listener for MPV IPC with zero polling loops",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.2203202,
+   "inventory": {
+    "src/core/media_arbiter.py": "562433e4c41d2f6f02983a09f724ef7205c813bb"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/dashboard.py\tcart_launcher_icons": {
+   "path": "src/apps/dashboard.py",
+   "verdict": "CLEAN_IO",
+   "note": "1Hz sysfs/procfs reads + cached 128x64 PIL frame across unchanged telemetry/scroll ticks",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.2206988,
+   "inventory": {
+    "src/apps/dashboard.py": "fe9590d6a4a1ee478d9aa0e9eb56c6a3f17b08f2"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/music_app.py\tcart_launcher_icons": {
+   "path": "src/apps/music_app.py",
+   "verdict": "CLEAN_IO",
+   "note": "Event-driven menu router + 5s/15s background playhead DB checkpoint",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.220938,
+   "inventory": {
+    "src/apps/music_app.py": "30c88748d6365ac43f60bcd6c521c5ba0d875dca"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/scenes/music/music_viz.py\tcart_launcher_icons": {
+   "path": "src/scenes/music/music_viz.py",
+   "verdict": "RUST_DONE",
+   "note": "Thin viewport delegating to LockScreenApp Rust DSO/pitch_silk/spectrum renderers",
+   "session": "cart_launcher_icons",
+   "script": "VP-1853",
+   "time": 1796356053.2211328,
+   "inventory": {
+    "src/scenes/music/music_viz.py": "9bc2676c6866e07d41a83d4b374355bce0364493"
+   },
+   "campaign": "rust_hotpath_audit"
+  }
+ },
+ "campaigns": {
+  "rust_hotpath_audit": {
+   "legend": {
+    "RUST_DONE": "hot paths ported to Rust",
+    "CLEAN_IO": "I/O-bound or event-driven with negligible CPU",
+    "HOT_SPOT": "Python hot loop or uncached DB/IO path worth optimizing"
+   },
+   "started": 1796356053.1000514,
+   "by": "cart_launcher_icons"
+  }
+ }
+}
