@@ -548,6 +548,18 @@
     "src/scenes/clocks/clock_analog.py": "38e4a2c86a5791b1abfae61372a2873415cc1a2b"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "diag_pwm.py\tcart_launcher_icons": {
+   "path": "diag_pwm.py",
+   "verdict": "CLEAN_IO",
+   "note": "Standalone non-intrusive OLED PWM and visualizer telemetry CLI",
+   "session": "cart_launcher_icons",
+   "script": "GRP-1960",
+   "time": 1796376273.5218372,
+   "inventory": {
+    "diag_pwm.py": "f60c4107023ecead082bd23598440160f69e3330"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
