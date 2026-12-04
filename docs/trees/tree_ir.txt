@@ -38,7 +38,7 @@
             ├── ir_test_app.py (Real-time IR Oscilloscope diagnostic tool for tracking RF/Plasma interference and testing hardware health)
                 └── -> IRTestApp (Live Mode2 square-wave logic analyzer and NEC/Samsung/SIRC/RC5/RC6 protocol decoder with timeline pan/zoom and Pin 31 TX replay)
                     ├── _read_stream() (Background task consuming the hardware generator, formatting pulse lists, and triggering layout redraws upon silence cutoffs)
-                    └── _draw_state() (Overrides default compositor to paint the text layout and inject a solid hardware flash indicator block on active signals)
+                    └── _draw_state() [-> bin/libvip_scenes_fast.so render_ir_logic_1bit] (Renders top protocol banner, Mode2 square-wave logic trace in Rust with Python fallback, and pan/zoom timing readout)
 ├── ir_analyzer.py (Standalone diagnostic tool for single-stage IR signal capture and temporal healing)
     └── run_analyzer() (Captures raw IR stream, sorts durations to find noise gaps, and reconstructs fragmented timelines)
 ├── ir_analyzer_duration.py (Standalone diagnostic tool for two-stage true-baseline IR noise filtering)
