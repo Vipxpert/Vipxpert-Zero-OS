@@ -1,6 +1,12 @@
 # /vipxpert_minimal_os/src/scenes/savers/ambient_3d_test.py
 from src.ui.scene_manager import ScenePlugin
 
+_CUBE_VERTS = ((-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1), (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1))
+_CUBE_EDGES = ((0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7))
+_OCTA_VERTS = ((0, 1.3, 0), (0, -1.3, 0), (1.3, 0, 0), (-1.3, 0, 0), (0, 0, 1.3), (0, 0, -1.3))
+_OCTA_EDGES = ((0, 2), (0, 3), (0, 4), (0, 5), (1, 2), (1, 3), (1, 4), (1, 5), (2, 4), (4, 3), (3, 5), (5, 2))
+_GRAY_RAMP = ((4, 25, 0.20), (28, 49, 0.35), (52, 73, 0.50), (76, 97, 0.67), (100, 121, 1.0))
+
 
 class Ambient3dTestScene(ScenePlugin):
     # Dedicated 3D Wireframe + 5-Band Grayscale Hardware Benchmark Scene (Promoted from legacy standalone Settings button)
@@ -23,17 +29,14 @@ class Ambient3dTestScene(ScenePlugin):
         ay = (self.app.cube_yaw + ph * 0.075) if self.app.cube_auto else self.app.cube_yaw
 
         if self.app.cube_mesh == 0:
-            verts = [(-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1), (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)]
-            edges = [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4), (0, 4), (1, 5), (2, 6), (3, 7)]
+            verts, edges = _CUBE_VERTS, _CUBE_EDGES
         else:
-            verts = [(0, 1.3, 0), (0, -1.3, 0), (1.3, 0, 0), (-1.3, 0, 0), (0, 0, 1.3), (0, 0, -1.3)]
-            edges = [(0, 2), (0, 3), (0, 4), (0, 5), (1, 2), (1, 3), (1, 4), (1, 5), (2, 4), (4, 3), (3, 5), (5, 2)]
+            verts, edges = _OCTA_VERTS, _OCTA_EDGES
 
         # Top 5-step hardware gray reference ramp + live 3D hardware-shaded wireframe mesh
         if hasattr(self.display, "draw_shaded_rect"):
-            for i, sh in enumerate((0.20, 0.35, 0.50, 0.67, 1.0)):
-                x0 = 4 + i * 24
-                self.display.draw_shaded_rect(x0, 2, x0 + 21, 7, shade=sh, phase_id=i)
+            for i, (x0, x1, sh) in enumerate(_GRAY_RAMP):
+                self.display.draw_shaded_rect(x0, 2, x1, 7, shade=sh, phase_id=i)
         self.display.draw.rectangle((2, 1, 125, 8), outline=1, fill=None)
 
         scale = max(10.0, float(getattr(self.app, "cube_scale", 18.0)))

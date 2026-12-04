@@ -1,4 +1,5 @@
 # /vipxpert_minimal_os/src/scenes/music/music_classic.py
+import time
 from src.ui.scene_manager import ScenePlugin
 from src.ui.components import scroll_text
 
@@ -31,9 +32,14 @@ class MusicClassicScene(ScenePlugin):
         self.app._draw_music_top_right_battery()
         self.display.draw_text(14, 12, d_artist)
         self.display.draw_text(2, 24, f"{icon} {time_str}")
-        db = self.ui.db
-        show_prog = db.get_setting("scn_mcls_prog", "1") == "1"
-        foot_mode = db.get_setting("scn_mcls_foot", "marquee")
+        now_m = time.monotonic()
+        if now_m - getattr(self, "_mcls_cfg_ts", 0.0) > 1.0:
+            self._mcls_cfg_ts = now_m
+            db = self.ui.db
+            self._mcls_show_prog = db.get_setting("scn_mcls_prog", "1") == "1"
+            self._mcls_foot_mode = db.get_setting("scn_mcls_foot", "marquee")
+        show_prog = self._mcls_show_prog
+        foot_mode = self._mcls_foot_mode
         if show_prog and dur > 0.0:
             pct_done = max(0.0, min(1.0, pos / dur))
             self.display.draw.line((2, 37, 125, 37), fill=1)
