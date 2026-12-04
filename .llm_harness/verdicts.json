@@ -464,6 +464,18 @@
     "ir_timeline.py": "93424abfac8100d080d9475c380e3ddbddf7b79a"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "tools/adb_audio_bridge.py\tcart_launcher_icons": {
+   "path": "tools/adb_audio_bridge.py",
+   "verdict": "HOT_SPOT",
+   "note": "Pure-Python 96k/s sample peak generator in stream_session and 1.5Hz glob.glob sysfs scan in _has_usb_adb_hardware",
+   "session": "cart_launcher_icons",
+   "script": "P-1938",
+   "time": 1796372576.9417782,
+   "inventory": {
+    "tools/adb_audio_bridge.py": "b1332242c7ef829b9791f92c1b9893ca6e645ef0"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
