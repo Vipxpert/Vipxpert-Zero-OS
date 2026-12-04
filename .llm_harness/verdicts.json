@@ -467,13 +467,13 @@
   },
   "tools/adb_audio_bridge.py\tcart_launcher_icons": {
    "path": "tools/adb_audio_bridge.py",
-   "verdict": "HOT_SPOT",
-   "note": "Pure-Python 96k/s sample peak generator in stream_session and 1.5Hz glob.glob sysfs scan in _has_usb_adb_hardware",
+   "verdict": "CLEAN_IO",
+   "note": "C-level array min/max 16-bit PCM peak detector and zero-glob os.scandir cached sysfs USB ADB detector",
    "session": "cart_launcher_icons",
-   "script": "P-1938",
-   "time": 1796372576.9417782,
+   "script": "CDRP-1939",
+   "time": 1796372644.7026994,
    "inventory": {
-    "tools/adb_audio_bridge.py": "b1332242c7ef829b9791f92c1b9893ca6e645ef0"
+    "tools/adb_audio_bridge.py": "66dffda2c0cf38a463f975bc6de38303acb5086d"
    },
    "campaign": "rust_hotpath_audit"
   }
