@@ -632,11 +632,45 @@ class LockScreenApp(BaseApp):
         return None
 
     def _sync_scope_burst(self):
+        now_t = time.monotonic()
         awake = not getattr(self.ui, "is_screen_off", False)
         scene_id = self._get_active_scene_id()
         pm = getattr(self.ui, "power_monitor", None)
         if pm:
             pm.set_scope_mode(awake and (scene_id == "power_scope"))
+
+        viz_scenes = {"music_split", "music_viz", "ambient_hud", "amb_music_hybrid"}
+        if self.viz_fullscreen and scene_id == "music_classic":
+            viz_scenes.add("music_classic")
+        sb_sig = (awake, scene_id, bool(getattr(self.ui, "transparency_enabled", False)), bool(self._viz_running))
+        if now_t - getattr(self, "_scope_burst_ts", 0.0) < 0.25 and getattr(self, "_scope_burst_sig", None) == sb_sig:
+            want_viz = getattr(self, "_scope_burst_want_viz", False)
+            target_mode = getattr(self, "_scope_burst_mode", None)
+        elif awake and scene_id in viz_scenes:
+            is_play = self._get_media_playing()
+            is_amb = "1" if getattr(self.ui, "transparency_enabled", False) else "0"
+            curve_m = self._get_effective_viz_curve(scene_id)
+            tb_m = self.get_effective_viz_timebase()
+            if scene_id in ("music_split", "music_viz", "music_classic"):
+                want_viz = is_play
+                target_mode = f"music_only:{curve_m}:{is_amb}:{tb_m}"
+            elif scene_id == "ambient_hud":
+                want_viz = True
+                target_mode = f"mic_only:{curve_m}:{is_amb}:{tb_m}"
+            else:
+                want_viz = True
+                target_mode = f"hybrid:{curve_m}:{is_amb}:{tb_m}"
+            self._scope_burst_ts = now_t
+            self._scope_burst_sig = sb_sig
+            self._scope_burst_want_viz = want_viz
+            self._scope_burst_mode = target_mode
+        else:
+            want_viz = False
+            target_mode = None
+            self._scope_burst_ts = now_t
+            self._scope_burst_sig = sb_sig
+            self._scope_burst_want_viz = want_viz
+            self._scope_burst_mode = target_mode
 
         # 1. GIL-Free 48kHz (45Hz-20kHz) Audio Visualizer Subprocess:
         #    Includes live amb_flag in target_mode so toggling AMB immediately updates stream isolation!
@@ -661,7 +695,6 @@ class LockScreenApp(BaseApp):
             want_viz = False
             target_mode = None
 
-        now_t = time.monotonic()
         if want_viz:
             dead_thread = (self._viz_thread is not None) and (not self._viz_thread.is_alive())
             if (not self._viz_running) or (self._viz_source != target_mode) or (dead_thread and (now_t - getattr(self, "_last_viz_spawn", 0.0)) >= 1.0):

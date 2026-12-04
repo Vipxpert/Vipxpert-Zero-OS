@@ -1333,14 +1333,23 @@ class UIManager:
         pad = 5 if is_guide else 6
         font = self.display.font_small
 
+        w_cache = getattr(self, "_pill_w_cache", None)
+        if w_cache is None:
+            w_cache = {}
+            self._pill_w_cache = w_cache
         line_widths = []
         max_w_px = 14
         for ln in lines:
-            try:
-                bb = self.display.draw.textbbox((0, 0), ln, font=font)
-                w_px = max(14, bb[2] - bb[0])
-            except Exception:
-                w_px = len(ln) * 6
+            w_px = w_cache.get(ln)
+            if w_px is None:
+                if len(w_cache) > 256:
+                    w_cache.clear()
+                try:
+                    bb = self.display.draw.textbbox((0, 0), ln, font=font)
+                    w_px = max(14, bb[2] - bb[0])
+                except Exception:
+                    w_px = len(ln) * 6
+                w_cache[ln] = w_px
             line_widths.append(w_px)
             if w_px > max_w_px:
                 max_w_px = w_px
@@ -1422,12 +1431,29 @@ class UIManager:
 
         if alpha < 0.99:
             thresh = int(round(alpha * 16.0))
-            px = self.display.image.load()
-            for y in range(y_base0, y_base1 + 1):
-                b_row = self._BAYER_4X4[y & 3]
-                for x in range(x0, x1 + 1):
-                    if b_row[x & 3] >= thresh:
-                        px[x, y] = 0
+            from src.scenes.savers import get_rust_scenes_lib
+            rlib = get_rust_scenes_lib()
+            if (
+                rlib is not None
+                and hasattr(rlib, "apply_bayer_pill_dissolve_1bit")
+                and getattr(self.display.image, "size", None) == (128, 64)
+                and getattr(self.display.image, "mode", None) == "1"
+            ):
+                import ctypes
+                pbuf = getattr(self, "_rust_pill_fb", None)
+                if pbuf is None:
+                    pbuf = ctypes.create_string_buffer(1024)
+                    self._rust_pill_fb = pbuf
+                pbuf.raw = self.display.image.tobytes()
+                rlib.apply_bayer_pill_dissolve_1bit(pbuf, int(x0), int(y_base0), int(x1), int(y_base1), int(thresh))
+                self.display.image.frombytes(pbuf.raw)
+            else:
+                px = self.display.image.load()
+                for y in range(y_base0, y_base1 + 1):
+                    b_row = self._BAYER_4X4[y & 3]
+                    for x in range(x0, x1 + 1):
+                        if b_row[x & 3] >= thresh:
+                            px[x, y] = 0
         return (y_base0, y_base1)
 
     def _render_universal_toast(self):

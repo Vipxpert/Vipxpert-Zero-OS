@@ -2302,3 +2302,37 @@ pub unsafe extern "C" fn ir_tokens_fuzzy_match(
     let b = std::slice::from_raw_parts(b_ptr, n_b);
     if ir_slices_match(a, b, tolerance, min_abs_us) { 1 } else { 0 }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn apply_bayer_pill_dissolve_1bit(
+    in_out_1bit_1024: *mut u8,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    thresh: i32,
+) {
+    if in_out_1bit_1024.is_null() {
+        return;
+    }
+    const BAYER4: [[i32; 4]; 4] = [
+        [0, 8, 2, 10],
+        [12, 4, 14, 6],
+        [3, 11, 1, 9],
+        [15, 7, 13, 5],
+    ];
+    let fb = std::slice::from_raw_parts_mut(in_out_1bit_1024, 1024);
+    let xa = x0.min(x1).max(0);
+    let xb = x0.max(x1).min(127);
+    let ya = y0.min(y1).max(0);
+    let yb = y0.max(y1).min(63);
+    for y in ya..=yb {
+        let brow = &BAYER4[(y & 3) as usize];
+        let roff = (y as usize) * 16;
+        for x in xa..=xb {
+            if brow[(x & 3) as usize] >= thresh {
+                fb[roff + ((x as usize) >> 3)] &= !(0x80u8 >> ((x as usize) & 7));
+            }
+        }
+    }
+}

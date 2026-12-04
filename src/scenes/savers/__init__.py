@@ -129,6 +129,13 @@ def get_rust_scenes_lib():
                 ctypes.c_double, ctypes.c_int32,
             ]
             lib.ir_tokens_fuzzy_match.restype = ctypes.c_uint8
+
+        if hasattr(lib, "apply_bayer_pill_dissolve_1bit"):
+            lib.apply_bayer_pill_dissolve_1bit.argtypes = [
+                ctypes.c_char_p, ctypes.c_int32, ctypes.c_int32,
+                ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+            ]
+            lib.apply_bayer_pill_dissolve_1bit.restype = None
         _RUST_SCENES_LIB = lib
     except Exception:
         _RUST_SCENES_LIB = None
