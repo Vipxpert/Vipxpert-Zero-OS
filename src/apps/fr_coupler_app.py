@@ -379,16 +379,15 @@ class FRCouplerApp(BaseApp):
             return
 
         d = self.display.draw
-        font = self.display.font_small
 
         # Header bar (y=0..10), compact to prevent 128px overflow
         comp_tag = "CMP" if self.comp_mode == "iec711" else "RAW"
         ch_tag = self.channel[0].upper()
         hdr = f"FR {comp_tag} 1/{self.smooth_oct} {ch_tag}"
-        d.text((2, 0), hdr, font=font, fill=1)
+        self.display.draw_text(2, 0, hdr)
         if self.gate_passed is not None:
             gate_txt = "OK" if self.gate_passed else "NOIS"
-            d.text((100, 0), gate_txt, font=font, fill=1)
+            self.display.draw_text(100, 0, gate_txt)
         d.line([(0, 10), (127, 10)], fill=1)
 
         # Graph area: x=4..123 (120 px), y=12..52 (40 px)
@@ -397,9 +396,9 @@ class FRCouplerApp(BaseApp):
 
         if self.measuring or not self.points:
             msg = self.status_msg or "Press C to Sweep"
-            d.text((4, 20), msg[:20], font=font, fill=1)
-            d.text((4, 34), "C:Run 4/6:Cur D:Back", font=font, fill=1)
-            d.text((4, 46), "A:Cmp B:Sm 2:Ch #:Sv", font=font, fill=1)
+            self.display.draw_text(4, 20, msg[:20])
+            self.display.draw_text(4, 34, "C:Run 4/6:Cur D:Back")
+            self.display.draw_text(4, 46, "A:Cmp B:Sm 2:Ch #:Sv")
         else:
             # Auto-scale Y-axis symmetrically around 0dB so peaks/dips never clip
             peak_abs = max((abs(v) for v in self.points[:120]), default=12.0)
@@ -436,8 +435,8 @@ class FRCouplerApp(BaseApp):
             # Compact footer readout (y=54..63)
             cf = self._idx_to_freq(self.cursor_idx)
             f_str = f"{cf/1000.0:.1f}k" if cf >= 1000.0 else f"{int(round(cf))}Hz"
-            d.text((2, 54), f"{f_str} {c_db:+.1f}dB", font=font, fill=1)
-            d.text((88, 54), f"+/-{int(y_span)}", font=font, fill=1)
+            self.display.draw_text(2, 54, f"{f_str} {c_db:+.1f}dB")
+            self.display.draw_text(88, 54, f"+/-{int(y_span)}")
 
         self._cached_fr_key = cache_key
         try:
