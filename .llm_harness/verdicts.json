@@ -167,6 +167,18 @@
     "src/scenes/music/music_viz.py": "9bc2676c6866e07d41a83d4b374355bce0364493"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "src/core/database.py\tcart_launcher_icons": {
+   "path": "src/core/database.py",
+   "verdict": "CLEAN_IO",
+   "note": "O(1) RAM write-through _settings_cache warmed once on first get_setting(); relational IR/BT/music queries run only on user CRUD actions",
+   "session": "cart_launcher_icons",
+   "script": "VP-1854",
+   "time": 1796356088.95666,
+   "inventory": {
+    "src/core/database.py": "2f5bff1d8c4ec8f08a1c0501c99b73627ae21451"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
