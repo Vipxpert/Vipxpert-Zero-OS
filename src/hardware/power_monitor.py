@@ -129,24 +129,45 @@ class PowerMonitor:
                 self.bus_id = bus_id
                 self.addr = addr
                 self._cfg_word = 0x399F
+                self._bus = None
+
+            def close(self):
+                if self._bus is not None:
+                    try:
+                        self._bus.close()
+                    except Exception:
+                        pass
+                    self._bus = None
 
             def _xfer(self, fn):
-                # Comment (invariant): Never retry or sleep inside _xfer while _run_100k_locked holds I2C_BUS_LOCK; 6 retries x kernel mv64xxx_i2c Ctlr Error + 3ms sleep held I2C_BUS_LOCK for 118..130ms every 1.77s, causing severe visible stutter across all visualizers and scenes (P-484). Keep a single <1.5ms attempt per poll cycle.
-                with SMBus(self.bus_id) as _b:
-                    return fn(_b)
+                # Comment (invariant): Keep a single persistent SMBus fd and <1ms attempt per poll cycle (no retry sleeps inside I2C_BUS_LOCK) so OLED_Compositor never stutters (P-484).
+                if self._bus is None:
+                    self._bus = SMBus(self.bus_id)
+                try:
+                    return fn(self._bus)
+                except Exception:
+                    self.close()
+                    raise
 
             def _write_u16(self, reg, val):
                 hi, lo = (val >> 8) & 0xFF, val & 0xFF
                 self._xfer(lambda _b: _b.i2c_rdwr(i2c_msg.write(self.addr, bytes([reg & 0xFF, hi, lo]))))
 
-            def _read_u16(self, reg):
+            def _read_reg_u16(self, _b, reg):
+                _b.i2c_rdwr(i2c_msg.write(self.addr, bytes([reg & 0xFF])))
+                time.sleep(0.00025)
+                rm = i2c_msg.read(self.addr, 2)
+                _b.i2c_rdwr(rm)
+                d = bytes(rm)
+                return (d[0] << 8) | d[1]
+
+            def read_vi(self):
                 def _op(_b):
-                    _b.i2c_rdwr(i2c_msg.write(self.addr, bytes([reg & 0xFF])))
-                    time.sleep(0.0003)
-                    rm = i2c_msg.read(self.addr, 2)
-                    _b.i2c_rdwr(rm)
-                    d = bytes(rm)
-                    return (d[0] << 8) | d[1]
+                    rv = self._read_reg_u16(_b, 0x02)
+                    rc = self._read_reg_u16(_b, 0x01)
+                    if rc > 32767:
+                        rc -= 65536
+                    return ((rv >> 3) & 0x1FFF) * 0.004, rc * 0.1
                 return self._xfer(_op)
 
             def configure(self, voltage_range=0, bus_adc=0x0F, shunt_adc=0x0F):
@@ -174,19 +195,46 @@ class PowerMonitor:
 
         import struct as _st
 
-        # Stage: Sub-Millisecond 100kHz-Scoped I2C0 Transaction Helper
-        # Comment (invariant): Never hold I2C_BUS_LOCK across INA219's 145ms ADC_128SAMP conversion sleep (froze OLED_Compositor for 179ms in DPR-372), and never rely on shm[12:16] pause writes (Display.show() overwrites shm[0:20] every UI frame in DPR-361). Always step TWI0_CCR down to 0x59 (100kHz) and back to _overdrive_ccr (0x90) inside <1.2ms I2C_BUS_LOCK bursts.
+        class _BusBusyDeferred(Exception):
+            pass
+
+        # Stage: Dead-Time Aligned Non-Blocking 100kHz I2C0 Helper
+        # Comment (invariant): Never block on I2C_BUS_LOCK, retry inside it (P-484), hold it across 145ms ADC_128SAMP sleeps (froze OLED_Compositor 179ms in DPR-372), or write shm[12:16] (Display.show() overwrites shm[0:20] every UI frame in DPR-361); align <1ms INA219 bursts into OLED_Compositor's post-hw_tick spin_until_mono dead-time with acquire(False) so SH1106 FPS and 51.73Hz PWM flow are never interrupted.
         def _run_100k_locked(fn):
             d_ref = getattr(self.ui, 'display', None)
-            with I2C_BUS_LOCK:
+            shm_ref = getattr(d_ref, '_shm', None) if d_ref else None
+            if shm_ref is not None and not getattr(self.ui, 'is_screen_off', False):
+                try:
+                    if _st.unpack("<I", shm_ref[12:16])[0] == 0:
+                        t0_tick = _st.unpack("<I", shm_ref[20:24])[0]
+                        dl_tick = time.monotonic() + 0.022
+                        while time.monotonic() < dl_tick:
+                            if _st.unpack("<I", shm_ref[20:24])[0] != t0_tick:
+                                time.sleep(0.0018)
+                                break
+                            time.sleep(0.0005)
+                except Exception:
+                    pass
+            acquired = False
+            dl_acq = time.monotonic() + 0.008
+            while time.monotonic() < dl_acq:
+                if I2C_BUS_LOCK.acquire(False):
+                    acquired = True
+                    break
+                time.sleep(0.0004)
+            if not acquired:
+                raise _BusBusyDeferred("I2C0 busy with OLED compositor")
+            try:
                 if d_ref and hasattr(d_ref, '_write_twi0_ccr'):
                     d_ref._write_twi0_ccr(0x59)
                     time.sleep(0.0004)
+                return fn()
+            finally:
                 try:
-                    return fn()
-                finally:
                     if d_ref and hasattr(d_ref, '_write_twi0_ccr'):
                         d_ref._write_twi0_ccr(getattr(d_ref, '_overdrive_ccr', 0x90))
+                finally:
+                    I2C_BUS_LOCK.release()
 
         try:
             self.ina = _SMBusINA219(self.busnum, self.address)
@@ -278,14 +326,6 @@ class PowerMonitor:
                         if di >= 40.0:
                             st['r_mohm'] = int(min(9999, (dv / (di / 1000.0)) * 1000.0))
                 else:
-                    disp = getattr(self.ui, 'display', None)
-                    shm = getattr(disp, '_shm', None) if disp else None
-                    # Stage: Full-Screen MV I2C0 Priority Guard (Defers 15s battery poll whenever 155.2Hz full-screen video PWM is active)
-                    if shm is not None:
-                        if _st.unpack("<I", shm[8:12])[0] == 2:
-                            self._wake_event.clear()
-                            self._wake_event.wait(timeout=5.0)
-                            continue
                     # Comment (workaround): Re-create _SMBusINA219 lazily if boot probe collided on I2C0 so battery monitoring self-heals without a service restart.
                     if getattr(self, 'ina', None) is None:
                         self.ina = _SMBusINA219(self.busnum, self.address)
@@ -305,14 +345,14 @@ class PowerMonitor:
                         in_fast_adc = False
                         if was_fast:
                             time.sleep(0.145)
-                    voltage, current = _run_100k_locked(lambda: (self.ina.voltage(), self.ina.current()))
-                    v_hist.append(voltage)
-                    c_hist.append(current)
-                    if len(v_hist) > 3:
-                        v_hist.pop(0)
-                        c_hist.pop(0)
-                    avg_v = sum(v_hist) / len(v_hist)
-                    avg_c = sum(c_hist) / len(c_hist)
+                    voltage, current = _run_100k_locked(self.ina.read_vi)
+                    if not v_hist or ((current > 0) != (c_hist[-1] > 0)) or abs(voltage - v_hist[-1]) > 0.08:
+                        v_hist[:] = [voltage]
+                        c_hist[:] = [current]
+                    else:
+                        v_hist[:] = [0.7 * voltage + 0.3 * v_hist[-1]]
+                        c_hist[:] = [0.7 * current + 0.3 * c_hist[-1]]
+                    avg_v, avg_c = v_hist[-1], c_hist[-1]
 
                 if avg_v > 2.5:
                     pct = max(0.0, min(100.0, (avg_v - 3.2) / (4.2 - 3.2) * 100))
@@ -347,6 +387,10 @@ class PowerMonitor:
                     except Exception:
                         pass
                 self.ui.request_render()
+            except _BusBusyDeferred:
+                self._wake_event.clear()
+                self._wake_event.wait(timeout=0.25)
+                continue
             except Exception as e:
                 old_ina = getattr(self, 'ina', None)
                 self.ina = None
@@ -358,40 +402,41 @@ class PowerMonitor:
                 fail_streak += 1
                 if not v_hist and fail_streak >= 2:
                     self.ui.power_state['error'] = True
-                # Comment (invariant): NEVER write to /sys/bus/platform/drivers/mv64xxx_i2c/unbind while OLED_Compositor or Display holds /dev/i2c-0 open; i2c_del_adapter() enters uninterruptible kernel sleep (st=D) inside I2C_BUS_LOCK, permanently freezing the OS and blocking SIGKILL on service restart (R-454). Pulse TWI0_SRST (0x05002000+0x1C = 0x01) via /dev/mem in <0.3ms instead, and back off up to 60s even when v_hist is empty so 0x43 NACKs never cause a 1.5s stutter storm (P-484).
+                # Comment (invariant): NEVER write to /sys/bus/platform/drivers/mv64xxx_i2c/unbind while OLED_Compositor holds /dev/i2c-0 (i2c_del_adapter() enters uninterruptible st=D sleep inside I2C_BUS_LOCK and blocks SIGKILL on restart in R-454); pulse TWI0_SRST (0x0500201C=0x01) non-blockingly only when I2C_BUS_LOCK is free so failed 0x43 probes never stall an active 0x3C OLED flush (DHP-513).
                 try:
                     import mmap as _mmap
                     disp = getattr(self.ui, 'display', None)
-                    with I2C_BUS_LOCK:
-                        fd_twi = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+                    if I2C_BUS_LOCK.acquire(False):
                         try:
-                            with _mmap.mmap(fd_twi, 4096, _mmap.MAP_SHARED, _mmap.PROT_READ | _mmap.PROT_WRITE, offset=0x05002000) as twi:
-                                twi[0x1C:0x20] = _st.pack("<I", 0x01)
-                                time.sleep(0.0002)
-                                ccr_restore = getattr(disp, '_overdrive_ccr', 0x90) if disp else 0x90
-                                twi[0x14:0x18] = _st.pack("<I", ccr_restore)
+                            fd_twi = os.open("/dev/mem", os.O_RDWR | os.O_SYNC)
+                            try:
+                                with _mmap.mmap(fd_twi, 4096, _mmap.MAP_SHARED, _mmap.PROT_READ | _mmap.PROT_WRITE, offset=0x05002000) as twi:
+                                    twi[0x1C:0x20] = _st.pack("<I", 0x01)
+                                    time.sleep(0.0002)
+                                    ccr_restore = getattr(disp, '_overdrive_ccr', 0x90) if disp else 0x90
+                                    twi[0x14:0x18] = _st.pack("<I", ccr_restore)
+                            finally:
+                                os.close(fd_twi)
                         finally:
-                            os.close(fd_twi)
+                            I2C_BUS_LOCK.release()
                 except Exception:
                     pass
 
             self._wake_event.clear()
-            # Comment (invariant): When INA219 0x43 fails 3 consecutive probes (e.g. UPS telemetry disconnected or bus arbitration fault), park background polling until manual scope/wake instead of retrying every 60s; every failed 0x43 probe leaves mv64xxx_i2c in status 0x38 and stalls the next 0x3c OLED flush by ~87ms (DHP-513).
+            disp = getattr(self.ui, 'display', None)
+            shm = getattr(disp, '_shm', None) if disp else None
+            mv_active = (shm is not None and _st.unpack("<I", shm[8:12])[0] == 2)
+            # Comment (invariant): Keep failed 0x43 probes low-duty (45s) and reset fail_streak immediately on screen wake or Power Scope activation so transient I2C0 collisions never freeze battery % for an hour.
             if self.scope_active:
                 wait_s = 0.066 if fail_streak == 0 else min(5.0, 0.5 * fail_streak)
             elif fail_streak >= 3:
-                while self.is_running and not self.scope_active:
-                    self._wake_event.wait(timeout=3600.0)
-                    self._wake_event.clear()
-                    if self.scope_active:
-                        fail_streak = 0
-                        break
-                continue
+                wait_s = 45.0
             elif fail_streak > 0:
                 wait_s = min(30.0, 5.0 * fail_streak)
             else:
-                wait_s = 15.0
-            self._wake_event.wait(timeout=wait_s)
+                wait_s = 30.0 if mv_active else 15.0
+            if self._wake_event.wait(timeout=wait_s) and not getattr(self.ui, 'is_screen_off', False):
+                fail_streak = 0
 
     def stop(self):
         self.is_running = False
