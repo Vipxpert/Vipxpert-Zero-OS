@@ -57,6 +57,20 @@ def get_rust_scenes_lib():
                 ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p, ctypes.c_char_p,
             ]
             lib.dock_blit_patch_l8.restype = None
+
+        if hasattr(lib, "blend_transition_1bit"):
+            lib.blend_transition_1bit.argtypes = [
+                ctypes.c_int32, ctypes.c_double, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ]
+            lib.blend_transition_1bit.restype = None
+            lib.resize_l8_box.argtypes = [
+                ctypes.c_char_p, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_size_t, ctypes.c_char_p,
+            ]
+            lib.resize_l8_box.restype = None
+            lib.render_analog_clock_1bit.argtypes = [
+                ctypes.c_double, ctypes.c_double, ctypes.c_double, ctypes.c_uint8, ctypes.c_char_p,
+            ]
+            lib.render_analog_clock_1bit.restype = None
         _RUST_SCENES_LIB = lib
     except Exception:
         _RUST_SCENES_LIB = None

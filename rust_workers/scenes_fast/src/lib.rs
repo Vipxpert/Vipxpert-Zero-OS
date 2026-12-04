@@ -75,30 +75,120 @@ fn draw_line_l8(buf: &mut [u8], mut x0: i32, mut y0: i32, x1: i32, y1: i32, val:
     }
 }
 
-fn fill_ellipse_l8(buf: &mut [u8], cx: f64, cy: f64, rx: f64, ry: f64, val: u8) {
-    if rx <= 0.05 || ry <= 0.05 {
-        return;
+// Comment (invariant): Match Pillow 12.3 libImaging Draw.c Alois Zingl integer midpoint ellipse scanline & outline rasterization on truncated `(x0 as i32 .. x1 as i32)` bbox coordinates for 0-pixel parity with Python ImageDraw.ellipse.
+fn fill_ellipse_pil_l8(buf: &mut [u8], x0_f: f64, y0_f: f64, x1_f: f64, y1_f: f64, val: u8) {
+    let mut x0 = x0_f as i64;
+    let mut y0 = y0_f as i64;
+    let mut x1 = x1_f as i64;
+    let mut y1 = y1_f as i64;
+    let mut a = (x1 - x0).abs();
+    let b = (y1 - y0).abs();
+    let mut b1 = b & 1;
+    let mut dx = 4 * (1 - a) * b * b;
+    let mut dy = 4 * (b1 + 1) * a * a;
+    let mut err = dx + dy + b1 * a * a;
+    if x0 > x1 {
+        x0 = x1;
+        x1 += a;
     }
-    let x0 = ((cx - rx).floor() as i32).max(0);
-    let x1 = ((cx + rx).ceil() as i32).min(127);
-    let y0 = ((cy - ry).floor() as i32).max(0);
-    let y1 = ((cy + ry).ceil() as i32).min(63);
-    let inv_rx2 = 1.0 / (rx * rx);
-    let inv_ry2 = 1.0 / (ry * ry);
-    for y in y0..=y1 {
-        let dy = (y as f64) - cy;
-        let dy2 = dy * dy * inv_ry2;
-        if dy2 > 1.0 {
-            continue;
-        }
-        for x in x0..=x1 {
-            let dx = (x as f64) - cx;
-            if dx * dx * inv_rx2 + dy2 <= 1.0 {
-                buf[(y as usize) * 128 + (x as usize)] = val;
+    if y0 > y1 {
+        y0 = y1;
+    }
+    y0 += (b + 1) / 2;
+    y1 = y0 - b1;
+    a = 8 * a * a;
+    b1 = 8 * b * b;
+
+    let mut hline = |xa: i64, xb: i64, py: i64| {
+        if (0..64).contains(&py) {
+            let ca = xa.max(0) as usize;
+            let cb = xb.min(127) as usize;
+            if cb >= ca {
+                let roff = (py as usize) * 128;
+                buf[roff + ca..=roff + cb].fill(val);
             }
         }
+    };
+
+    loop {
+        hline(x0, x1, y0);
+        hline(x0, x1, y1);
+        let e2 = 2 * err;
+        if e2 <= dy {
+            y0 += 1;
+            y1 -= 1;
+            dy += a;
+            err += dy;
+        }
+        if e2 >= dx || 2 * err > dy {
+            x0 += 1;
+            x1 -= 1;
+            dx += b1;
+            err += dx;
+        }
+        if x0 > x1 {
+            break;
+        }
+    }
+    while y0 - y1 <= b {
+        hline(x0 - 1, x1 + 1, y0);
+        hline(x0 - 1, x1 + 1, y1);
+        y0 += 1;
+        y1 -= 1;
     }
 }
+
+fn outline_ellipse_pil_l8(buf: &mut [u8], mut x0: i64, mut y0: i64, mut x1: i64, mut y1: i64, val: u8) {
+    let mut a = (x1 - x0).abs();
+    let b = (y1 - y0).abs();
+    let mut b1 = b & 1;
+    let mut dx = 4 * (1 - a) * b * b;
+    let mut dy = 4 * (b1 + 1) * a * a;
+    let mut err = dx + dy + b1 * a * a;
+    if x0 > x1 {
+        x0 = x1;
+        x1 += a;
+    }
+    if y0 > y1 {
+        y0 = y1;
+    }
+    y0 += (b + 1) / 2;
+    y1 = y0 - b1;
+    a = 8 * a * a;
+    b1 = 8 * b * b;
+
+    loop {
+        set_px_l8(buf, x1 as i32, y0 as i32, val);
+        set_px_l8(buf, x0 as i32, y0 as i32, val);
+        set_px_l8(buf, x0 as i32, y1 as i32, val);
+        set_px_l8(buf, x1 as i32, y1 as i32, val);
+        let e2 = 2 * err;
+        if e2 <= dy {
+            y0 += 1;
+            y1 -= 1;
+            dy += a;
+            err += dy;
+        }
+        if e2 >= dx || 2 * err > dy {
+            x0 += 1;
+            x1 -= 1;
+            dx += b1;
+            err += dx;
+        }
+        if x0 > x1 {
+            break;
+        }
+    }
+    while y0 - y1 <= b {
+        set_px_l8(buf, (x0 - 1) as i32, y0 as i32, val);
+        set_px_l8(buf, (x1 + 1) as i32, y0 as i32, val);
+        set_px_l8(buf, (x0 - 1) as i32, y1 as i32, val);
+        set_px_l8(buf, (x1 + 1) as i32, y1 as i32, val);
+        y0 += 1;
+        y1 -= 1;
+    }
+}
+
 
 fn stroke_ellipse_arc_l8(
     buf: &mut [u8],
@@ -760,11 +850,12 @@ pub unsafe extern "C" fn render_rain_pond_l8(
             koi_sl[kb + 10] = flee_x;
             koi_sl[kb + 11] = flee_y;
 
+            // Comment (invariant): Exact 1:1 port of commit 8abca37 Python koi spine, radii, `(omega * 0.35).clamp(-1.8, 1.8)` bend, fins, and tail rendered via Alois Zingl `fill_ellipse_pil_l8` for 0-LSB parity with PIL ImageDraw.
             const RADII: [f64; 10] = [1.28, 1.92, 2.22, 2.15, 1.82, 1.45, 1.15, 0.90, 0.72, 0.58];
             const STEPS: [f64; 10] = [0.0, 2.0, 2.1, 2.2, 2.2, 2.1, 2.0, 1.9, 1.8, 1.7];
             let mut spine = [(0.0f64, 0.0f64, 0.0f64, 0.0f64); 10];
             let (mut cx_s, mut cy_s) = (kx, ky);
-            let om_cl = omega.clamp(-1.8, 1.8);
+            let om_cl = (omega * 0.35).clamp(-1.8, 1.8);
             for idx in 0..10usize {
                 let fi = idx as f64;
                 let sway = (tph - fi * 0.44).sin() * (0.025 + 0.052 * fi);
@@ -782,7 +873,7 @@ pub unsafe extern "C" fn render_rain_pond_l8(
             for sgn in [-1.0f64, 1.0f64] {
                 let fx = sx2 + nx2 * sgn * (r2 + 1.3) - cos2 * 1.4;
                 let fy = sy2 + (ny2 * sgn * (r2 + 1.3) - sin2 * 1.4) * 0.78;
-                fill_ellipse_l8(out, fx, fy, 1.2, 0.95, 85);
+                fill_ellipse_pil_l8(out, fx - 1.2, fy - 0.95, fx + 1.2, fy + 0.95, 85);
             }
 
             let (tx_e, ty_e, la_e, _) = spine[9];
@@ -791,12 +882,14 @@ pub unsafe extern "C" fn render_rain_pond_l8(
             for sgn in [-1.0f64, 1.0f64] {
                 let lx = tx_e - cose * 4.8 * sc + nxe * sgn * 2.2 * sc;
                 let ly = ty_e + (-sine * 4.8 * sc + nye * sgn * 2.2 * sc) * 0.78;
-                draw_line_l8(out, tx_e.round() as i32, ty_e.round() as i32, lx.round() as i32, ly.round() as i32, 85);
+                draw_line_l8(out, tx_e as i32, ty_e as i32, lx as i32, ly as i32, 85);
             }
 
             for idx in (0..10usize).rev() {
                 let (bx, by, _, br) = spine[idx];
-                fill_ellipse_l8(out, bx, by, br.max(0.65), (br * 0.78).max(0.55), bluma);
+                let rx_b = br.max(0.65);
+                let ry_b = (br * 0.78).max(0.55);
+                fill_ellipse_pil_l8(out, bx - rx_b, by - ry_b, bx + rx_b, by + ry_b, bluma);
             }
             let accent_luma = if bluma == 255 { 170 } else { 255 };
             for &(bx, by, _, _) in &spine[2..7] {
@@ -805,7 +898,7 @@ pub unsafe extern "C" fn render_rain_pond_l8(
         }
     }
 
-    // 4. Concentric ripples with stationary radial dissolve
+    // 4. Concentric ripples (exact 8abca37 thresholds + Alois Zingl PIL midpoint outline)
     let mut w_rip = 0usize;
     for r_rip in 0..nr {
         let rb = r_rip * 5;
@@ -815,32 +908,34 @@ pub unsafe extern "C" fn render_rain_pond_l8(
         let max_r = rip_sl[rb + 3];
         let energy = rip_sl[rb + 4];
         let life_u = r / max_r.max(1.0);
-        let rx = r.round();
-        let ry = (r * Y_SQUASH).round().max(1.0);
+        let icx = cx.round() as i64;
+        let icy = cy.round() as i64;
+        let rx = r.round() as i64;
+        let ry = ((r * Y_SQUASH).round() as i64).max(1);
         let rot = ((cx * 11.0 + cy * 17.0) as i32).rem_euclid(360) as f64;
         let outer_luma = if life_u < 0.20 { 255 } else if life_u < 0.46 { 170 } else { 85 };
         if life_u < 0.56 {
-            stroke_ellipse_arc_l8(out, cx, cy, rx, ry, 0.0, 360.0, outer_luma);
+            outline_ellipse_pil_l8(out, icx - rx, icy - ry, icx + rx, icy + ry, outer_luma);
         } else {
             let fade_u = ((life_u - 0.56) / 0.44).min(1.0);
             let arc_span = (24.0 * (1.0 - fade_u).powf(1.25)).round().max(2.0);
             let mut a0 = rot;
             while a0 < rot + 360.0 {
-                stroke_ellipse_arc_l8(out, cx, cy, rx, ry, a0, a0 + arc_span, 85);
+                stroke_ellipse_arc_l8(out, icx as f64, icy as f64, rx as f64, ry as f64, a0, a0 + arc_span, 85);
                 a0 += 36.0;
             }
         }
         if energy >= 0.85 && r > 5.5 && r < max_r * 0.66 {
-            let rx2 = (r * 0.58).round();
-            let ry2 = (r * 0.58 * Y_SQUASH).round().max(1.0);
+            let rx2 = (r * 0.58).round() as i64;
+            let ry2 = ((r * 0.58 * Y_SQUASH).round() as i64).max(1);
             if life_u < 0.44 {
-                stroke_ellipse_arc_l8(out, cx, cy, rx2, ry2, 0.0, 360.0, if life_u < 0.28 { 170 } else { 85 });
+                outline_ellipse_pil_l8(out, icx - rx2, icy - ry2, icx + rx2, icy + ry2, if life_u < 0.28 { 170 } else { 85 });
             } else {
                 let in_u = ((life_u - 0.44) / 0.22).min(1.0);
                 let in_span = (20.0 * (1.0 - in_u)).round().max(2.0);
                 let mut a0 = rot + 18.0;
                 while a0 < rot + 378.0 {
-                    stroke_ellipse_arc_l8(out, cx, cy, rx2, ry2, a0, a0 + in_span, 85);
+                    stroke_ellipse_arc_l8(out, icx as f64, icy as f64, rx2 as f64, ry2 as f64, a0, a0 + in_span, 85);
                     a0 += 45.0;
                 }
             }
@@ -1002,7 +1097,7 @@ pub unsafe extern "C" fn render_rain_pond_l8(
         }
     }
 
-    // 6. Airborne thrown pebbles
+    // 6. Airborne thrown pebbles (exact 8abca37 r=1 PIL circle)
     for pi in 0..np {
         let pb = pi * 5;
         let (sx0, sy0, tx, ty, u_fl) = (peb_sl[pb], peb_sl[pb + 1], peb_sl[pb + 2], peb_sl[pb + 3], peb_sl[pb + 4]);
@@ -1010,16 +1105,12 @@ pub unsafe extern "C" fn render_rain_pond_l8(
         let sh_y = sy0 + (ty - sy0) * u_fl;
         let cur_y = sh_y - (u_fl * PI).sin() * 10.0;
         set_px_l8(out, cur_x.round() as i32, sh_y.round() as i32, 85);
-        let px = cur_x.round() as i32;
-        let py = cur_y.round() as i32;
-        for dy in -1..=1 {
-            for dx in -1..=1 {
-                set_px_l8(out, px + dx, py + dy, 255);
-            }
-        }
+        let px = cur_x.round();
+        let py = cur_y.round();
+        fill_ellipse_pil_l8(out, px - 1.0, py - 1.0, px + 1.0, py + 1.0, 255);
     }
 
-    // 7. Natural raindrops
+    // 7. Sparse natural raindrops (exact 8abca37 streak, splash radius & quiet cadence)
     if show_rain != 0 && !drops.is_null() && n_drops > 0 {
         let mut wind = if !wind_ptr.is_null() { *wind_ptr } else { 0.12 };
         let mut wind_t = if !wind_t_ptr.is_null() { *wind_t_ptr } else { 0.12 };
@@ -1055,7 +1146,8 @@ pub unsafe extern "C" fn render_rain_pond_l8(
             if drp_sl[db + 1] >= drp_sl[db + 2] {
                 let cx_r = drp_sl[db].clamp(12.0, 116.0);
                 let cy_r = drp_sl[db + 2];
-                push_ripple(rip_sl, &mut nr, max_ripples, cx_r, cy_r, 2.0, rng.uniform(22.0, 35.0), energy);
+                let max_r_splash = (rng.uniform(22.0, 35.0).floor()).clamp(22.0, 34.0);
+                push_ripple(rip_sl, &mut nr, max_ripples, cx_r, cy_r, 2.0, max_r_splash, energy);
                 for pi in 0..n_pads {
                     let pb = pi * 10;
                     let ddx_r = pad_sl[pb] - cx_r;
@@ -1080,9 +1172,9 @@ pub unsafe extern "C" fn render_rain_pond_l8(
                 } else {
                     rng.uniform(2.8, 4.8)
                 };
-                let nxt_ty = rng.uniform(16.0, 53.0);
-                let nxt_tx = rng.uniform(20.0, 109.0);
-                let nxt_y0 = rng.uniform(-12.0, -2.0);
+                let nxt_ty = rng.uniform(16.0, 53.0).floor().clamp(16.0, 52.0);
+                let nxt_tx = rng.uniform(20.0, 109.0).floor().clamp(20.0, 108.0);
+                let nxt_y0 = rng.uniform(-12.0, -2.0).floor().clamp(-12.0, -3.0);
                 let nxt_vx = wind + rng.uniform(-0.06, 0.06);
                 let nxt_e = rng.uniform(0.65, 1.15);
                 drp_sl[db] = nxt_tx - (nxt_ty - nxt_y0) * nxt_vx;
@@ -1194,5 +1286,236 @@ pub unsafe extern "C" fn dock_blit_patch_l8(
         let s_off = ((ry - gy) as usize) * uw + sx0;
         let d_off = (ry as usize) * 128 + (cx0 as usize);
         out[d_off..d_off + ucw].copy_from_slice(&patch[s_off..s_off + ucw]);
+    }
+}
+
+#[inline]
+fn get_px_1bit(buf: &[u8], x: i32, y: i32) -> bool {
+    if (0..128).contains(&x) && (0..64).contains(&y) {
+        let ux = x as usize;
+        let uy = y as usize;
+        (buf[uy * 16 + (ux >> 3)] & (0x80u8 >> (ux & 7))) != 0
+    } else {
+        false
+    }
+}
+
+fn draw_rect_outline_1bit(buf: &mut [u8], x0: i32, y0: i32, x1: i32, y1: i32) {
+    draw_line_1bit(buf, x0, y0, x1, y0);
+    draw_line_1bit(buf, x0, y1, x1, y1);
+    draw_line_1bit(buf, x0, y0, x0, y1);
+    draw_line_1bit(buf, x1, y0, x1, y1);
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn blend_transition_1bit(
+    kind_id: i32,
+    p_tr: f64,
+    cur_1024: *const u8,
+    prev_1024: *const u8,
+    out_1024: *mut u8,
+) {
+    if cur_1024.is_null() || prev_1024.is_null() || out_1024.is_null() {
+        return;
+    }
+    let cur = std::slice::from_raw_parts(cur_1024, 1024);
+    let prev = std::slice::from_raw_parts(prev_1024, 1024);
+    let out = std::slice::from_raw_parts_mut(out_1024, 1024);
+    let p = p_tr.clamp(0.0, 1.0);
+
+    match kind_id {
+        1 => {
+            // Comment (optimization): Byte-wise 4x4 Bayer mask blend processes 8 pixels per CPU op (128 ops total vs 8,192 Python pixel-access calls).
+            const BAYER: [[u8; 4]; 4] = [
+                [0, 8, 2, 10],
+                [12, 4, 14, 6],
+                [3, 11, 1, 9],
+                [15, 7, 13, 5],
+            ];
+            let thresh = (p * 16.0).round().clamp(0.0, 16.0) as u8;
+            for y in 0..64usize {
+                let brow = BAYER[y & 3];
+                let mut prev_mask = 0u8;
+                for bit in 0..8usize {
+                    if brow[bit & 3] >= thresh {
+                        prev_mask |= 0x80u8 >> bit;
+                    }
+                }
+                let row_off = y * 16;
+                for bx in 0..16usize {
+                    let idx = row_off + bx;
+                    out[idx] = (prev[idx] & prev_mask) | (cur[idx] & !prev_mask);
+                }
+            }
+        }
+        2 => {
+            // 'curtain': top-down wipe with crisp 1px horizontal divider
+            let split_y = (p * 64.0).round().clamp(0.0, 64.0) as usize;
+            let split_b = split_y * 16;
+            out[..split_b].copy_from_slice(&cur[..split_b]);
+            if split_b < 1024 {
+                out[split_b..].copy_from_slice(&prev[split_b..]);
+            }
+            if (1..63).contains(&split_y) {
+                out[split_b..split_b + 16].fill(0xFF);
+            }
+        }
+        3 => {
+            // 'zoom': RecentApp 72x36 center card expanding smoothly to 128x64
+            out.copy_from_slice(prev);
+            let cw = ((72.0 + (128.0 - 72.0) * p).round() as i32).clamp(72, 128);
+            let ch = ((36.0 + (64.0 - 36.0) * p).round() as i32).clamp(36, 64);
+            let cx0 = ((128 - cw) / 2).max(0);
+            let cy0 = ((15.0 * (1.0 - p)).round() as i32).max(0);
+            for dy in 0..ch {
+                let dst_y = cy0 + dy;
+                if !(0..64).contains(&dst_y) {
+                    continue;
+                }
+                let src_y = (((dy * 2 + 1) * 64) / (ch * 2)).clamp(0, 63);
+                for dx in 0..cw {
+                    let dst_x = cx0 + dx;
+                    if !(0..128).contains(&dst_x) {
+                        continue;
+                    }
+                    let src_x = (((dx * 2 + 1) * 128) / (cw * 2)).clamp(0, 127);
+                    let ux = dst_x as usize;
+                    let uy = dst_y as usize;
+                    let mask = 0x80u8 >> (ux & 7);
+                    if get_px_1bit(cur, src_x, src_y) {
+                        out[uy * 16 + (ux >> 3)] |= mask;
+                    } else {
+                        out[uy * 16 + (ux >> 3)] &= !mask;
+                    }
+                }
+            }
+            if cw < 126 || ch < 62 {
+                draw_rect_outline_1bit(out, cx0, cy0, (cx0 + cw - 1).min(127), (cy0 + ch - 1).min(63));
+            }
+        }
+        _ => {
+            // 'iris': center-expanding rectangular portal frame
+            out.copy_from_slice(prev);
+            let hw = (p * 64.0).round() as i32;
+            let hh = (p * 32.0).round() as i32;
+            let ix0 = 64 - hw;
+            let ix1 = 64 + hw;
+            let iy0 = 32 - hh;
+            let iy1 = 32 + hh;
+            let xa = ix0.max(0);
+            let xb = ix1.min(128);
+            let ya = iy0.max(0);
+            let yb = iy1.min(64);
+            for y in ya..yb {
+                let uy = y as usize;
+                for x in xa..xb {
+                    let ux = x as usize;
+                    let mask = 0x80u8 >> (ux & 7);
+                    if (cur[uy * 16 + (ux >> 3)] & mask) != 0 {
+                        out[uy * 16 + (ux >> 3)] |= mask;
+                    } else {
+                        out[uy * 16 + (ux >> 3)] &= !mask;
+                    }
+                }
+            }
+            if (3..63).contains(&hw) && (3..31).contains(&hh) {
+                draw_rect_outline_1bit(out, ix0, iy0, ix1 - 1, iy1 - 1);
+            }
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn resize_l8_box(
+    src_ptr: *const u8,
+    src_w: usize,
+    src_h: usize,
+    dst_w: usize,
+    dst_h: usize,
+    out_ptr: *mut u8,
+) {
+    if src_ptr.is_null() || out_ptr.is_null() || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+        return;
+    }
+    let src = std::slice::from_raw_parts(src_ptr, src_w * src_h);
+    let out = std::slice::from_raw_parts_mut(out_ptr, dst_w * dst_h);
+    for dy in 0..dst_h {
+        let sy0 = (dy * src_h) / dst_h;
+        let sy1 = (((dy + 1) * src_h + dst_h - 1) / dst_h).min(src_h).max(sy0 + 1);
+        for dx in 0..dst_w {
+            let sx0 = (dx * src_w) / dst_w;
+            let sx1 = (((dx + 1) * src_w + dst_w - 1) / dst_w).min(src_w).max(sx0 + 1);
+            let mut sum = 0u32;
+            let mut cnt = 0u32;
+            for sy in sy0..sy1 {
+                let roff = sy * src_w;
+                for sx in sx0..sx1 {
+                    sum += src[roff + sx] as u32;
+                    cnt += 1;
+                }
+            }
+            out[dy * dst_w + dx] = ((sum + (cnt >> 1)) / cnt.max(1)) as u8;
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn render_analog_clock_1bit(
+    hr_a: f64,
+    min_a: f64,
+    sec_a: f64,
+    show_sec_hand: u8,
+    out_1bit_1024: *mut u8,
+) {
+    if out_1bit_1024.is_null() {
+        return;
+    }
+    let out = std::slice::from_raw_parts_mut(out_1bit_1024, 1024);
+    out.fill(0);
+    let (cx, cy, r) = (32i32, 25i32, 22i32);
+
+    // Midpoint 1px circle outline at (32, 25), r=22
+    let mut x = r;
+    let mut y = 0i32;
+    let mut err = 1 - r;
+    while x >= y {
+        for &(px, py) in &[
+            (cx + x, cy + y), (cx + y, cy + x), (cx - y, cy + x), (cx - x, cy + y),
+            (cx - x, cy - y), (cx - y, cy - x), (cx + y, cy - x), (cx + x, cy - y),
+        ] {
+            set_px_1bit(out, px, py);
+        }
+        y += 1;
+        if err < 0 {
+            err += 2 * y + 1;
+        } else {
+            x -= 1;
+            err += 2 * (y - x) + 1;
+        }
+    }
+
+    // 12 radial hour ticks
+    for tick in 0..12 {
+        let ang = (tick as f64) * (std::f64::consts::PI / 6.0);
+        let (sa, ca) = ang.sin_cos();
+        let x0 = (32.0 + sa * 19.0) as i32;
+        let y0 = (25.0 - ca * 19.0) as i32;
+        let x1 = (32.0 + sa * 22.0) as i32;
+        let y1 = (25.0 - ca * 22.0) as i32;
+        draw_line_1bit(out, x0, y0, x1, y1);
+    }
+
+    // 2px-wide hour hand + 1px minute/second hands
+    let hx = (32.0 + hr_a.sin() * 11.0) as i32;
+    let hy = (25.0 - hr_a.cos() * 11.0) as i32;
+    draw_line_1bit(out, cx, cy, hx, hy);
+    if (hx - cx).abs() < (hy - cy).abs() {
+        draw_line_1bit(out, cx + 1, cy, hx + 1, hy);
+    } else {
+        draw_line_1bit(out, cx, cy + 1, hx, hy + 1);
+    }
+    draw_line_1bit(out, cx, cy, (32.0 + min_a.sin() * 16.0) as i32, (25.0 - min_a.cos() * 16.0) as i32);
+    if show_sec_hand != 0 {
+        draw_line_1bit(out, cx, cy, (32.0 + sec_a.sin() * 19.0) as i32, (25.0 - sec_a.cos() * 19.0) as i32);
     }
 }

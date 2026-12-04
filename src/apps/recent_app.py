@@ -25,8 +25,12 @@ class RecentApp(BaseApp):
     def _is_minimal(self) -> bool:
         if hasattr(self.ui, "is_minimal_ui") and self.ui.is_minimal_ui():
             return True
-        db = getattr(self.ui, "db", None)
-        return (db.get_setting("ui_recent_style", "modern") == "minimal") if db else False
+        now_t = time.monotonic()
+        if now_t - getattr(self, "_min_cfg_ts", 0.0) > 1.0:
+            self._min_cfg_ts = now_t
+            db = getattr(self.ui, "db", None)
+            self._min_cfg_val = (db.get_setting("ui_recent_style", "modern") == "minimal") if db else False
+        return getattr(self, "_min_cfg_val", False)
 
     def _get_recent_ids(self) -> list:
         return [aid for aid in self.ui.active_apps.keys() if aid not in self.PROTECTED_APPS]
@@ -161,11 +165,21 @@ class RecentApp(BaseApp):
             x1, y1 = x0 + cw - 1, y0 + ch - 1
             aid = ids[idx]
             snap = snaps.get(aid)
+            t_cache = getattr(self, "_thumb_cache", None)
+            if t_cache is None:
+                t_cache = {}
+                self._thumb_cache = t_cache
             if snap is not None and snap.mode == "L" and hasattr(self.display, "draw_gray_frame"):
                 d.rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), fill=0)
                 gray_cards.append((snap, cw - 2, ch - 2, x0 + 1, y0 + 1))
             elif snap is not None:
-                thumb = snap.resize((cw - 2, ch - 2))
+                ck = (id(snap), cw - 2, ch - 2, 1)
+                thumb = t_cache.get(ck)
+                if thumb is None:
+                    if len(t_cache) > 24:
+                        t_cache.clear()
+                    thumb = snap.resize((cw - 2, ch - 2))
+                    t_cache[ck] = thumb
                 self.display.image.paste(thumb, (x0 + 1, y0 + 1))
             else:
                 d.rectangle((x0 + 1, y0 + 1, x1 - 1, y1 - 1), fill=0)
@@ -176,9 +190,26 @@ class RecentApp(BaseApp):
                 d.rectangle((x0 - 1, y0 - 1, x1 + 1, y1 + 1), outline=1)
 
         # Comment (order): Composite grayscale thumbnails AFTER all 1-bit card borders & footer so draw_gray_frame() snapshots borders/footer at full 3/3 white while preserving true PWM gray inside cards.
-        for snap, tw, th, gx, gy in gray_cards:
-            thumb = snap.resize((tw, th))
-            self.display.draw_gray_frame(gx, gy, tw, th, thumb.tobytes(), scaled_source=True)
+        if gray_cards:
+            import ctypes
+            from src.scenes.savers import get_rust_scenes_lib
+            rlib = get_rust_scenes_lib()
+            t_cache = self._thumb_cache
+            for snap, tw, th, gx, gy in gray_cards:
+                ck = (id(snap), tw, th, 8)
+                t_bytes = t_cache.get(ck)
+                if t_bytes is None:
+                    if len(t_cache) > 24:
+                        t_cache.clear()
+                    sw, sh = snap.size
+                    if rlib is not None and hasattr(rlib, "resize_l8_box"):
+                        out_b = ctypes.create_string_buffer(tw * th)
+                        rlib.resize_l8_box(snap.tobytes(), sw, sh, tw, th, out_b)
+                        t_bytes = out_b.raw
+                    else:
+                        t_bytes = snap.resize((tw, th)).tobytes()
+                    t_cache[ck] = t_bytes
+                self.display.draw_gray_frame(gx, gy, tw, th, t_bytes, scaled_source=True)
 
     async def _mount_root_menu(self):
         items = [

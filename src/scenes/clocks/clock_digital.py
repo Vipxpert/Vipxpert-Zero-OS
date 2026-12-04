@@ -13,11 +13,17 @@ class ClockDigitalScene(ScenePlugin):
 
     def draw(self):
         # Digital Clock Frame Render (Draws 12/24h time with optional seconds/date, battery, and active DAC badge)
-        db = self.ui.db
-        fmt_ov = db.get_setting("scn_clk_fmt_clock_digital", "global")
-        fmt_12h = (fmt_ov if fmt_ov in ("12h", "24h") else db.get_setting("clock_format", "24h")) == "12h"
-        show_sec = db.get_setting("scn_clk_sec_clock_digital", "1") == "1"
-        show_date = db.get_setting("scn_dig_date", "1") == "1"
+        now_m = time.monotonic()
+        if now_m - getattr(self, "_clk_cfg_ts", 0.0) > 1.0:
+            self._clk_cfg_ts = now_m
+            db = self.ui.db
+            fmt_ov = db.get_setting("scn_clk_fmt_clock_digital", "global")
+            self._cfg_fmt_12h = (fmt_ov if fmt_ov in ("12h", "24h") else db.get_setting("clock_format", "24h")) == "12h"
+            self._cfg_show_sec = db.get_setting("scn_clk_sec_clock_digital", "1") == "1"
+            self._cfg_show_date = db.get_setting("scn_dig_date", "1") == "1"
+        fmt_12h = self._cfg_fmt_12h
+        show_sec = self._cfg_show_sec
+        show_date = self._cfg_show_date
         t_local = time.localtime()
         if show_sec:
             current_time = time.strftime("%I:%M:%S" if fmt_12h else "%H:%M:%S", t_local)

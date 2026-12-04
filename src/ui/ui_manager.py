@@ -1537,7 +1537,32 @@ class UIManager:
                 p_tr = 1.0 - ((1.0 - u_tr) ** 3)
                 self.display.has_active_marquee = True
                 kind = self._trans_kind
-                if kind == "curtain":
+                from src.scenes.savers import get_rust_scenes_lib
+                rlib = get_rust_scenes_lib()
+                if (
+                    rlib is not None
+                    and hasattr(rlib, "blend_transition_1bit")
+                    and getattr(prev_im, "mode", None) == "1"
+                    and getattr(self.display.image, "mode", None) == "1"
+                ):
+                    import ctypes
+                    if getattr(self, "_trans_prev_id", None) != id(prev_im):
+                        self._trans_prev_id = id(prev_im)
+                        self._trans_prev_raw = prev_im.tobytes()
+                    out_tr = getattr(self, "_trans_out_1024", None)
+                    if out_tr is None:
+                        out_tr = ctypes.create_string_buffer(1024)
+                        self._trans_out_1024 = out_tr
+                    kind_id = 1 if kind == "bayer" else (2 if kind == "curtain" else (3 if kind == "zoom" else 0))
+                    rlib.blend_transition_1bit(
+                        kind_id,
+                        float(p_tr),
+                        self.display.image.tobytes(),
+                        self._trans_prev_raw,
+                        out_tr,
+                    )
+                    self.display.image.frombytes(out_tr.raw)
+                elif kind == "curtain":
                     split_y = int(round(p_tr * 64.0))
                     if split_y < 64:
                         tail = prev_im.crop((0, split_y, 128, 64))
@@ -1554,7 +1579,6 @@ class UIManager:
                             if brow[x & 3] >= thresh:
                                 dst_px[x, y] = src_px[x, y]
                 elif kind == "zoom":
-                    # Card-to-fullscreen zoom expansion from RecentApp's 72x36 center card (28,15..100,51) -> (0,0..128,64)
                     cw = max(72, int(round(72.0 + (128.0 - 72.0) * p_tr)))
                     ch = max(36, int(round(36.0 + (64.0 - 36.0) * p_tr)))
                     cx0 = max(0, (128 - cw) // 2)
@@ -1565,7 +1589,6 @@ class UIManager:
                     if cw < 126 or ch < 62:
                         self.display.draw.rectangle((cx0, cy0, min(127, cx0 + cw - 1), min(63, cy0 + ch - 1)), outline=1)
                 else:
-                    # 'iris': sleek center-expanding rectangular portal frame
                     hw = int(round(p_tr * 64.0))
                     hh = int(round(p_tr * 32.0))
                     ix0, ix1 = 64 - hw, 64 + hw
