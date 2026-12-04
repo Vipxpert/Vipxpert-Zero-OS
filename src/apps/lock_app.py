@@ -2679,16 +2679,40 @@ finally:
                 p_s = 1.0 - ((1.0 - u_s) ** 3)
                 d_dir = getattr(self, "_scn_trans_dir", 1)
                 shift = int(round(64.0 * p_s))
-                new_im = self.display.image.copy()
-                self.display.draw.rectangle((0, 0, 127, 63), fill=0)
-                if d_dir >= 0:
-                    # B (Next): scroll lockscreen down
-                    self.display.image.paste(prev_scn, (0, shift))
-                    self.display.image.paste(new_im, (0, shift - 64))
+                from src.scenes.savers import get_rust_scenes_lib
+                rlib = get_rust_scenes_lib()
+                if (
+                    rlib is not None
+                    and hasattr(rlib, "scroll_v_transition_1bit")
+                    and getattr(prev_scn, "mode", None) == "1"
+                    and getattr(self.display.image, "mode", None) == "1"
+                ):
+                    if getattr(self, "_scn_prev_id", None) != id(prev_scn):
+                        self._scn_prev_id = id(prev_scn)
+                        self._scn_prev_raw = prev_scn.tobytes()
+                    scn_out = getattr(self, "_scn_trans_out", None)
+                    if scn_out is None:
+                        scn_out = ctypes.create_string_buffer(1024)
+                        self._scn_trans_out = scn_out
+                    rlib.scroll_v_transition_1bit(
+                        1 if d_dir >= 0 else -1,
+                        int(shift),
+                        self.display.image.tobytes(),
+                        self._scn_prev_raw,
+                        scn_out,
+                    )
+                    self.display.image.frombytes(scn_out.raw)
                 else:
-                    # A (Prev): scroll lockscreen up
-                    self.display.image.paste(prev_scn, (0, -shift))
-                    self.display.image.paste(new_im, (0, 64 - shift))
+                    new_im = self.display.image.copy()
+                    self.display.draw.rectangle((0, 0, 127, 63), fill=0)
+                    if d_dir >= 0:
+                        # B (Next): scroll lockscreen down
+                        self.display.image.paste(prev_scn, (0, shift))
+                        self.display.image.paste(new_im, (0, shift - 64))
+                    else:
+                        # A (Prev): scroll lockscreen up
+                        self.display.image.paste(prev_scn, (0, -shift))
+                        self.display.image.paste(new_im, (0, 64 - shift))
                 self.display.has_active_marquee = True
         t2 = time.monotonic()
         self._apply_hud_and_banner_fx(scene_id)

@@ -136,6 +136,16 @@ def get_rust_scenes_lib():
                 ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
             ]
             lib.apply_bayer_pill_dissolve_1bit.restype = None
+
+        if hasattr(lib, "reconstruct_pwm_luma_l8"):
+            lib.reconstruct_pwm_luma_l8.argtypes = [
+                ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ]
+            lib.reconstruct_pwm_luma_l8.restype = None
+            lib.scroll_v_transition_1bit.argtypes = [
+                ctypes.c_int32, ctypes.c_int32, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+            ]
+            lib.scroll_v_transition_1bit.restype = None
         _RUST_SCENES_LIB = lib
     except Exception:
         _RUST_SCENES_LIB = None

@@ -2336,3 +2336,64 @@ pub unsafe extern "C" fn apply_bayer_pill_dissolve_1bit(
         }
     }
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn reconstruct_pwm_luma_l8(
+    p0_1bit_1024: *const u8,
+    p1_1bit_1024: *const u8,
+    p2_1bit_1024: *const u8,
+    out_l8_8192: *mut u8,
+) {
+    if p0_1bit_1024.is_null() || p1_1bit_1024.is_null() || p2_1bit_1024.is_null() || out_l8_8192.is_null() {
+        return;
+    }
+    let p0 = std::slice::from_raw_parts(p0_1bit_1024, 1024);
+    let p1 = std::slice::from_raw_parts(p1_1bit_1024, 1024);
+    let p2 = std::slice::from_raw_parts(p2_1bit_1024, 1024);
+    let out = std::slice::from_raw_parts_mut(out_l8_8192, 8192);
+    for bi in 0..1024usize {
+        let b0 = p0[bi];
+        let b1 = p1[bi];
+        let b2 = p2[bi];
+        let base = bi * 8;
+        for bit in 0..8usize {
+            let mask = 0x80u8 >> bit;
+            let sum = ((b0 & mask) != 0) as u8 + ((b1 & mask) != 0) as u8 + ((b2 & mask) != 0) as u8;
+            out[base + bit] = sum * 85;
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn scroll_v_transition_1bit(
+    dir_sign: i32,
+    shift_rows: i32,
+    new_1bit_1024: *const u8,
+    prev_1bit_1024: *const u8,
+    out_1bit_1024: *mut u8,
+) {
+    if new_1bit_1024.is_null() || prev_1bit_1024.is_null() || out_1bit_1024.is_null() {
+        return;
+    }
+    let new_b = std::slice::from_raw_parts(new_1bit_1024, 1024);
+    let prev_b = std::slice::from_raw_parts(prev_1bit_1024, 1024);
+    let out = std::slice::from_raw_parts_mut(out_1bit_1024, 1024);
+    let s = shift_rows.clamp(0, 64) as usize;
+    let s_bytes = s * 16;
+    let rem_bytes = 1024 - s_bytes;
+    if dir_sign >= 0 {
+        if s_bytes > 0 {
+            out[..s_bytes].copy_from_slice(&new_b[rem_bytes..1024]);
+        }
+        if rem_bytes > 0 {
+            out[s_bytes..1024].copy_from_slice(&prev_b[..rem_bytes]);
+        }
+    } else {
+        if rem_bytes > 0 {
+            out[..rem_bytes].copy_from_slice(&prev_b[s_bytes..1024]);
+        }
+        if s_bytes > 0 {
+            out[rem_bytes..1024].copy_from_slice(&new_b[..s_bytes]);
+        }
+    }
+}

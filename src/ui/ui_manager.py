@@ -1652,11 +1652,32 @@ class UIManager:
                     elif planes and len(planes) >= 2 and planes[0] is not None and planes[1] is not None:
                         # Comment (invariant): self.display.image only holds PWM phase-0 (where all gray >= t0 is white); reconstruct true 4-shade L luma from (ph0, ph1, lo) so Recent thumbnails preserve gray instead of turning white.
                         from PIL import Image
-                        p0 = self.display.image.convert("L").tobytes()
-                        p1 = planes[0].convert("L").tobytes()
-                        p2 = planes[1].convert("L").tobytes()
-                        luma = bytes((a // 3) + (b // 3) + (c // 3) for a, b, c in zip(p0, p1, p2))
-                        self.app_snapshots[leaving_id] = Image.frombytes("L", self.display.image.size, luma)
+                        from src.scenes.savers import get_rust_scenes_lib
+                        rlib = get_rust_scenes_lib()
+                        if (
+                            rlib is not None
+                            and hasattr(rlib, "reconstruct_pwm_luma_l8")
+                            and getattr(self.display.image, "size", None) == (128, 64)
+                            and getattr(self.display.image, "mode", None) == "1"
+                        ):
+                            import ctypes
+                            lbuf = getattr(self, "_rust_snap_l8", None)
+                            if lbuf is None:
+                                lbuf = ctypes.create_string_buffer(8192)
+                                self._rust_snap_l8 = lbuf
+                            rlib.reconstruct_pwm_luma_l8(
+                                self.display.image.tobytes(),
+                                planes[0].tobytes(),
+                                planes[1].tobytes(),
+                                lbuf,
+                            )
+                            self.app_snapshots[leaving_id] = Image.frombytes("L", (128, 64), lbuf.raw)
+                        else:
+                            p0 = self.display.image.convert("L").tobytes()
+                            p1 = planes[0].convert("L").tobytes()
+                            p2 = planes[1].convert("L").tobytes()
+                            luma = bytes((a // 3) + (b // 3) + (c // 3) for a, b, c in zip(p0, p1, p2))
+                            self.app_snapshots[leaving_id] = Image.frombytes("L", self.display.image.size, luma)
                     else:
                         self.app_snapshots[leaving_id] = self.display.image.copy()
                 except Exception:
