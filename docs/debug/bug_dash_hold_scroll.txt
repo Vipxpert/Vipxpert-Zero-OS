@@ -1,0 +1,22 @@
+# /vipxpert_minimal_os/docs/debug/bug_dash_hold_scroll.txt
+# Status: RESOLVED
+# Stage: Symptom & Target Invariant
+Holding A or B on DashboardApp produces visible vertical scroll jitter instead of a smooth glide. Target invariant: single-tap A/B eases cleanly by 1 row (12px), while holding A/B past the repeat threshold scrolls continuously at a steady pixel velocity without lurch-and-brake sawtooth steps or 120Hz I2C0 overrun drops, snapping cleanly to the nearest row boundary on key UP.
+
+# Stage: Functionality & Prerequisite Checklist
+[PASS] P-1915 / P-1916 / P-1917: Verified Keypad._process_scan_keys emits DOWN, HOLD (450ms), REPEAT (after 250ms, delay ramping 150ms->20ms), CLICK, and UP, and UIManager forwards all actions to current_app.handle_key.
+[PASS] P-1918: Isolated root cause via real pipeline trace (HOLD_650MS_DPX_TRACE: [3.96, 2.2, 0.84, 0.31, ..., 0.05, 0.8, 0.75, 1.57, ..., 0.34, 1.06, ..., 2.39, ..., 4.02]): stepped +12px REPEAT impulses fed into exponential ease-out (-16*dt) create periodic acceleration/deceleration sawtooth surges, compounded by 120Hz (8.33ms) compositor wakes outrunning ~11-12ms 6-page (768B) 800kHz I2C0 vertical-scroll transfers.
+[FAIL] CDRP-1920: Constant-velocity 72px/s (6 rows/s) linear scroll + 60Hz cap felt laggy and slow on live OLED compared to ListMenuApp's responsive hold-scroll.
+[PASS] DP-1922: Measured real TrueType font DashboardApp draw (0.87ms avg) + Rust page compile (0.85ms avg) = 1.72ms total CPU time.
+[FAIL] CDR-1923: @RUN_BLOCK assertion exited 1 before systemctl restart, leaving live service on CDRP-1920.
+[FAIL] CDR-1925: Live Dashboard hold-scroll was fast and high FPS, but inconsistent due to 43% SHM frame overwrites (120Hz producer vs ~12.5ms 6-page I2C0 flush), 115ms DOWN->REPEAT stall, and variable vel*dt rounding.
+[PASS] DP-1926: Confirmed 120HZ_UNLATCHED dropped 12/28 SHM frames (phys_px_steps=[4,2,2,...,3,1,2]), whereas bus-matched pacing dropped 0/28 SHM frames.
+[PASS] CDRP-1927: Pipelined 1-bit vertical scroll in OSKernel._main_loop directly to Core-1 SHM latch (shm[20:24]) and implemented seamless 130ms DOWN->hold handoff with deterministic 3px/frame steps in DashboardApp; user verified smooth live OLED behavior (DRY extraction into src/ui/components.py handed over to sh1106_ui_polish).
+
+# Stage: Eliminated Approaches & Touched Scopes
+[CR-1913] | /src/apps/dashboard.py (DashboardApp.handle_key, _build_layout, _draw_state) | Hypothesis: Bypassing static frame cache while _anim_scroll_px eases and clamping scroll_offset on REPEAT eliminates hold-scroll jitter. | Observed Result: Eliminated mid-glide cache freeze for single taps, but user confirmed hold-to-scroll still jittered.
+[CDRP-1920] | /src/apps/dashboard.py, /src/core/os_kernel.py | Hypothesis: Replacing stepped REPEAT impulses with 72px/s constant-velocity linear scroll and capping vertical scroll at 60Hz eliminates jitter. | Observed Result: User reported hold-to-scroll felt laggy and slow; 60Hz cap + 72px/s crawl made scrolling feel sluggish.
+[CDR-1923] | /src/apps/dashboard.py (DashboardApp.handle_key, _build_layout) | Hypothesis: 200->360 px/s velocity ramp on REPEAT with 60Hz OSKernel cap. | Observed Result: Test script exited 1 before service restart; paused further tuning to inspect Display._hardware_render_loop and ListMenuApp._draw_state directly.
+
+# Stage: Isolation & Telemetry Plan
+Probe Display._hardware_render_loop (/src/hardware/display.py) and ListMenuApp._draw_state (/src/ui/components.py L450-525) to compare ListMenuApp's exact scroll/render cadence against DashboardApp.

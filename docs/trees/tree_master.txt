@@ -46,4 +46,5 @@
         ├── bug_wave_treble_snappiness.txt (Status: ACTIVE — Isolating 1Hz quadratic/quantization spike, side-edge taper shrinkage, and 20kHz response in repro_wave_invariants.py before production edit)
         ├── bug_ahub0_sink_drop.txt (Status: ACTIVE — Mid-session ahub0 PipeWire sink drop on idle-suspend hw:0 EBUSY; mitigated via WirePlumber no-suspend rule and OSKernel._audio_sink_watchdog)
         ├── bug_cart_vert_rot.txt (Status: RESOLVED — J2ME vertical rotation blackout, root-vs-PipeWire javax.sound loss, orphaned JVM leaks, and runtime painted-bbox adaptive horizontal/vertical framing fixed across cart_catalog.rs, cart_libretro.rs, and cartridge_app.py)
-        └── bug_voice_stt_quality.txt (Status: ACTIVE — Isolating quiet-room mic reactor bar flicker and FL/FR/mono Vosk sentence recognition on vip_mic_bus.monitor)
+        ├── bug_voice_stt_quality.txt (Status: ACTIVE — Isolating quiet-room mic reactor bar flicker and FL/FR/mono Vosk sentence recognition on vip_mic_bus.monitor)
+        └── bug_dash_hold_scroll.txt (Status: RESOLVED — 1-bit marquee 51.73Hz PLL lock, Core-1 SHM-latch pipelined vertical scroll in OSKernel._main_loop, and 130ms seamless 3px/frame hold-scroll in DashboardApp)
