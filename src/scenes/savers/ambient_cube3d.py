@@ -1,4 +1,7 @@
 # /vipxpert_minimal_os/src/scenes/savers/ambient_cube3d.py
+import ctypes
+import math
+from src.scenes.savers import get_rust_scenes_lib
 from src.ui.scene_manager import ScenePlugin
 
 
@@ -19,9 +22,6 @@ class AmbientCube3dScene(ScenePlugin):
 
     def draw(self):
         # 3D Solid & Wireframe Render (Projects wall-clock rotated 3D mesh with outward Lambertian shading onto 1-bit canvas)
-        import ctypes
-        import math
-        from src.scenes.savers import get_rust_scenes_lib
         self.display.has_active_marquee = True
         ph, _ = self.app.advance_scene_phase(self.SCENE_ID, ref_fps=30.0)
         if self.app.cube_auto:

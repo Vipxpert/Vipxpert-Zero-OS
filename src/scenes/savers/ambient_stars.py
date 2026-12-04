@@ -1,5 +1,7 @@
 # /vipxpert_minimal_os/src/scenes/savers/ambient_stars.py
+import ctypes
 import random
+from src.scenes.savers import get_rust_scenes_lib
 from src.ui.scene_manager import ScenePlugin
 
 
@@ -21,8 +23,6 @@ class AmbientStarsScene(ScenePlugin):
 
     def draw(self):
         # Star Shower Frame Render (Projects 3D star coordinates and animates wall-clock meteor streaks)
-        import ctypes
-        from src.scenes.savers import get_rust_scenes_lib
         self.app._ensure_ambient_physics()
         self.display.has_active_marquee = True
         dt = self.app.get_scene_dt(self.SCENE_ID, ref_fps=30.0)
@@ -33,16 +33,23 @@ class AmbientStarsScene(ScenePlugin):
             if out_buf is None:
                 out_buf = ctypes.create_string_buffer(1024)
                 self._rust_out_1bit = out_buf
+                self._rust_met_arr = (ctypes.c_double * (3 * 5))()
+                self._rust_n_met = ctypes.c_size_t(0)
             stars_l = self.app.stars_3d
             n_st = len(stars_l)
-            st_arr = (ctypes.c_double * max(3, n_st * 3))()
+            need_st = max(3, n_st * 3)
+            st_arr = getattr(self, "_rust_st_arr", None)
+            if st_arr is None or len(st_arr) < need_st:
+                st_arr = (ctypes.c_double * need_st)()
+                self._rust_st_arr = st_arr
             for idx, st in enumerate(stars_l):
                 st_arr[idx * 3] = st[0]
                 st_arr[idx * 3 + 1] = st[1]
                 st_arr[idx * 3 + 2] = st[2]
             met_l = self.app.meteors
-            n_met = ctypes.c_size_t(min(3, len(met_l)))
-            met_arr = (ctypes.c_double * (3 * 5))()
+            n_met = self._rust_n_met
+            n_met.value = min(3, len(met_l))
+            met_arr = self._rust_met_arr
             for idx in range(n_met.value):
                 m = met_l[idx]
                 for k in range(5):

@@ -1,5 +1,7 @@
 # /vipxpert_minimal_os/src/scenes/savers/ambient_grass.py
+import ctypes
 import math
+from src.scenes.savers import get_rust_scenes_lib
 from src.ui.scene_manager import ScenePlugin
 
 
@@ -21,8 +23,6 @@ class AmbientGrassScene(ScenePlugin):
 
     def draw(self):
         # Windy Grass Frame Render (Draws wall-clock harmonic swaying grass blades and blinking fireflies)
-        import ctypes
-        from src.scenes.savers import get_rust_scenes_lib
         self.app._ensure_ambient_physics()
         self.display.has_active_marquee = True
         ph, dt = self.app.advance_scene_phase(self.SCENE_ID, ref_fps=30.0)
@@ -35,7 +35,11 @@ class AmbientGrassScene(ScenePlugin):
                 self._rust_out_1bit = out_buf
             ff_list = self.app.fireflies
             n_ff = len(ff_list)
-            ff_arr = (ctypes.c_double * max(3, n_ff * 3))()
+            need_len = max(3, n_ff * 3)
+            ff_arr = getattr(self, "_rust_ff_arr", None)
+            if ff_arr is None or len(ff_arr) < need_len:
+                ff_arr = (ctypes.c_double * need_len)()
+                self._rust_ff_arr = ff_arr
             for idx, ff in enumerate(ff_list):
                 ff_arr[idx * 3] = ff[0]
                 ff_arr[idx * 3 + 1] = ff[1]
