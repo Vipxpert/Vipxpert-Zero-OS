@@ -404,6 +404,18 @@
     "src/scenes/music/music_viz.py": "9bc2676c6866e07d41a83d4b374355bce0364493"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/ir_test_app.py\tcart_launcher_icons": {
+   "path": "src/apps/ir_test_app.py",
+   "verdict": "RUST_DONE",
+   "note": "Delegates Mode2 square-wave logic trace rendering to Rust render_ir_logic_1bit in bin/libvip_scenes_fast.so",
+   "session": "cart_launcher_icons",
+   "script": "CVP-1859",
+   "time": 1796357536.8354409,
+   "inventory": {
+    "src/apps/ir_test_app.py": "be1ea71252425489191e6cd56cc33da801b310a5"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
