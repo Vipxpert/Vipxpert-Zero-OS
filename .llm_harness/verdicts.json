@@ -3,17 +3,17 @@
   "src/scenes/savers\tcart_launcher_icons": {
    "path": "src/scenes/savers",
    "verdict": "RUST_DONE",
-   "note": "Cube3D, 0-LSB Rain Pond, Windy Grass, Starfield, and Corner Bounce run in Rust with reusable ctypes buffers; 3D Gray Bench uses static mesh tuples",
+   "note": "Cube3D, 0-LSB Rain Pond, Windy Grass, Starfield, and Corner Bounce run in Rust with zero per-frame list/ctypes allocations",
    "session": "cart_launcher_icons",
-   "script": "P-1958",
-   "time": 1796375832.1885805,
+   "script": "GCRP-1979",
+   "time": 1796378680.7223797,
    "inventory": {
     "src/scenes/savers/__init__.py": "3edea0a458df35e884b222bab126ef5997e4984c",
     "src/scenes/savers/ambient_3d_test.py": "c8044196a35573fed0d22413feee0bfac79669ea",
     "src/scenes/savers/ambient_bounce.py": "099ce2ff15a614a5f347a6b4d6b372f00de99267",
     "src/scenes/savers/ambient_cube3d.py": "c5ee57f62f01e0a0f3415fae6949985ee0d9ac6d",
     "src/scenes/savers/ambient_grass.py": "13767c0dfa6dcafb2b6319f92a164995d47d982f",
-    "src/scenes/savers/ambient_pond.py": "3ee245e9e315e101e36cc49dcf1a23e6e31c595d",
+    "src/scenes/savers/ambient_pond.py": "a258d628a361788fd523498990c78332de6af498",
     "src/scenes/savers/ambient_stars.py": "320bdc53ef52eba292952f77a63c85a89ef1135d"
    },
    "campaign": "rust_hotpath_audit"
@@ -87,12 +87,12 @@
   "src/hardware/keypad.py\tcart_launcher_icons": {
    "path": "src/hardware/keypad.py",
    "verdict": "RUST_DONE",
-   "note": "93Hz matrix scan runs via zero-GIL Rust keypad_scan_mask in libvip_oled_fast.so",
+   "note": "93Hz matrix scan via zero-GIL Rust keypad_scan_mask with zero-alloc frozenset idle fast path",
    "session": "cart_launcher_icons",
-   "script": "VP-1853",
-   "time": 1796356053.2092376,
+   "script": "GCRP-1979",
+   "time": 1796378680.7238443,
    "inventory": {
-    "src/hardware/keypad.py": "66c7f17e17e48964332cc95ba156813bf15ccb4b"
+    "src/hardware/keypad.py": "904b205c7bfa1559f931546322cb9d1e60d6d89c"
    },
    "campaign": "rust_hotpath_audit"
   },
@@ -135,12 +135,12 @@
   "src/apps/dashboard.py\tcart_launcher_icons": {
    "path": "src/apps/dashboard.py",
    "verdict": "CLEAN_IO",
-   "note": "1Hz sysfs/procfs reads + SmoothScrollController + cached 128x64 PIL frame across unchanged telemetry/scroll ticks",
+   "note": "1Hz sysfs/procfs reads + SmoothScrollController + battery-keyed PIL frame cache skipped during active scroll",
    "session": "cart_launcher_icons",
-   "script": "P-1957",
-   "time": 1796375029.5804837,
+   "script": "GCRP-1979",
+   "time": 1796378680.7233546,
    "inventory": {
-    "src/apps/dashboard.py": "38d36ac09cd09b074aeeb2f6592533c563660c83"
+    "src/apps/dashboard.py": "af252a41a3138731da80274b98e736f975fcf028"
    },
    "campaign": "rust_hotpath_audit"
   },
