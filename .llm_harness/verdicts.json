@@ -572,6 +572,18 @@
     "src/hardware/usb_dac_mixer.py": "96dc60eef7e56e60e250968255f2aa92ef730dd1"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/fr_coupler_app.py\tcart_launcher_icons": {
+   "path": "src/apps/fr_coupler_app.py",
+   "verdict": "RUST_DONE",
+   "note": "Farina sweep/FFT deconvolution runs in Rust fr_meas_dsp and 128x64 FR curve canvas is cached across unchanged frames",
+   "session": "cart_launcher_icons",
+   "script": "CR-1986",
+   "time": 1796380119.5314636,
+   "inventory": {
+    "src/apps/fr_coupler_app.py": "051af8e63d5be11d0b082bb6368b4d720daf3cbc"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
