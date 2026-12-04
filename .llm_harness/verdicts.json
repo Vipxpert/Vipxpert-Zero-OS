@@ -416,6 +416,18 @@
     "src/apps/ir_test_app.py": "be1ea71252425489191e6cd56cc33da801b310a5"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "main.py\tcart_launcher_icons": {
+   "path": "main.py",
+   "verdict": "CLEAN_IO",
+   "note": "Thin bootloader entry point; autopsy tracer/sampler threads are disabled in production",
+   "session": "cart_launcher_icons",
+   "script": "GVR-1860",
+   "time": 1796357576.0917532,
+   "inventory": {
+    "main.py": "79efb5c3fa78d10407ebda9a25bcf6f2c1b891f4"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
