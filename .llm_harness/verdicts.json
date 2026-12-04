@@ -3,18 +3,18 @@
   "src/scenes/savers\tcart_launcher_icons": {
    "path": "src/scenes/savers",
    "verdict": "RUST_DONE",
-   "note": "Cube3D, 0-LSB Rain Pond, Windy Grass, Starfield, and Corner Bounce run in Rust; 3D Gray Bench uses static mesh tuples",
+   "note": "Cube3D, 0-LSB Rain Pond, Windy Grass, Starfield, and Corner Bounce run in Rust with reusable ctypes buffers; 3D Gray Bench uses static mesh tuples",
    "session": "cart_launcher_icons",
-   "script": "CDR-1867",
-   "time": 1796359695.7841003,
+   "script": "P-1958",
+   "time": 1796375832.1885805,
    "inventory": {
     "src/scenes/savers/__init__.py": "3edea0a458df35e884b222bab126ef5997e4984c",
     "src/scenes/savers/ambient_3d_test.py": "c8044196a35573fed0d22413feee0bfac79669ea",
     "src/scenes/savers/ambient_bounce.py": "099ce2ff15a614a5f347a6b4d6b372f00de99267",
-    "src/scenes/savers/ambient_cube3d.py": "5f9d5ebd68dda9e137889f7f429bbac3a0a306c3",
-    "src/scenes/savers/ambient_grass.py": "d7ab3759e0142539db34ef0f60800d1bb3552ead",
+    "src/scenes/savers/ambient_cube3d.py": "c5ee57f62f01e0a0f3415fae6949985ee0d9ac6d",
+    "src/scenes/savers/ambient_grass.py": "13767c0dfa6dcafb2b6319f92a164995d47d982f",
     "src/scenes/savers/ambient_pond.py": "3ee245e9e315e101e36cc49dcf1a23e6e31c595d",
-    "src/scenes/savers/ambient_stars.py": "6c4f5fff446f3c5ddf1e109881ef73161cdb9c50"
+    "src/scenes/savers/ambient_stars.py": "320bdc53ef52eba292952f77a63c85a89ef1135d"
    },
    "campaign": "rust_hotpath_audit"
   },
@@ -534,6 +534,18 @@
    "time": 1796375029.5810966,
    "inventory": {
     "src/core/bluez_avrcp_patch.py": "5fd97b1f29e12a2bc524cb6d76cf9e714f85e7e6"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/scenes/clocks/clock_analog.py\tcart_launcher_icons": {
+   "path": "src/scenes/clocks/clock_analog.py",
+   "verdict": "RUST_DONE",
+   "note": "Analog clock dial/hands run in Rust render_analog_clock_1bit with reusable ctypes buffer and 1s strftime cache",
+   "session": "cart_launcher_icons",
+   "script": "P-1958",
+   "time": 1796375832.1894948,
+   "inventory": {
+    "src/scenes/clocks/clock_analog.py": "38e4a2c86a5791b1abfae61372a2873415cc1a2b"
    },
    "campaign": "rust_hotpath_audit"
   }
