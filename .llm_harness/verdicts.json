@@ -179,6 +179,30 @@
     "src/core/database.py": "2f5bff1d8c4ec8f08a1c0501c99b73627ae21451"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "src/hardware/walkplay_hid.py\tcart_launcher_icons": {
+   "path": "src/hardware/walkplay_hid.py",
+   "verdict": "CLEAN_IO",
+   "note": "Event-driven /dev/hidraw ioctl/read/write + 8-band Q2.30 biquad math executed only on user menu actions",
+   "session": "cart_launcher_icons",
+   "script": "VP-1855",
+   "time": 1796356115.4395628,
+   "inventory": {
+    "src/hardware/walkplay_hid.py": "b9fe8a38c3cfc4f48aabc1a6f30c49e4bf3a7239"
+   },
+   "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/audio_settings_app.py\tcart_launcher_icons": {
+   "path": "src/apps/audio_settings_app.py",
+   "verdict": "CLEAN_IO",
+   "note": "Event-driven ListMenuApp sub-menu router with zero background polling loops",
+   "session": "cart_launcher_icons",
+   "script": "VP-1855",
+   "time": 1796356115.4401352,
+   "inventory": {
+    "src/apps/audio_settings_app.py": "b15cd81ea6601c9fdea77ac28b2c16f3398c38fe"
+   },
+   "campaign": "rust_hotpath_audit"
   }
  },
  "campaigns": {
