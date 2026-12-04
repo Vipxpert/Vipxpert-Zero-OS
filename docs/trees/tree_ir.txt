@@ -7,10 +7,10 @@
                     ├── _probe_hardware() (Dynamically scans /dev/lirc* features via subprocess to assign correct tx/rx nodes)
                     ├── is_ready() (Verifies if IR rx/tx nodes are successfully identified)
                     ├── send_raw() (Translates math symbols to lirc syntax and executes via RAM-backed temp files to bypass stdin limitations)
-                    ├── _clean_burst() / _tokens_match() / _normalize_repeating_burst() (Trims <280us ambient EMI glitches and trailing gaps, matches pulses with a max(200us, 25%) jitter floor, and canonicalizes short-gap repeating remotes into deterministic 3-repeat bursts)
+                    ├── _tokens_to_i32() / _clean_burst() / _tokens_match() / _normalize_repeating_burst() [-> bin/libvip_scenes_fast.so ir_clean_and_normalize, ir_tokens_fuzzy_match] (Trims <280us ambient EMI glitches and trailing gaps, matches pulses with a max(200us, 25%) jitter floor, and canonicalizes short-gap repeating remotes into deterministic 3-repeat bursts in Rust with Python fallback)
                     ├── _fuzzy_match_signals() (Compares cleaned IR pulse counts, signs, and durations within max(200us, 25%) tolerance to safely verify identical IR patterns)
                     ├── receive_raw() (Records raw incoming IR pulses with >=12 pulses >=300us + >=750us mark EMI rejection, repeating-burst normalization, injected asyncio.Event cancellation, and stderr exception bubbling)
-                    ├── parse_pulses() / decode_protocol() (Parses raw microsecond pulse/space timings and automatically decodes NEC, NEC Repeat, Samsung, Sony SIRC 12/15/20-bit, Philips RC5, and RC6 hex addresses/commands)
+                    ├── parse_pulses() / decode_protocol() [-> bin/libvip_scenes_fast.so ir_parse_pulses, ir_decode_protocol] (Parses raw microsecond pulse/space timings and decodes NEC, NEC Repeat, Samsung, Sony SIRC 12/15/20-bit, Philips RC5, and RC6 hex addresses/commands in Rust with Python fallback)
                     └── stream_raw_continuous() (Continuously yields raw IR pulse/space timings or 150ms silence boundaries for the real-time Mode2 IR logic analyzer)
         └── /apps
             ├── ir_app.py (Stateful controller app acting as a dynamic router for the IR subsystem)
