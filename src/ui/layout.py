@@ -106,8 +106,8 @@ class LayoutEngine:
                 _draw_row_2col(current_y, tl, tm, tr)
                 current_y += self.font_h
 
-        # Comment (decision): Draw gliding selection arrow at viewport-relative fractional row Y so cursor motion slides smoothly instead of teleporting between rows.
-        if self.cursor_row is not None:
+        # Comment (decision): Draw gliding selection arrow at viewport-relative fractional row Y (hidden while a modal overlay is open so it never pokes beside the modal border).
+        if self.cursor_row is not None and not self.modal:
             arrow_y = start_y + int(round(float(self.cursor_row) * self.font_h))
             arrow_y = max(start_y, min(max(start_y, end_y - self.font_h), arrow_y))
             self.display.draw_text(0, arrow_y, ">")
@@ -122,8 +122,7 @@ class LayoutEngine:
         # 3. Footer (Bottom Anchor)
         if self.footer_text:
             self.display.draw.line((0, footer_y - 2, self.screen_w, footer_y - 2), fill=255)
-            text_px_width = len(self.footer_text) * 6
-            if text_px_width > self.screen_w:
+            if _px_w(self.footer_text) > self.screen_w:
                 from src.ui.components import scroll_text
                 display_text = scroll_text(self.footer_text, 14)
                 self.display.draw_text(0, footer_y, display_text)
@@ -134,7 +133,7 @@ class LayoutEngine:
                         left_text = parts[0]
                         right_text = parts[-1]
                         self.display.draw_text(0, footer_y, left_text)
-                        right_x = self.screen_w - (len(right_text) * 6)
+                        right_x = max(0, self.screen_w - _px_w(right_text))
                         self.display.draw_text(right_x, footer_y, right_text)
                     else:
                         self.display.draw_text(0, footer_y, self.footer_text)

@@ -635,6 +635,7 @@ class TextInputModal(BaseApp):
         self.last_time = 0.0
         self.cycle_idx = 0
         self.blink_task: Optional[asyncio.Task] = None
+        self.is_dismissed = False
         
         # Numbers stripped to force pure multi-tap. [123] mode handles numbers natively.
         self.KEY_MAP = {
@@ -689,9 +690,11 @@ class TextInputModal(BaseApp):
             parent_app.layout.render()
 
     async def handle_key(self, action: str, key: str):
-        if action != 'CLICK':
+        if action == 'REPEAT' and key in ('A', 'B', 'D'):
+            pass
+        elif action != 'CLICK':
             return
-            
+
         current_time = time.time()
         
         if key == 'C':  # Confirm
@@ -818,8 +821,12 @@ class TextInputModal(BaseApp):
             display_str += cursor_char
         display_str += "".join(visible_text[local_cursor:])
         
+        t9_hint = ""
+        if is_cycling and self.input_mode in (0, 1) and self.active_key in self.KEY_MAP:
+            grp = "".join(self.KEY_MAP[self.active_key])
+            t9_hint = f" {self.active_key}:{grp.upper() if self.input_mode == 1 else grp}"
         active_layout.modal = {
-            'title': f"{self.title} {mode_str}",
+            'title': f"{self.title}{t9_hint or (' ' + mode_str)}",
             'body': [display_str], # Locked to a single scrolling line!
             'footer': "[C] OK   [D] Del"
         }
