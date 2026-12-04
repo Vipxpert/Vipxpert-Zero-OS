@@ -65,10 +65,10 @@
    "verdict": "RUST_DONE",
    "note": "Uses Rust dock_downsample/begin/blit L8 compositor + cached 1-bit vector icon stamps",
    "session": "cart_launcher_icons",
-   "script": "VP-1853",
-   "time": 1796356053.208599,
+   "script": "P-1971",
+   "time": 1796377974.6631556,
    "inventory": {
-    "src/ui/dock_carousel.py": "05daab63cab020f8f49683a9fc1c85ac47dca8b3"
+    "src/ui/dock_carousel.py": "5dccc47c732c79eb2ce3e822077086d5558cb3ce"
    },
    "campaign": "rust_hotpath_audit"
   },
@@ -243,12 +243,12 @@
   "src/ui/components.py\tcart_launcher_icons": {
    "path": "src/ui/components.py",
    "verdict": "CLEAN_IO",
-   "note": "Formats only visible viewport rows (4-5 items) during smooth scrolling",
+   "note": "Formats only visible viewport rows (4-5 items) via shared SmoothScrollController",
    "session": "cart_launcher_icons",
-   "script": "VP-1856",
-   "time": 1796356772.043125,
+   "script": "P-1971",
+   "time": 1796377974.6624415,
    "inventory": {
-    "src/ui/components.py": "a73527a77e0077edfa40a9c70df3643e7bfa7715"
+    "src/ui/components.py": "0c4a8d6a5be79aef597ed09a10e0964ac9823b65"
    },
    "campaign": "rust_hotpath_audit"
   },
@@ -303,12 +303,12 @@
   "src/ui/layout.py\tcart_launcher_icons": {
    "path": "src/ui/layout.py",
    "verdict": "CLEAN_IO",
-   "note": "Uses _text_w_cache and renders only visible viewport rows/modals",
+   "note": "Uses _text_w_cache and renders only visible viewport rows/modals with gliding cursor support",
    "session": "cart_launcher_icons",
-   "script": "VP-1857",
-   "time": 1796357049.8656552,
+   "script": "P-1971",
+   "time": 1796377974.6614094,
    "inventory": {
-    "src/ui/layout.py": "395b5ad736bbb2be3de0c1ee05fa32d927f564f0"
+    "src/ui/layout.py": "96179cc750f563ca1efe60bf5bf0b8e57081b7a0"
    },
    "campaign": "rust_hotpath_audit"
   },
