@@ -1517,6 +1517,10 @@ class UIManager:
         """Master Minimal Mode flag: when enabled, disables all transitions, smooth scrolling, styled App Launcher, and Modern Recent cards."""
         return self.db.get_setting("ui_minimal_mode", "0") == "1"
 
+    def is_smooth_ui(self) -> bool:
+        """Single-source DRY check: True only when Minimal Mode is off and smooth scrolling/gliding is enabled."""
+        return (not self.is_minimal_ui()) and (self.db.get_setting("ui_smooth_scroll", "1") != "0")
+
     def draw_top_right_battery(self) -> bool:
         """Single-source DRY top-right battery percentage badge ('88%' or '+88%') with clean black left mask."""
         pwr = getattr(self, "power_state", {})

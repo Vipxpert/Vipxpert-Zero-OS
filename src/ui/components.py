@@ -45,6 +45,174 @@ def render_progress_alert(display, title: str, subtitle: str, progress_pct: Opti
             display.draw.rectangle((x1 + 6, bar_y + 1, x1 + 6 + fill_w, bar_y + 4), fill=1)
     display.has_active_marquee = True
 
+
+def step_smooth_list_cursor(ui, display, item_count: int, window_size: int, font_h: int, top_index: int, cursor_index: int, cur_px: float, cur_c: float, dt: float):
+    """Single-source DRY smooth viewport scroll + gliding arrow step with edge pinning and Minimal Mode instant snap."""
+    db_obj = getattr(ui, "db", None)
+    if hasattr(ui, "is_smooth_ui"):
+        smooth_on = ui.is_smooth_ui()
+    else:
+        is_min = ui.is_minimal_ui() if hasattr(ui, "is_minimal_ui") else False
+        smooth_on = (not is_min) and ((db_obj.get_setting("ui_smooth_scroll", "1") != "0") if db_obj else True)
+    target_px = float(top_index * font_h)
+    max_px = float(max(0, item_count - window_size) * font_h)
+    cur_px = max(0.0, min(max_px, float(cur_px)))
+    target_c = float(cursor_index)
+    cur_c = max(0.0, min(float(max(0, item_count - 1)), float(cur_c)))
+    # Comment (decision): Cap initial-step dt so an idle menu never jumps 90% on frame 1; ease scroll and cursor together at -16/s for a crisp ~130ms glide.
+    ease_alpha = 1.0 - (2.718281828 ** (-16.0 * min(dt, 0.025)))
+    prev_rel = cur_c - (cur_px / float(font_h))
+    target_rel = target_c - float(top_index)
+    if not smooth_on or abs(target_px - cur_px) > font_h * (window_size + 2):
+        cur_px = target_px
+    elif abs(target_px - cur_px) > 0.35:
+        cur_px += (target_px - cur_px) * ease_alpha
+        if abs(target_px - cur_px) <= 0.35:
+            cur_px = target_px
+        else:
+            display.has_active_marquee = True
+    else:
+        cur_px = target_px
+    # Comment (invariant): Keep viewport-relative arrow pinned at the bottom/top edge when scrolling past the window boundary so the arrow never dips upward and bounces back.
+    at_edge_scroll = (
+        smooth_on and abs(target_px - cur_px) > 0.01 and (
+            (prev_rel >= float(window_size - 1) - 0.05 and target_rel >= float(window_size - 1) - 0.05 and target_c > cur_c)
+            or (prev_rel <= 0.05 and target_rel <= 0.05 and target_c < cur_c)
+        )
+    )
+    if not smooth_on or abs(target_c - cur_c) > float(window_size + 1):
+        cur_c = target_c
+    elif at_edge_scroll:
+        cur_c = (cur_px / float(font_h)) + target_rel
+    elif abs(target_c - cur_c) > 0.02:
+        cur_c += (target_c - cur_c) * ease_alpha
+        if abs(target_c - cur_c) <= 0.02:
+            cur_c = target_c
+        else:
+            display.has_active_marquee = True
+    else:
+        cur_c = target_c
+    return cur_px, cur_c, cur_c - (cur_px / float(font_h))
+
+
+class SmoothScrollController:
+    """Single-source DRY vertical scroll & gliding cursor controller uniting exponential tap-easing, edge-pinned cursor glide, 130ms hold-scroll, and Minimal Mode snap."""
+    def __init__(self, track_cursor: bool = False):
+        self.track_cursor = bool(track_cursor)
+        self.offset = 0
+        self.cursor = 0
+        self.anim_px = 0.0
+        self.anim_cursor = 0.0
+        self.key_down_dir = 0
+        self.key_down_t0 = 0.0
+        self.hold_dir = 0
+        self.hold_last_t = 0.0
+        self.last_step_t = 0.0
+
+    def reset(self, offset: int = 0, cursor: Optional[int] = None):
+        self.offset = max(0, int(offset))
+        self.cursor = self.offset if cursor is None else max(0, int(cursor))
+        self.anim_px = float(self.offset * 12)
+        self.anim_cursor = float(self.cursor)
+        self.stop_hold()
+
+    def stop_hold(self):
+        self.hold_dir = 0
+        self.key_down_dir = 0
+
+    def is_active(self, font_h: int = 12) -> bool:
+        return (self.hold_dir != 0) or (self.key_down_dir != 0) or (abs(float(self.offset * font_h) - self.anim_px) > 0.35) or (self.track_cursor and abs(float(self.cursor) - self.anim_cursor) > 0.02)
+
+    def handle_key(self, action: str, key: str, item_count: int, window_size: int, font_h: int = 12, up_key: str = 'A', down_key: str = 'B', wrap: bool = False, jump: int = 1) -> bool:
+        if key not in (up_key, down_key):
+            return False
+        now_k = time.monotonic()
+        max_sc = max(0, int(item_count) - max(1, int(window_size)))
+        new_dir = 1 if key == down_key else -1
+        if action in ('DOWN', 'REPEAT'):
+            self.hold_last_t = now_k
+            if action == 'DOWN':
+                self.hold_dir = 0
+                self.key_down_dir = new_dir
+                self.key_down_t0 = now_k
+                self._step_discrete(new_dir, item_count, window_size, max_sc, wrap, jump)
+            elif jump == 1 and max_sc > 0:
+                # Comment (decision): Engage continuous deterministic 3px/frame scroll on REPEAT instead of discrete +12px target impulses so held A/B glides smoothly without lurch-and-brake sawtooth steps (bug_dash_hold_scroll).
+                self.key_down_dir = 0
+                self.hold_dir = new_dir
+            else:
+                self._step_discrete(new_dir, item_count, window_size, max_sc, wrap, jump)
+            return True
+        if action == 'UP':
+            was_holding = (self.hold_dir != 0)
+            self.stop_hold()
+            if was_holding and item_count > 0:
+                self.offset = max(0, min(max_sc, int(round(self.anim_px / float(font_h)))))
+                self.cursor = max(self.offset, min(min(item_count - 1, self.offset + window_size - 1), int(round(self.anim_cursor)))) if self.track_cursor else self.offset
+            return True
+        return False
+
+    def _step_discrete(self, direction: int, item_count: int, window_size: int, max_sc: int, wrap: bool, jump: int):
+        if item_count <= 0:
+            self.offset = self.cursor = 0
+            return
+        if not self.track_cursor:
+            self.offset = self.cursor = max(0, min(max_sc, self.offset + direction * jump))
+            return
+        self.cursor += direction * jump
+        if self.cursor < 0:
+            self.cursor = (self.cursor % item_count) if wrap else 0
+            if wrap:
+                self.offset = max_sc
+        elif self.cursor >= item_count:
+            self.cursor = (self.cursor % item_count) if wrap else (item_count - 1)
+            if wrap:
+                self.offset = 0
+        if self.cursor < self.offset:
+            self.offset = self.cursor
+        elif self.cursor >= self.offset + window_size:
+            self.offset = self.cursor - window_size + 1
+        self.offset = max(0, min(max_sc, self.offset))
+
+    def step(self, ui, display, item_count: int, window_size: int, font_h: int = 12, now_t: Optional[float] = None):
+        now_t = time.monotonic() if now_t is None else float(now_t)
+        dt = max(0.004, min(0.08, now_t - (self.last_step_t or (now_t - 0.016))))
+        self.last_step_t = now_t
+        max_sc = max(0, int(item_count) - max(1, int(window_size)))
+        max_px = float(max_sc * font_h)
+        self.offset = max(0, min(max_sc, int(self.offset)))
+        self.cursor = max(0, min(item_count - 1, int(self.cursor))) if (self.track_cursor and item_count > 0) else self.offset
+        if self.key_down_dir != 0 and (now_t - self.key_down_t0) >= 0.13:
+            self.hold_dir = self.key_down_dir
+            self.key_down_dir = 0
+            self.hold_last_t = now_t
+        if self.hold_dir != 0 and (now_t - self.hold_last_t) > 0.18:
+            self.hold_dir = 0
+            self.offset = max(0, min(max_sc, int(round(max(0.0, min(max_px, self.anim_px)) / float(font_h)))))
+            self.cursor = max(self.offset, min(max(0, item_count - 1), self.cursor)) if self.track_cursor else self.offset
+        smooth_on = ui.is_smooth_ui() if hasattr(ui, "is_smooth_ui") else (not (ui.is_minimal_ui() if hasattr(ui, "is_minimal_ui") else False))
+        if self.hold_dir != 0 and smooth_on and max_sc > 0:
+            # Comment (invariant): Advance by a deterministic 3px integer step per latched physical frame (~240 px/s = 20 rows/s on the 80Hz SHM-latched bus) instead of round(vel*dt) so every physical frame shifts by an exact constant 3px with zero quantization jitter.
+            cur_px = max(0.0, min(max_px, float(int(round(self.anim_px)) + self.hold_dir * 3)))
+            self.offset = max(0, min(max_sc, int(round(cur_px / float(font_h)))))
+            self.anim_px = cur_px
+            if self.track_cursor:
+                edge_c = min(item_count - 1, self.offset + window_size - 1) if self.hold_dir > 0 else self.offset
+                self.cursor = edge_c
+                self.anim_cursor = (cur_px / float(font_h)) + float(edge_c - self.offset)
+            else:
+                self.cursor = self.offset
+                self.anim_cursor = cur_px / float(font_h)
+            if (self.hold_dir > 0 and cur_px < max_px - 0.01) or (self.hold_dir < 0 and cur_px > 0.01):
+                display.has_active_marquee = True
+            return self.anim_px, self.anim_cursor, self.anim_cursor - (self.anim_px / float(font_h))
+        if self.hold_dir != 0:
+            self._step_discrete(self.hold_dir, item_count, window_size, max_sc, False, 1)
+            self.hold_dir = 0
+        self.anim_px, self.anim_cursor, rel_c = step_smooth_list_cursor(ui, display, item_count, window_size, font_h, self.offset, self.cursor, self.anim_px, self.anim_cursor, dt)
+        return self.anim_px, self.anim_cursor, rel_c
+
+
 class ListMenuApp(BaseApp):
     """A reusable scrolling list menu with Marquee text, Sort modes, and action callbacks."""
     def __init__(self, display, ui_manager, title: str, items: list, static_items: Optional[list] = None, sort_methods: Optional[dict] = None, default_sort_key: Optional[str] = None, parent_app_id: str = 'home', use_numbers: bool = False):
@@ -62,7 +230,9 @@ class ListMenuApp(BaseApp):
             self.current_sort_idx = self.sort_keys.index(default_sort_key)
             
         # UI State
+        self._scroll_ctrl = SmoothScrollController(track_cursor=True)
         self.cursor_index = 0
+        self._anim_cursor_idx = 0.0
         self.top_index = 0
         self._anim_scroll_px = 0.0
         self._last_scroll_t = 0.0
@@ -129,11 +299,15 @@ class ListMenuApp(BaseApp):
         else:
             self.cursor_index = 0
             self.top_index = 0
+        self._anim_cursor_idx = float(self.cursor_index)
+        if hasattr(self, '_scroll_ctrl'):
+            self._scroll_ctrl.stop_hold()
         
     async def on_start(self):
         await self.update()
 
     async def on_stop(self):
+        self._scroll_ctrl.stop_hold()
         if self.toast_task and not self.toast_task.done():
             self.toast_task.cancel()
             self.toast_task = None
@@ -207,31 +381,21 @@ class ListMenuApp(BaseApp):
             if not self.items:
                 return
 
-            if key == 'A':  # Scroll Up
-                self.last_direction = -1
+            if key in ('A', 'B'):
+                self.last_direction = -1 if key == 'A' else 1
                 jump = getattr(self, 'pending_multiplier', 1)
-                self.cursor_index -= jump
-                if self.cursor_index < 0:
-                    self.cursor_index = (self.cursor_index % len(self.items))
-                    self.top_index = max(0, len(self.items) - window_size)
+                self._scroll_ctrl.offset, self._scroll_ctrl.cursor = self.top_index, self.cursor_index
+                self._scroll_ctrl.handle_key(action, key, len(self.items), window_size, self.layout.font_h, wrap=True, jump=jump)
+                self.top_index, self.cursor_index = self._scroll_ctrl.offset, self._scroll_ctrl.cursor
                 self.pending_multiplier = 1  # One-shot reset
-                
-            elif key == 'B':  # Scroll Down
-                self.last_direction = 1
-                jump = getattr(self, 'pending_multiplier', 1)
-                self.cursor_index += jump
-                if self.cursor_index >= len(self.items):
-                    self.cursor_index = (self.cursor_index % len(self.items))
-                    self.top_index = 0
-                self.pending_multiplier = 1  # One-shot reset
+                await self.update()
+                return
 
-            # Keep cursor visible in the dynamically sized window
-            if self.cursor_index < self.top_index:
-                self.top_index = self.cursor_index
-            elif self.cursor_index >= self.top_index + window_size:
-                self.top_index = self.cursor_index - window_size + 1
-                
-            await self.update()
+        if action == 'UP' and key in ('A', 'B') and self.items:
+            self._scroll_ctrl.offset, self._scroll_ctrl.cursor = self.top_index, self.cursor_index
+            if self._scroll_ctrl.handle_key('UP', key, len(self.items), window_size, self.layout.font_h, wrap=True):
+                self.top_index, self.cursor_index = self._scroll_ctrl.offset, self._scroll_ctrl.cursor
+                await self.update()
             return
 
         if action == 'HOLD' and key == '#':
@@ -355,6 +519,7 @@ class ListMenuApp(BaseApp):
         if not self.items:
             self.layout.full_scroll_lines = None
             self.layout.scroll_px = None
+            self.layout.cursor_row = None
             self.layout.body_lines = [("", "(Empty List)", "")]
             self.layout.scrollbar = None
             self.layout.render()
@@ -364,27 +529,19 @@ class ListMenuApp(BaseApp):
         font_h = self.layout.font_h
         target_px = float(self.top_index * font_h)
         now_t = time.monotonic()
-        dt = max(0.004, min(0.08, now_t - getattr(self, "_last_scroll_t", now_t - 0.016)))
+        ctrl = getattr(self, "_scroll_ctrl", None)
+        if ctrl is None:
+            ctrl = SmoothScrollController(track_cursor=True)
+            self._scroll_ctrl = ctrl
+        ctrl.offset, ctrl.cursor = self.top_index, self.cursor_index
+        ctrl.anim_px = float(getattr(self, "_anim_scroll_px", target_px))
+        ctrl.anim_cursor = float(getattr(self, "_anim_cursor_idx", float(self.cursor_index)))
+        if getattr(self, "_last_scroll_t", 0.0):
+            ctrl.last_step_t = self._last_scroll_t
+        cur_px, cur_c, rel_c = ctrl.step(self.ui, self.display, len(self.items), window_size, font_h, now_t=now_t)
         self._last_scroll_t = now_t
-        db_obj = getattr(self.ui, "db", None)
-        is_min = self.ui.is_minimal_ui() if hasattr(self.ui, "is_minimal_ui") else False
-        smooth_on = (not is_min) and ((db_obj.get_setting("ui_smooth_scroll", "1") != "0") if db_obj else True)
-
-        cur_px = float(getattr(self, "_anim_scroll_px", target_px))
-        max_px = float(max(0, len(self.items) - window_size) * font_h)
-        cur_px = max(0.0, min(max_px, cur_px))
-        if not smooth_on or abs(target_px - cur_px) > font_h * (window_size + 2):
-            cur_px = target_px
-        elif abs(target_px - cur_px) > 0.35:
-            alpha = 1.0 - (2.718281828 ** (-24.0 * dt))
-            cur_px += (target_px - cur_px) * alpha
-            if abs(target_px - cur_px) <= 0.35:
-                cur_px = target_px
-            else:
-                self.display.has_active_marquee = True
-        else:
-            cur_px = target_px
-        self._anim_scroll_px = cur_px
+        self.top_index, self.cursor_index = ctrl.offset, ctrl.cursor
+        self._anim_scroll_px, self._anim_cursor_idx, self.layout.cursor_row = cur_px, cur_c, rel_c
 
         first_vis = max(0, int(cur_px // font_h))
         last_vis = min(len(self.items), first_vis + window_size + 2)
@@ -408,7 +565,7 @@ class ListMenuApp(BaseApp):
                     end_indicator = '>'
                     suffix = s_strip[:-2].rstrip()
 
-            cursor_str = "> " if global_idx == self.cursor_index else "  "
+            cursor_str = "  "
             if self.use_numbers and global_idx < getattr(self, '_dynamic_count', len(self.items)):
                 num_str = f"{global_idx + 1}. "
             else:
@@ -795,17 +952,30 @@ class MultiSelectModal(BaseApp):
             await res
 
     async def handle_key(self, action: str, key: str):
-        if action != 'CLICK' or self.is_dismissed:
+        if self.is_dismissed:
             return
         rows = self._build_rows()
         if not rows:
             return
 
-        if key == 'A':
-            self.cursor_index = (self.cursor_index - 1) % len(rows)
-        elif key == 'B':
-            self.cursor_index = (self.cursor_index + 1) % len(rows)
-        elif key == '#' and self.sub_mode == 'NORMAL':
+        if action in ('DOWN', 'REPEAT') and key in ('A', 'B'):
+            if not hasattr(self, '_anim_cursor_idx'):
+                self._anim_cursor_idx = float(self.cursor_index)
+            if key == 'A':
+                self.cursor_index = (self.cursor_index - 1) % len(rows)
+            else:
+                self.cursor_index = (self.cursor_index + 1) % len(rows)
+            if self.cursor_index < self.top_index:
+                self.top_index = self.cursor_index
+            elif self.cursor_index >= self.top_index + self.window_size:
+                self.top_index = self.cursor_index - self.window_size + 1
+            self._draw_state()
+            return
+
+        if action != 'CLICK':
+            return
+
+        if key == '#' and self.sub_mode == 'NORMAL':
             await self._finish()
             return
         elif key == 'D':
@@ -813,6 +983,7 @@ class MultiSelectModal(BaseApp):
                 self.sub_mode = 'NORMAL'
                 self.cursor_index = 0
                 self.top_index = 0
+                self._anim_cursor_idx = 0.0
                 self._draw_state()
                 return
             self.is_dismissed = True
@@ -891,25 +1062,20 @@ class MultiSelectModal(BaseApp):
         now_t = time.monotonic()
         dt = max(0.004, min(0.08, now_t - getattr(self, "_last_scroll_t", now_t - 0.016)))
         self._last_scroll_t = now_t
-        db_obj = getattr(self.ui, "db", None)
-        is_min = self.ui.is_minimal_ui() if hasattr(self.ui, "is_minimal_ui") else False
-        smooth_on = (not is_min) and ((db_obj.get_setting("ui_smooth_scroll", "1") != "0") if db_obj else True)
-
-        cur_px = float(getattr(self, "_anim_scroll_px", target_px))
-        max_px = float(max(0, len(rows) - window_size) * font_h)
-        cur_px = max(0.0, min(max_px, cur_px))
-        if not smooth_on or abs(target_px - cur_px) > font_h * (window_size + 2):
-            cur_px = target_px
-        elif abs(target_px - cur_px) > 0.35:
-            alpha = 1.0 - (2.718281828 ** (-24.0 * dt))
-            cur_px += (target_px - cur_px) * alpha
-            if abs(target_px - cur_px) <= 0.35:
-                cur_px = target_px
-            else:
-                self.display.has_active_marquee = True
-        else:
-            cur_px = target_px
+        cur_px, cur_c, rel_c = step_smooth_list_cursor(
+            self.ui,
+            self.display,
+            len(rows),
+            window_size,
+            font_h,
+            self.top_index,
+            self.cursor_index,
+            getattr(self, "_anim_scroll_px", target_px),
+            getattr(self, "_anim_cursor_idx", float(self.cursor_index)),
+            dt,
+        )
         self._anim_scroll_px = cur_px
+        self._anim_cursor_idx = cur_c
 
         font = getattr(self.display, "font_small", None)
         px_fn = (lambda s: int(round(font.getlength(s)))) if (font is not None and hasattr(font, "getlength")) else (lambda s: len(s) * 6)
@@ -918,7 +1084,7 @@ class MultiSelectModal(BaseApp):
 
         def _fmt_modal_row(g_i: int) -> str:
             kind, val, label = rows[g_i]
-            cursor_str = ">" if g_i == self.cursor_index else " "
+            cursor_str = " "
             if kind in ('opt', 'crud_opt') and " " in label:
                 tag, text_part = label.split(" ", 1)
                 prefix = f"{cursor_str}{tag} "
@@ -947,6 +1113,7 @@ class MultiSelectModal(BaseApp):
                 'title': self.title,
                 'scroll_lines': full_rows,
                 'scroll_px': cur_px,
+                'cursor_row': rel_c,
                 'no_wrap': True,
                 'scrollbar': (len(rows), window_size, cur_px / float(font_h)),
                 'footer': footer
@@ -956,6 +1123,7 @@ class MultiSelectModal(BaseApp):
             active_layout.modal = {
                 'title': self.title,
                 'body': vis_rows,
+                'cursor_row': rel_c,
                 'no_wrap': True,
                 'scrollbar': (len(rows), window_size, float(self.top_index)),
                 'footer': footer

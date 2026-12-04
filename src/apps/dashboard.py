@@ -12,16 +12,34 @@ class DashboardApp(BaseApp):
     LIVE_REFRESH_INTERVAL = 5.0
 
     def __init__(self, display, ui_manager):
+        from src.ui.components import SmoothScrollController
         super().__init__(display)
         self.ui = ui_manager
+        self._scroll_ctrl = SmoothScrollController(track_cursor=False)
         self.cpu_temp = "0.0°C"
         self.ram_usage = "N/A"
         self.ip4_address = "Loading..."
         self.ip6_address = None
         self.zt_ip_address = None
 
+    @property
+    def scroll_offset(self) -> int:
+        return self._scroll_ctrl.offset
+
+    @scroll_offset.setter
+    def scroll_offset(self, val: int):
+        self._scroll_ctrl.offset = max(0, int(val))
+
+    @property
+    def _anim_scroll_px(self) -> float:
+        return self._scroll_ctrl.anim_px
+
+    @_anim_scroll_px.setter
+    def _anim_scroll_px(self, val: float):
+        self._scroll_ctrl.anim_px = float(val)
+
     async def on_start(self):
-        self.scroll_offset = 0
+        self._scroll_ctrl.reset(0)
         if hasattr(self, 'layout_engine'):
             self.layout_engine.selected_index = 0
         self._refresh_network()
@@ -35,8 +53,7 @@ class DashboardApp(BaseApp):
             self.ui.request_render()
 
     async def on_stop(self):
-        self._hold_scroll_dir = 0
-        self._key_down_dir = 0
+        self._scroll_ctrl.stop_hold()
 
     async def handle_key(self, action: str, key: str):
         # Filter for universal continuous actions only
@@ -48,28 +65,11 @@ class DashboardApp(BaseApp):
                 await self.ui.adjust_pi_volume(-1)
                 return
             elif key in ('A', 'B'):
-                import time as _tm
                 cached_fb = getattr(self, '_cached_full_body', None)
                 cap = self.layout.get_body_capacity() if hasattr(self, 'layout') else 4
-                max_sc = max(0, len(cached_fb) - cap) if cached_fb is not None else 99
-                self._hold_scroll_key = key
-                self._hold_scroll_last_t = _tm.monotonic()
-                now_k = _tm.monotonic()
-                new_dir = 1 if key == 'B' else -1
-                self._hold_scroll_key = key
-                self._hold_scroll_last_t = now_k
-                if action == 'DOWN':
-                    self._hold_scroll_dir = 0
-                    self._key_down_dir = new_dir
-                    self._key_down_t0 = now_k
-                    if key == 'B':
-                        self.scroll_offset = min(max_sc, getattr(self, 'scroll_offset', 0) + 1)
-                    else:
-                        self.scroll_offset = max(0, getattr(self, 'scroll_offset', 0) - 1)
-                else:
-                    # Comment (decision): Engage continuous deterministic 3px/frame scroll on REPEAT instead of discrete +12px target impulses so held A/B glides smoothly without lurch-and-brake sawtooth steps (bug_dash_hold_scroll).
-                    self._key_down_dir = 0
-                    self._hold_scroll_dir = new_dir
+                total_rows = len(cached_fb) if cached_fb is not None else (cap + 99)
+                self._scroll_ctrl.handle_key(action, key, total_rows, cap, getattr(self.layout, 'font_h', 12))
+                if self._scroll_ctrl.hold_dir != 0:
                     self.display.has_active_marquee = True
                 self.ui.request_render()
                 return
@@ -81,16 +81,10 @@ class DashboardApp(BaseApp):
                 return
 
         if action == 'UP' and key in ('A', 'B'):
-            was_holding = (getattr(self, '_hold_scroll_dir', 0) != 0)
-            self._hold_scroll_dir = 0
-            self._key_down_dir = 0
-            if was_holding:
-                cached_fb = getattr(self, '_cached_full_body', None)
-                cap = self.layout.get_body_capacity() if hasattr(self, 'layout') else 4
-                max_sc = max(0, len(cached_fb) - cap) if cached_fb is not None else 99
-                font_h = getattr(getattr(self, 'layout', None), 'font_h', 12)
-                cur_px = float(getattr(self, '_anim_scroll_px', getattr(self, 'scroll_offset', 0) * font_h))
-                self.scroll_offset = max(0, min(max_sc, int(round(cur_px / float(font_h)))))
+            cached_fb = getattr(self, '_cached_full_body', None)
+            cap = self.layout.get_body_capacity() if hasattr(self, 'layout') else 4
+            total_rows = len(cached_fb) if cached_fb is not None else (cap + 99)
+            if self._scroll_ctrl.handle_key('UP', key, total_rows, cap, getattr(self.layout, 'font_h', 12)):
                 self.ui.request_render()
             return
 
@@ -361,67 +355,20 @@ class DashboardApp(BaseApp):
             self.layout.footer_text = "[*] Lock   [C] Apps"
 
         font_h = self.layout.font_h
-        max_px = float(max_scroll * font_h)
-        dt = max(0.004, min(0.08, now_t - getattr(self, "_last_scroll_t", now_t - 0.016)))
+        if getattr(self, "_last_scroll_t", 0.0):
+            self._scroll_ctrl.last_step_t = self._last_scroll_t
+        cur_px, _, _ = self._scroll_ctrl.step(self.ui, self.display, len(full_body), capacity, font_h, now_t=now_t)
         self._last_scroll_t = now_t
-        kd_dir = int(getattr(self, "_key_down_dir", 0))
-        if kd_dir != 0 and (now_t - getattr(self, "_key_down_t0", now_t)) >= 0.13:
-            self._key_down_dir = 0
-            self._hold_scroll_dir = kd_dir
-            self._hold_scroll_last_t = now_t
-
-        hold_dir = int(getattr(self, "_hold_scroll_dir", 0))
-        if hold_dir != 0 and (now_t - getattr(self, "_hold_scroll_last_t", 0.0)) > 0.18:
-            hold_dir = 0
-            self._hold_scroll_dir = 0
-            cur_tmp = max(0.0, min(max_px, float(getattr(self, "_anim_scroll_px", self.scroll_offset * font_h))))
-            self.scroll_offset = max(0, min(max_scroll, int(round(cur_tmp / float(font_h)))))
-
-        if hasattr(self.ui, "is_smooth_ui"):
-            smooth_on = self.ui.is_smooth_ui()
-        else:
-            is_min = self.ui.is_minimal_ui() if hasattr(self.ui, "is_minimal_ui") else False
-            db_obj = getattr(self.ui, "db", None)
-            smooth_on = (not is_min) and ((db_obj.get_setting("ui_smooth_scroll", "1") != "0") if db_obj else True)
-
-        if hold_dir != 0 and smooth_on:
-            # Comment (invariant): Advance by a deterministic 3px integer step per latched physical frame (~240 px/s = 20 rows/s on the 80Hz SHM-latched bus) instead of round(vel*dt) so every physical frame shifts by an exact constant 3px with zero quantization jitter.
-            cur_px = float(getattr(self, "_anim_scroll_px", self.scroll_offset * font_h))
-            cur_px = max(0.0, min(max_px, float(int(round(cur_px)) + hold_dir * 3)))
-            self.scroll_offset = max(0, min(max_scroll, int(round(cur_px / float(font_h)))))
-            self._anim_scroll_px = cur_px
-            if (hold_dir > 0 and cur_px < max_px - 0.01) or (hold_dir < 0 and cur_px > 0.01):
-                self.display.has_active_marquee = True
+        target_px = float(self.scroll_offset * font_h)
+        if abs(cur_px - target_px) > 0.01:
             self.layout.full_scroll_lines = full_body
             self.layout.scroll_px = cur_px
             self.layout.scrollbar = (len(full_body), capacity, cur_px / float(font_h))
         else:
-            if hold_dir != 0:
-                self._hold_scroll_dir = 0
-                self.scroll_offset = max(0, min(max_scroll, self.scroll_offset + hold_dir))
-            target_px = float(self.scroll_offset * font_h)
-            cur_px, _, _ = _uic.step_smooth_list_cursor(
-                self.ui,
-                self.display,
-                len(full_body),
-                capacity,
-                font_h,
-                self.scroll_offset,
-                self.scroll_offset,
-                getattr(self, "_anim_scroll_px", target_px),
-                float(self.scroll_offset),
-                dt,
-            )
-            self._anim_scroll_px = cur_px
-            if abs(cur_px - target_px) > 0.01:
-                self.layout.full_scroll_lines = full_body
-                self.layout.scroll_px = cur_px
-                self.layout.scrollbar = (len(full_body), capacity, cur_px / float(font_h))
-            else:
-                self.layout.full_scroll_lines = None
-                self.layout.scroll_px = None
-                self.layout.body_lines = full_body[self.scroll_offset : self.scroll_offset + capacity]
-                self.layout.scrollbar = (len(full_body), capacity, float(self.scroll_offset))
+            self.layout.full_scroll_lines = None
+            self.layout.scroll_px = None
+            self.layout.body_lines = full_body[self.scroll_offset : self.scroll_offset + capacity]
+            self.layout.scrollbar = (len(full_body), capacity, float(self.scroll_offset))
 
     def _draw_state(self):
         """Compositor hook to compile time-driven marquee slices and paint the dashboard layout to RAM."""
@@ -457,11 +404,8 @@ class DashboardApp(BaseApp):
             int(now_t // 2),
         )
 
-        # Comment (invariant): Never take the static frame-cache early return while vertical smooth-scroll (_hold_scroll_dir, _key_down_dir, or _anim_scroll_px -> scroll_offset*font_h) is active; otherwise frames with step_px==0 skip _build_layout() and freeze the scroll.
-        font_h = getattr(self.layout, "font_h", 12)
-        target_scroll_px = float(getattr(self, 'scroll_offset', 0) * font_h)
-        cur_scroll_px = float(getattr(self, '_anim_scroll_px', target_scroll_px))
-        vscroll_active = (int(getattr(self, '_hold_scroll_dir', 0)) != 0) or (int(getattr(self, '_key_down_dir', 0)) != 0) or (abs(target_scroll_px - cur_scroll_px) > 0.35)
+        # Comment (invariant): Never take the static frame-cache early return while SmoothScrollController is active (hold-scroll in flight or tap-ease settling); otherwise frames with step_px==0 skip _build_layout() and freeze the scroll.
+        vscroll_active = self._scroll_ctrl.is_active(getattr(self.layout, "font_h", 12))
 
         # Comment (optimization): Reuse cached 128x64 PIL frame across stationary ticks and 1.2s marquee read-pauses instead of re-rasterizing TTF layout rows every frame.
         cached_img = getattr(self, "_cached_frame_img", None)

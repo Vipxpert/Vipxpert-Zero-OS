@@ -368,7 +368,8 @@ class IconDockCarousel:
 
         if now_t - getattr(self, "_smooth_cfg_ts", 0.0) > 1.0:
             self._smooth_cfg_ts = now_t
-            self._smooth_cfg_on = (not self.is_minimal()) and (self.db.get_setting("ui_smooth_scroll", "1") != "0")
+            smooth_base = self.ui.is_smooth_ui() if hasattr(self.ui, "is_smooth_ui") else (self.db.get_setting("ui_smooth_scroll", "1") != "0")
+            self._smooth_cfg_on = (not self.is_minimal()) and smooth_base
         smooth_on = getattr(self, "_smooth_cfg_on", True)
         if smooth_on and abs(diff) > 0.01:
             step = diff * (1.0 - (2.718281828 ** (-22.0 * dt)))
