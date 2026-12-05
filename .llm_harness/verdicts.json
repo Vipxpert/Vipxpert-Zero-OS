@@ -255,12 +255,12 @@
   "src/apps/cartridge_app.py\tcart_launcher_icons": {
    "path": "src/apps/cartridge_app.py",
    "verdict": "RUST_DONE",
-   "note": "Runs cart_wasm4, cart_libretro, and cart_catalog in Rust with zero-copy /dev/shm frame pumping",
+   "note": "Runs cart_wasm4, cart_libretro (boundary-row luma cache), and cart_catalog in Rust with 0Hz static-frame SHM dedup",
    "session": "cart_launcher_icons",
-   "script": "VP-1857",
-   "time": 1796357049.8607757,
+   "script": "GRP-2005",
+   "time": 1796485973.0448265,
    "inventory": {
-    "src/apps/cartridge_app.py": "b4c76b2e1684fae7ad775b1cbbc798a9f96e40c6"
+    "src/apps/cartridge_app.py": "3af1c41eccc1c0bc5f690a9371f2e6e136735dba"
    },
    "campaign": "rust_hotpath_audit"
   },
