@@ -5,6 +5,7 @@ import mmap
 import os
 import struct
 import subprocess
+import time
 from typing import Dict, List, Optional
 from src.ui.base_app import BaseApp
 from src.ui.components import ListMenuApp
@@ -689,14 +690,22 @@ class CartridgeHostApp(BaseApp):
                 if rc is not None:
                     exited_cleanly = (rc == 0)
                     break
+                hud_expired = False
+                if self._hud_label and time.monotonic() >= self._hud_expire_ts:
+                    self._hud_label = ""
+                    hud_expired = True
                 seq = struct.unpack_from("<I", self._shm_mm, 8)[0]
                 if seq != self._last_seq:
                     self._last_seq = seq
                     if seq in (1, 3, 6, 12, 24, 45, 75, 120):
                         self._boost_worker_audio_threads()
                     fb = self._shm_mm[SHM_HEADER_SIZE:SHM_TOTAL_SIZE]
-                    self._last_fb = fb
-                    self.ui.request_render()
+                    # Comment (optimization): Only wake UIManager.composite_frame when the 8KB grayscale framebuffer actually changed (or a zoom HUD badge expired) so static game menus/title screens sleep at 0Hz instead of spinning MainThread at 60Hz.
+                    if fb != self._last_fb:
+                        self._last_fb = fb
+                        self.ui.request_render()
+                    elif hud_expired:
+                        self.ui.request_render()
                     # Comment (decision): 100% runtime-adaptive rotation check — once the JVM boots (seq>=95 and lit pixels present), measure the painted content bounding box (bw x bh) in the 128x64 OLED buffer; keep the swapped canvas when a genuine vertical frame is drawn (bw>=44 and bh>=44), or auto-revert to fallback + vertical FILL (zoom_pct=3) if a fixed-screen MIDlet drew a tiny unsupported-screen box.
                     if self._swap_fallback_res is not None and seq >= 95 and max(fb) > 16:
                         xs = [x for y in range(OLED_H) for x in range(OLED_W) if fb[y * OLED_W + x] > 16]
@@ -812,14 +821,13 @@ class CartridgeHostApp(BaseApp):
             if len(self._error_msg) > 20:
                 self.display.has_active_marquee = True
             return
-        import time as _t
         self.display.draw_gray_frame(0, 0, OLED_W, OLED_H, self._last_fb, scaled_source=True)
         # Comment (constraint): Use a tiny auto-fading top corner badge + 2px crop ticks in '#' mode instead of a centered toast box that covers the game frame.
         if self._zoom_mode and hasattr(self.display, "draw"):
             d = self.display.draw
             for cx, cy in ((0, 0), (OLED_W - 3, 0), (0, OLED_H - 3), (OLED_W - 3, OLED_H - 3)):
                 d.rectangle([cx, cy, cx + 2, cy + 2], fill=1)
-            if self._hud_label and _t.monotonic() < self._hud_expire_ts:
+            if self._hud_label and time.monotonic() < self._hud_expire_ts:
                 tw = min(OLED_W - 8, len(self._hud_label) * 6 + 4)
                 d.rectangle([4, 2, 4 + tw, 10], fill=0, outline=1)
                 self.display.draw_text(6, 3, self._hud_label, font=self.display.font_small, color=1)

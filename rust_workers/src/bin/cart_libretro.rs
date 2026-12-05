@@ -363,6 +363,7 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
                 }
             }
             let mut row_luma = [0u8; 1024];
+            let mut last_extracted_sy = usize::MAX;
             let mut acc_row = [0u64; OLED_W];
             for dy in 0..disp_h {
                 let fy0 = y0 + (dy as f32) * step_y;
@@ -386,7 +387,10 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
                             continue;
                         }
                         y_wsum += wy_q;
-                        extract_row_luma(ptr, pitch, fmt, sy, w, &mut row_luma);
+                        if sy != last_extracted_sy {
+                            extract_row_luma(ptr, pitch, fmt, sy, w, &mut row_luma);
+                            last_extracted_sy = sy;
+                        }
                         for dx in 0..disp_w {
                             let (ix0, ix1, w_first, w_last, x_wsum) = x_spans[dx];
                             if x_wsum == 0 {
@@ -405,9 +409,13 @@ unsafe extern "C" fn cb_video_refresh(data: *const c_void, width: u32, height: u
                         }
                     }
                     for dx in 0..disp_w {
-                        let x_wsum = x_spans[dx].4 as u64;
-                        let denom = x_wsum * y_wsum;
-                        let v = if denom > 0 { ((acc_row[dx] + (denom >> 1)) / denom).min(255) as u8 } else { 0 };
+                        let acc = acc_row[dx];
+                        let v = if acc == 0 {
+                            0
+                        } else {
+                            let denom = (x_spans[dx].4 as u64) * y_wsum;
+                            if denom > 0 { ((acc + (denom >> 1)) / denom).min(255) as u8 } else { 0 }
+                        };
                         write_px(&mut fb, dx, dy, v);
                     }
                 } else if use_area {
