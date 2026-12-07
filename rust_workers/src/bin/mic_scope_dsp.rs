@@ -6,18 +6,31 @@ use std::f64::consts::PI;
 use std::fs;
 use std::io::{Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::time::SystemTime;
 
-fn parse_ctl() -> (bool, f64, u32) {
-    if let Ok(s) = fs::read_to_string("/tmp/vip_usonic_ctl") {
-        let parts: Vec<&str> = s.trim().split('|').collect();
-        if parts.len() >= 3 {
-            let listen = parts[0] == "1";
-            let carrier = parts[1].parse::<f64>().unwrap_or(19500.0).clamp(15000.0, 23500.0);
-            let shift = parts[2].parse::<u32>().unwrap_or(2).min(6);
-            return (listen, carrier, shift);
+const CTL_PATH: &str = "/tmp/vip_usonic_ctl";
+
+fn refresh_ctl(last_mtime: &mut Option<SystemTime>, cached: &mut (bool, f64, u32)) {
+    let mtime = fs::metadata(CTL_PATH).and_then(|m| m.modified()).ok();
+    if mtime == *last_mtime {
+        return;
+    }
+    *last_mtime = mtime;
+    if mtime.is_none() {
+        *cached = (false, 19500.0, 2);
+        return;
+    }
+    if let Ok(s) = fs::read_to_string(CTL_PATH) {
+        let mut it = s.trim().split('|');
+        if let (Some(p0), Some(p1), Some(p2)) = (it.next(), it.next(), it.next()) {
+            let listen = p0 == "1";
+            let carrier = p1.parse::<f64>().unwrap_or(19500.0).clamp(15000.0, 23500.0);
+            let shift = p2.parse::<u32>().unwrap_or(2).min(6);
+            *cached = (listen, carrier, shift);
+            return;
         }
     }
-    (false, 19500.0, 2)
+    *cached = (false, 19500.0, 2);
 }
 
 fn main() {
@@ -50,9 +63,16 @@ fn main() {
     }
 
     let mut play_p: Option<Child> = None;
-    let mut phase = 0.0f64;
+    let mut osc_re = 1.0f64;
+    let mut osc_im = 0.0f64;
+    let mut last_carrier_hz = -1.0f64;
+    let mut rot_re = 1.0f64;
+    let mut rot_im = 0.0f64;
+    let mut prev_x = 0.0f64;
     let mut lp_z1 = 0.0f64;
     let mut lp_z2 = 0.0f64;
+    let mut ctl_mtime: Option<SystemTime> = None;
+    let mut ctl_state: (bool, f64, u32) = (false, 19500.0, 2);
     let mut raw = [0u8; 4096];
     let mut left = [0i16; 1024];
     let mut right = [0i16; 1024];
@@ -136,7 +156,8 @@ fn main() {
         pkt[6] = db_le[0];
         pkt[7] = db_le[1];
 
-        let (listen, carrier_hz, gain_shift) = parse_ctl();
+        refresh_ctl(&mut ctl_mtime, &mut ctl_state);
+        let (listen, carrier_hz, gain_shift) = ctl_state;
         if listen {
             let need_spawn = match play_p.as_mut() {
                 Some(c) => c.try_wait().ok().flatten().is_some(),
@@ -156,15 +177,23 @@ fn main() {
                     .spawn()
                     .ok();
             }
-            let w_step = 2.0 * PI * carrier_hz / 48000.0;
+            if (carrier_hz - last_carrier_hz).abs() > 1e-6 {
+                let w_step = 2.0 * PI * carrier_hz / 48000.0;
+                rot_re = w_step.cos();
+                rot_im = w_step.sin();
+                last_carrier_hz = carrier_hz;
+            }
             let gain = (1u32 << gain_shift) as f64;
-            let mut prev_x = 0.0f64;
+            // Comment (optimization): Rotate a unit-circle complex phasor per sample instead of 48kHz cos()+fmod, renormalizing once per 1024-sample hop, and keep prev_x continuous across hops to avoid 47Hz HPF clicks.
             for i in 0..1024 {
                 let cur_x = ((left[i] as f64) + (right[i] as f64)) * 0.5;
                 let hp = cur_x - prev_x;
                 prev_x = cur_x;
-                phase = (phase + w_step) % (2.0 * PI);
-                let mixed = hp * phase.cos() * gain;
+                let next_re = osc_re * rot_re - osc_im * rot_im;
+                let next_im = osc_re * rot_im + osc_im * rot_re;
+                osc_re = next_re;
+                osc_im = next_im;
+                let mixed = hp * osc_re * gain;
                 lp_z1 += 0.32 * (mixed - lp_z1);
                 lp_z2 += 0.32 * (lp_z1 - lp_z2);
                 let s = (lp_z2 as i32).clamp(-32000, 32000) as i16;
@@ -172,6 +201,9 @@ fn main() {
                 out_pcm[i * 2] = sb[0];
                 out_pcm[i * 2 + 1] = sb[1];
             }
+            let inv_r = 1.0 / (osc_re * osc_re + osc_im * osc_im).sqrt();
+            osc_re *= inv_r;
+            osc_im *= inv_r;
             if let Some(ref mut p) = play_p {
                 if let Some(ref mut sin) = p.stdin {
                     let _ = sin.write_all(&out_pcm);
