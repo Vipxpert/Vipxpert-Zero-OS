@@ -376,6 +376,45 @@ fn integrate_dual_band(
     )
 }
 
+// Comment (optimization): Reusable heap-allocated scratch buffers for multi-res FFT tiers (88KB total) so eval_standard_multires_stereo never zero-initializes 88KB on the stack at 51.73Hz.
+struct MultiresScratch {
+    re2: [f64; 2048],
+    im2: [f64; 2048],
+    re1a: [f64; 1024],
+    im1a: [f64; 1024],
+    re1b: [f64; 1024],
+    im1b: [f64; 1024],
+    re5a: [f64; 512],
+    im5a: [f64; 512],
+    re5b: [f64; 512],
+    im5b: [f64; 512],
+    re256a: [f64; 256],
+    im256a: [f64; 256],
+    re256b: [f64; 256],
+    im256b: [f64; 256],
+}
+
+impl MultiresScratch {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            re2: [0.0; 2048],
+            im2: [0.0; 2048],
+            re1a: [0.0; 1024],
+            im1a: [0.0; 1024],
+            re1b: [0.0; 1024],
+            im1b: [0.0; 1024],
+            re5a: [0.0; 512],
+            im5a: [0.0; 512],
+            re5b: [0.0; 512],
+            im5b: [0.0; 512],
+            re256a: [0.0; 256],
+            im256a: [0.0; 256],
+            re256b: [0.0; 256],
+            im256b: [0.0; 256],
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_standard_multires_stereo(
     ring_l: &[f64; 4096],
@@ -387,6 +426,7 @@ fn eval_standard_multires_stereo(
     hann256: &[f64; 256],
     re4: &mut [f64; 4096],
     im4: &mut [f64; 4096],
+    scratch: &mut MultiresScratch,
     specs: &[BandSpec],
     mags_l: &mut [f64; 20],
     mags_r: &mut [f64; 20],
@@ -421,30 +461,13 @@ fn eval_standard_multires_stereo(
 
     fill_hermitian_win(ring_l, ring_r, 0, hann4096, re4, im4);
 
-    let mut re2 = [0.0f64; 2048];
-    let mut im2 = [0.0f64; 2048];
-    fill_hermitian_win(ring_l, ring_r, 2048, hann2048, &mut re2, &mut im2);
-
-    let mut re1a = [0.0f64; 1024];
-    let mut im1a = [0.0f64; 1024];
-    let mut re1b = [0.0f64; 1024];
-    let mut im1b = [0.0f64; 1024];
-    fill_hermitian_win(ring_l, ring_r, 2560, hann1024, &mut re1a, &mut im1a);
-    fill_hermitian_win(ring_l, ring_r, 3072, hann1024, &mut re1b, &mut im1b);
-
-    let mut re5a = [0.0f64; 512];
-    let mut im5a = [0.0f64; 512];
-    let mut re5b = [0.0f64; 512];
-    let mut im5b = [0.0f64; 512];
-    fill_hermitian_win(ring_l, ring_r, 3072, hann512, &mut re5a, &mut im5a);
-    fill_hermitian_win(ring_l, ring_r, 3584, hann512, &mut re5b, &mut im5b);
-
-    let mut re256a = [0.0f64; 256];
-    let mut im256a = [0.0f64; 256];
-    let mut re256b = [0.0f64; 256];
-    let mut im256b = [0.0f64; 256];
-    fill_hermitian_win(ring_l, ring_r, 3584, hann256, &mut re256a, &mut im256a);
-    fill_hermitian_win(ring_l, ring_r, 3840, hann256, &mut re256b, &mut im256b);
+    fill_hermitian_win(ring_l, ring_r, 2048, hann2048, &mut scratch.re2, &mut scratch.im2);
+    fill_hermitian_win(ring_l, ring_r, 2560, hann1024, &mut scratch.re1a, &mut scratch.im1a);
+    fill_hermitian_win(ring_l, ring_r, 3072, hann1024, &mut scratch.re1b, &mut scratch.im1b);
+    fill_hermitian_win(ring_l, ring_r, 3072, hann512, &mut scratch.re5a, &mut scratch.im5a);
+    fill_hermitian_win(ring_l, ring_r, 3584, hann512, &mut scratch.re5b, &mut scratch.im5b);
+    fill_hermitian_win(ring_l, ring_r, 3584, hann256, &mut scratch.re256a, &mut scratch.im256a);
+    fill_hermitian_win(ring_l, ring_r, 3840, hann256, &mut scratch.re256b, &mut scratch.im256b);
 
     let inv4096 = 1.0 / (1024.0 * 1024.0);
     let inv2048 = 1.0 / (512.0 * 512.0);
@@ -463,8 +486,8 @@ fn eval_standard_multires_stereo(
     // Average 50%-overlapped re1a + re1b COLA Hann windows so 65Hz (k=1.39) has 0.00% inter-frame phase ripple (255/255 -> 20/20 center locks!):
     let (mut pl_f, mut pr_f, mut pm_f) = (0.0f64, 0.0f64, 0.0f64);
     for k in 1..=4 {
-        let (la, ra, ma) = unpack_hermitian_pwr(&re1a, &im1a, k, inv1024);
-        let (lb, rb, mb) = unpack_hermitian_pwr(&re1b, &im1b, k, inv1024);
+        let (la, ra, ma) = unpack_hermitian_pwr(&scratch.re1a, &scratch.im1a, k, inv1024);
+        let (lb, rb, mb) = unpack_hermitian_pwr(&scratch.re1b, &scratch.im1b, k, inv1024);
         pl_f += 0.5 * (la + lb);
         pr_f += 0.5 * (ra + rb);
         pm_f += 0.5 * (ma + mb);
@@ -478,7 +501,7 @@ fn eval_standard_multires_stereo(
     }
     let (mut pl_s2, mut pr_s2, mut pm_s2) = (0.0f64, 0.0f64, 0.0f64);
     for k in 1..=9 {
-        let (l2, r2, m2) = unpack_hermitian_pwr(&re2, &im2, k, inv2048);
+        let (l2, r2, m2) = unpack_hermitian_pwr(&scratch.re2, &scratch.im2, k, inv2048);
         pl_s2 += l2;
         pr_s2 += r2;
         pm_s2 += m2;
@@ -508,7 +531,7 @@ fn eval_standard_multires_stereo(
             1 => {
                 let (mut pl, mut pr, mut pm) = (0.0f64, 0.0f64, 0.0f64);
                 for (wi, k) in (sp.k0..=sp.k1).enumerate() {
-                    let (l2, r2, m2) = unpack_hermitian_pwr(&re2, &im2, k, inv2048);
+                    let (l2, r2, m2) = unpack_hermitian_pwr(&scratch.re2, &scratch.im2, k, inv2048);
                     let ov = sp.overlaps[wi];
                     pl += l2 * ov;
                     pr += r2 * ov;
@@ -519,19 +542,19 @@ fn eval_standard_multires_stereo(
                 mags_m[idx] = (pm / sp.raw_div).sqrt() * gate2_m;
             }
             2 => {
-                let (ml, mr, mm) = integrate_dual_band(sp, &re1a, &im1a, &re1b, &im1b, inv1024);
+                let (ml, mr, mm) = integrate_dual_band(sp, &scratch.re1a, &scratch.im1a, &scratch.re1b, &scratch.im1b, inv1024);
                 mags_l[idx] = ml;
                 mags_r[idx] = mr;
                 mags_m[idx] = mm;
             }
             3 => {
-                let (ml, mr, mm) = integrate_dual_band(sp, &re5a, &im5a, &re5b, &im5b, inv512);
+                let (ml, mr, mm) = integrate_dual_band(sp, &scratch.re5a, &scratch.im5a, &scratch.re5b, &scratch.im5b, inv512);
                 mags_l[idx] = ml;
                 mags_r[idx] = mr;
                 mags_m[idx] = mm;
             }
             _ => {
-                let (ml, mr, mm) = integrate_dual_band(sp, &re256a, &im256a, &re256b, &im256b, inv256);
+                let (ml, mr, mm) = integrate_dual_band(sp, &scratch.re256a, &scratch.im256a, &scratch.re256b, &scratch.im256b, inv256);
                 mags_l[idx] = ml;
                 mags_r[idx] = mr;
                 mags_m[idx] = mm;
@@ -1290,8 +1313,8 @@ fn main() {
     let hop_samples: usize = 928;
     let hop_bytes: usize = if ext_mode { hop_samples * 4 } else { hop_samples * 2 };
     let align_mask: usize = if ext_mode { !3usize } else { !1usize };
-    let mut ring_main = vec![0u8; if ext_mode { 4096 } else { 2048 }];
     let mut ring_aux = vec![0u8; if ext_mode { 4096 } else { 2048 }];
+    let mut multires_scratch = MultiresScratch::new_boxed();
     let mut ring_l = Box::new([0.0f64; 4096]);
     let mut ring_r = Box::new([0.0f64; 4096]);
     let mut chunk = [0u8; 4096];
@@ -1409,7 +1432,6 @@ fn main() {
                     Some(Ok(n)) => {
                         let nc = n & align_mask;
                         bytes_since_calc += nc;
-                        shift_ring_var(&mut ring_main, &chunk, nc, align_mask);
                         let ns = nc / frame_bytes;
                         if ns > 0 {
                             if ext_mode {
@@ -1471,6 +1493,7 @@ fn main() {
             &hann256,
             &mut fft_re4,
             &mut fft_im4,
+            &mut multires_scratch,
             &specs,
             &mut mags_l,
             &mut mags_r,
