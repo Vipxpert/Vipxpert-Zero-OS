@@ -87,12 +87,12 @@
   "src/hardware/keypad.py\tcart_launcher_icons": {
    "path": "src/hardware/keypad.py",
    "verdict": "RUST_DONE",
-   "note": "93Hz matrix scan via zero-GIL Rust keypad_scan_mask with zero-alloc frozenset idle fast path",
+   "note": "93Hz matrix scan via zero-GIL Rust keypad_scan_mask with hoisted scan args/locals and zero-alloc frozenset idle path",
    "session": "cart_launcher_icons",
-   "script": "GCRP-1979",
-   "time": 1796378680.7238443,
+   "script": "GP-2009",
+   "time": 1796609513.9502423,
    "inventory": {
-    "src/hardware/keypad.py": "904b205c7bfa1559f931546322cb9d1e60d6d89c"
+    "src/hardware/keypad.py": "89c3aa900ee8d21592815a6199d7d7a1307aa1aa"
    },
    "campaign": "rust_hotpath_audit"
   },
