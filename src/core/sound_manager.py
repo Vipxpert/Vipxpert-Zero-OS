@@ -63,6 +63,9 @@ class SystemSoundManager:
         self.db = db
         self.sounds_dir = sounds_dir
         self._last_play_ts = {}
+        self._resolved_cache = {}
+        self._pw_play_path = "/usr/local/bin/pw-play" if os.path.exists("/usr/local/bin/pw-play") else "pw-play"
+        self._has_local_pw_play = self._pw_play_path == "/usr/local/bin/pw-play"
         self._lock = threading.Lock()
         self.ensure_default_sounds()
 
@@ -88,11 +91,17 @@ class SystemSoundManager:
                 except Exception as e:
                     print(f"[SoundManager] Failed to synthesize {event_name}.wav: {e}", flush=True)
 
-    def resolve_sound_file(self, event_name: str):
+    def resolve_sound_file(self, event_name: str, use_cache: bool = True):
+        if use_cache and event_name in self._resolved_cache:
+            cached = self._resolved_cache[event_name]
+            if cached and os.path.isfile(cached):
+                return cached
         for ext in self.SUPPORTED_EXTS:
             cand = os.path.join(self.sounds_dir, f"{event_name}{ext}")
             if os.path.isfile(cand) and os.path.getsize(cand) > 44:
+                self._resolved_cache[event_name] = cand
                 return cand
+        self._resolved_cache[event_name] = None
         return None
 
     def play(self, event_name: str, cooldown_s: float = 0.8) -> bool:
@@ -117,11 +126,10 @@ class SystemSoundManager:
             self._last_play_ts[event_name] = now
 
         vol_lin = max(0.05, min(1.0, vol_pct / 100.0))
-        pw_play = "/usr/local/bin/pw-play" if os.path.exists("/usr/local/bin/pw-play") else "pw-play"
-        if path.lower().endswith((".mp3", ".flac", ".ogg")) and not os.path.exists("/usr/local/bin/pw-play"):
+        if path.lower().endswith((".mp3", ".flac", ".ogg")) and not self._has_local_pw_play:
             player_args = ["mpv", "--no-video", "--really-quiet", f"--volume={vol_pct}", path]
         else:
-            player_args = [pw_play, f"--volume={vol_lin:.2f}", path]
+            player_args = [self._pw_play_path, f"--volume={vol_lin:.2f}", path]
 
         # Comment (invariant): Pin system sound helper strictly to Cores 0,2 so short chime playback never preempts Core-1 OLED_Compositor or Core-3 SCHED_FIFO 88 data-loop.0.
         if os.geteuid() == 0:
