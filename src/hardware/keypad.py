@@ -96,6 +96,13 @@ class Keypad:
             if handle:
                 self._rust_kp_lib = lib
                 self._rust_kp_handle = handle
+                self._rust_kp_scan = lib.keypad_scan_mask
+                self._rust_kp_args = (
+                    int(self.row0_settle_time * 1_000_000),
+                    int(self.settle_time * 1_000_000),
+                    int(self.sample_delay * 1_000_000),
+                    int(self.min_valid_samples),
+                )
                 return True
         except Exception:
             self._rust_kp_lib = None
@@ -156,15 +163,10 @@ class Keypad:
 
     def scan_matrix_sync(self):
         """Unconditional 3-pass batch-ioctl matrix scan across all 16 buttons returning the set of active keys with rectangle ghost guard."""
-        rhandle = getattr(self, "_rust_kp_handle", None)
+        rhandle = self._rust_kp_handle
         if rhandle:
-            mask = self._rust_kp_lib.keypad_scan_mask(
-                rhandle,
-                int(self.row0_settle_time * 1_000_000),
-                int(self.settle_time * 1_000_000),
-                int(self.sample_delay * 1_000_000),
-                int(self.min_valid_samples),
-            )
+            r0_us, st_us, sd_us, min_s = self._rust_kp_args
+            mask = self._rust_kp_scan(rhandle, r0_us, st_us, sd_us, min_s)
             if mask == 0:
                 return self._empty_keys
             hit_coords = [(idx >> 2, idx & 3) for idx in range(16) if (mask & (1 << idx))]
@@ -265,17 +267,23 @@ class Keypad:
         except Exception:
             pass
 
+        scan_sync = self.scan_matrix_sync
+        process_keys = self._process_scan_keys
+        empty_keys = self._empty_keys
+        mono = time.monotonic
+        sleep = time.sleep
         while self.is_running:
-            pressed_keys = self.scan_matrix_sync()
+            pressed_keys = scan_sync()
             if pressed_keys or self._active_keys:
-                self._process_scan_keys(pressed_keys, time.monotonic())
+                process_keys(pressed_keys, mono())
             elif self._raw_active_keys:
-                self._raw_active_keys = self._empty_keys
+                self._raw_active_keys = empty_keys
 
-            sleep_time = self.master_poll_interval
-            if hasattr(self, 'ui_manager') and getattr(self.ui_manager, 'is_screen_off', False) and not self._active_keys:
-                sleep_time = 0.030  # ~33Hz low-power wake scan (<36ms '*' wake response)
-            time.sleep(sleep_time)
+            ui = getattr(self, 'ui_manager', None)
+            if ui is not None and ui.is_screen_off and not self._active_keys:
+                sleep(0.030)  # ~33Hz low-power wake scan (<36ms '*' wake response)
+            else:
+                sleep(self.master_poll_interval)
 
     async def poll_keys(self, callback):
         """Awaits hardware key transitions directly from _event_queue with zero polling sleep lag."""

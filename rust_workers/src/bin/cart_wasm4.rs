@@ -3,8 +3,10 @@
 // Usage: cart_wasm4 <cart.wasm> <shm_path>
 
 use std::env;
+use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -576,6 +578,19 @@ fn main() {
         }
     };
 
+    const SHM_TOTAL_SIZE: usize = SHM_HEADER_SIZE + OLED_W * OLED_H;
+    let shm_ptr: *mut u8 = unsafe {
+        extern "C" {
+            fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: isize) -> *mut c_void;
+        }
+        let p = mmap(std::ptr::null_mut(), SHM_TOTAL_SIZE, 3, 1, shm_file.as_raw_fd(), 0);
+        if p == (!0usize as *mut c_void) || p.is_null() {
+            std::ptr::null_mut()
+        } else {
+            p as *mut u8
+        }
+    };
+
     let quit_flag = Arc::new(AtomicBool::new(false));
     let quit_stdin = Arc::clone(&quit_flag);
     thread::spawn(move || {
@@ -686,28 +701,34 @@ fn main() {
         while end < mem.len() && mem[end] != 0 && end - start < 256 {
             end += 1;
         }
-        let s = mem[start..end].to_vec();
-        w4_text_bytes(mem, &s, x, y);
+        let mut buf = [0u8; 256];
+        let n = end - start;
+        buf[..n].copy_from_slice(&mem[start..end]);
+        w4_text_bytes(mem, &buf[..n], x, y);
     }).unwrap();
     linker.func_wrap("env", "textUtf8", |mut c: Caller<'_, W4State>, ptr: u32, len: u32, x: i32, y: i32| {
         let m = c.data().memory;
         let mem = m.data_mut(&mut c);
         let start = (ptr as usize).min(mem.len());
         let end = (start + (len as usize).min(256)).min(mem.len());
-        let s = mem[start..end].to_vec();
-        w4_text_bytes(mem, &s, x, y);
+        let mut buf = [0u8; 256];
+        let n = end - start;
+        buf[..n].copy_from_slice(&mem[start..end]);
+        w4_text_bytes(mem, &buf[..n], x, y);
     }).unwrap();
     linker.func_wrap("env", "textUtf16", |mut c: Caller<'_, W4State>, ptr: u32, len: u32, x: i32, y: i32| {
         let m = c.data().memory;
         let mem = m.data_mut(&mut c);
         let start = (ptr as usize).min(mem.len());
-        let mut s = Vec::new();
+        let mut buf = [0u8; 256];
+        let mut n = 0usize;
         for i in 0..(len as usize / 2).min(256) {
             let off = start + i * 2;
             if off + 1 >= mem.len() { break; }
-            s.push(mem[off]);
+            buf[n] = mem[off];
+            n += 1;
         }
-        w4_text_bytes(mem, &s, x, y);
+        w4_text_bytes(mem, &buf[..n], x, y);
     }).unwrap();
     linker.func_wrap("env", "tone", |c: Caller<'_, W4State>, freq: u32, dur: u32, vol: u32, flags: u32| {
         let ch_idx = (flags & 0x3) as usize;
@@ -765,7 +786,11 @@ fn main() {
 
     while !quit_flag.load(Ordering::Relaxed) {
         let t0 = Instant::now();
-        if shm_file.seek(SeekFrom::Start(0)).is_err() || shm_file.read_exact(&mut hdr).is_err() {
+        if !shm_ptr.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(shm_ptr, hdr.as_mut_ptr(), SHM_HEADER_SIZE);
+            }
+        } else if shm_file.seek(SeekFrom::Start(0)).is_err() || shm_file.read_exact(&mut hdr).is_err() {
             break;
         }
         let flags = read_u32_le(&hdr, 12);
@@ -805,7 +830,14 @@ fn main() {
 
         frame_seq = frame_seq.wrapping_add(1);
         // Comment (invariant): Never overwrite host-owned SHM control bytes (12..28) or mid-frame PAUSED/QUIT flags from UIManager will be clobbered.
-        if shm_file.seek(SeekFrom::Start(SHM_HEADER_SIZE as u64)).is_err()
+        if !shm_ptr.is_null() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(oled_fb.as_ptr(), shm_ptr.add(SHM_HEADER_SIZE), OLED_W * OLED_H);
+                std::ptr::copy_nonoverlapping(1u32.to_le_bytes().as_ptr(), shm_ptr.add(28), 4);
+                std::sync::atomic::fence(Ordering::Release);
+                std::ptr::copy_nonoverlapping(frame_seq.to_le_bytes().as_ptr(), shm_ptr.add(8), 4);
+            }
+        } else if shm_file.seek(SeekFrom::Start(SHM_HEADER_SIZE as u64)).is_err()
             || shm_file.write_all(&oled_fb).is_err()
             || shm_file.seek(SeekFrom::Start(28)).is_err()
             || shm_file.write_all(&1u32.to_le_bytes()).is_err()
@@ -824,7 +856,15 @@ fn main() {
 
     quit_flag.store(true, Ordering::Relaxed);
     let _ = apu_handle.join();
-    if shm_file.seek(SeekFrom::Start(28)).is_ok() {
+    if !shm_ptr.is_null() {
+        unsafe {
+            extern "C" {
+                fn munmap(addr: *mut c_void, len: usize) -> i32;
+            }
+            std::ptr::copy_nonoverlapping(2u32.to_le_bytes().as_ptr(), shm_ptr.add(28), 4);
+            munmap(shm_ptr as *mut c_void, SHM_TOTAL_SIZE);
+        }
+    } else if shm_file.seek(SeekFrom::Start(28)).is_ok() {
         let _ = shm_file.write_all(&2u32.to_le_bytes());
     }
 }
