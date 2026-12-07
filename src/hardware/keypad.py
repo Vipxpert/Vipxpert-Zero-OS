@@ -280,7 +280,8 @@ class Keypad:
                 self._raw_active_keys = empty_keys
 
             ui = getattr(self, 'ui_manager', None)
-            if ui is not None and ui.is_screen_off and not self._active_keys:
+            # Comment (invariant): UIManager does not always initialize is_screen_off before the first screen-off transition; guard with getattr so KeypadScanner never dies with AttributeError.
+            if ui is not None and getattr(ui, 'is_screen_off', False) and not self._active_keys:
                 sleep(0.030)  # ~33Hz low-power wake scan (<36ms '*' wake response)
             else:
                 sleep(self.master_poll_interval)
