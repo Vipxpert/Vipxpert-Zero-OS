@@ -1574,6 +1574,29 @@ class UIManager:
             if el_tr >= self._trans_dur:
                 self._trans_prev_img = None
             else:
+                # Comment (invariant): Materialize incoming _fast_gray_frame / _pwm_gray_planes into 1-bit display.image during the transition window so Display.show() does not bypass Stage 2.5 with un-blended grayscale planes.
+                fg_in = getattr(self.display, "_fast_gray_frame", None)
+                planes_in = getattr(self.display, "_pwm_gray_planes", None)
+                has_fg_in = (
+                    fg_in is not None
+                    and len(fg_in) >= 2
+                    and fg_in[0] == getattr(self.display, "_frame_seq", 0)
+                    and isinstance(fg_in[1], (bytes, bytearray))
+                    and len(fg_in[1]) == 8192
+                )
+                has_pl_in = bool(planes_in and len(planes_in) >= 2 and planes_in[0] is not None and planes_in[1] is not None)
+                if has_fg_in or has_pl_in:
+                    from PIL import Image, ImageChops
+                    if has_fg_in:
+                        g_in1 = Image.frombytes("L", (128, 64), bytes(fg_in[1])).point(lambda p: 255 if p >= 64 else 0, mode="1")
+                        self.display.image.paste(ImageChops.lighter(self.display.image, g_in1))
+                    else:
+                        p1 = planes_in[0] if getattr(planes_in[0], "mode", None) == "1" else planes_in[0].convert("1")
+                        p2 = planes_in[1] if getattr(planes_in[1], "mode", None) == "1" else planes_in[1].convert("1")
+                        self.display.image.paste(ImageChops.lighter(self.display.image, ImageChops.lighter(p1, p2)))
+                    self.display._fast_gray_frame = None
+                    self.display._pwm_gray_planes = None
+                    self.display._pwm_rects = []
                 u_tr = max(0.0, min(1.0, el_tr / self._trans_dur))
                 # Ease-out cubic so transitions feel snappy and never delay input!
                 p_tr = 1.0 - ((1.0 - u_tr) ** 3)
@@ -1727,6 +1750,23 @@ class UIManager:
                 self.current_app = None
                 self.current_app_id = None
 
+    def _capture_transition_1bit(self):
+        """Materializes a 1-bit snapshot of the active screen (including 3-phase PWM / fast-gray buffers) for transitions."""
+        from PIL import Image, ImageChops
+        base_1 = self.display.image.copy()
+        if getattr(base_1, "mode", None) != "1" or getattr(base_1, "size", None) != (128, 64):
+            return base_1
+        fg = getattr(self.display, "_fast_gray_frame", None)
+        if fg is not None and len(fg) >= 2 and isinstance(fg[1], (bytes, bytearray)) and len(fg[1]) == 8192:
+            g_1 = Image.frombytes("L", (128, 64), bytes(fg[1])).point(lambda p: 255 if p >= 64 else 0, mode="1")
+            return ImageChops.lighter(base_1, g_1)
+        planes = getattr(self.display, "_pwm_gray_planes", None)
+        if planes and len(planes) >= 2 and planes[0] is not None and planes[1] is not None:
+            p1 = planes[0] if getattr(planes[0], "mode", None) == "1" else planes[0].convert("1")
+            p2 = planes[1] if getattr(planes[1], "mode", None) == "1" else planes[1].convert("1")
+            return ImageChops.lighter(base_1, ImageChops.lighter(p1, p2))
+        return base_1
+
     async def switch_app(self, app_id: str, fallback_app: Optional[BaseApp] = None):
         """Mounts an app by ID, pulling from background cache if alive, or registers a new one."""
         # Capture the ID of the app we are leaving before we suspend it
@@ -1742,7 +1782,7 @@ class UIManager:
             self._trans_prev_img = None
         elif previous_app_id is not None and previous_app_id != app_id:
             try:
-                self._trans_prev_img = self.display.image.copy()
+                self._trans_prev_img = self._capture_transition_1bit()
                 self._trans_start_ts = time.monotonic()
                 self._trans_kind = tr_cfg
                 self._trans_dur = 0.24 if (app_id == "lock_screen" or previous_app_id == "lock_screen") else 0.16
@@ -1851,7 +1891,7 @@ class UIManager:
                         tr_cfg = "off" if self.is_minimal_ui() else self.db.get_setting("ui_transition_fx", "iris")
                         if tr_cfg != "off":
                             try:
-                                self._trans_prev_img = self.display.image.copy()
+                                self._trans_prev_img = self._capture_transition_1bit()
                                 self._trans_start_ts = time.monotonic()
                                 self._trans_kind = tr_cfg
                                 self._trans_dur = 0.24
