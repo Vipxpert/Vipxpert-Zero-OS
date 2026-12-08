@@ -398,6 +398,49 @@ class Display:
                             ctypes.POINTER(ctypes.c_uint32),
                         ]
                         lib.flush_i2c0_dirty_spans.restype = ctypes.c_int32
+                    if hasattr(lib, "flush_i2c0_fs_pwm_spans"):
+                        lib.flush_i2c0_fs_pwm_spans.argtypes = [
+                            ctypes.c_int32, ctypes.c_uint16, ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.c_char_p, ctypes.c_char_p,
+                            ctypes.POINTER(ctypes.c_double), ctypes.POINTER(ctypes.c_uint8),
+                            ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32),
+                        ]
+                        lib.flush_i2c0_fs_pwm_spans.restype = ctypes.c_int32
+                    if hasattr(lib, "rasterize_wireframe_3d_1bit"):
+                        lib.rasterize_wireframe_3d_1bit.argtypes = [
+                            ctypes.c_char_p,
+                            ctypes.POINTER(ctypes.c_float), ctypes.c_uint32,
+                            ctypes.POINTER(ctypes.c_uint16), ctypes.c_uint32,
+                            ctypes.POINTER(ctypes.c_int16), ctypes.c_uint32,
+                            ctypes.c_float, ctypes.c_float, ctypes.c_float,
+                            ctypes.c_float, ctypes.c_int32, ctypes.c_int32, ctypes.c_float,
+                            ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                        ]
+                        lib.rasterize_wireframe_3d_1bit.restype = ctypes.c_uint8
+                    if hasattr(lib, "compile_mixed_hybrid_planes"):
+                        lib.compile_mixed_hybrid_planes.argtypes = [
+                            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                            ctypes.POINTER(ctypes.c_int16), ctypes.c_uint32,
+                            ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.c_char_p, ctypes.c_char_p,
+                            ctypes.c_uint32, ctypes.c_uint8,
+                            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                        ]
+                        lib.compile_mixed_hybrid_planes.restype = ctypes.c_uint32
+                    if hasattr(lib, "blit_gray_patch_3phase"):
+                        lib.blit_gray_patch_3phase.argtypes = [
+                            ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p,
+                            ctypes.c_uint8,
+                            ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
+                            ctypes.c_char_p,
+                            ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
+                        ]
+                        lib.blit_gray_patch_3phase.restype = None
+                    if hasattr(lib, "spin_until_mono"):
+                        lib.spin_until_mono.argtypes = [ctypes.c_double]
+                        lib.spin_until_mono.restype = ctypes.c_double
                     self._rust_scope_rect_buf = (ctypes.c_int16 * (64 * 4))()
                     self._rust_bar_rect_buf = (ctypes.c_int16 * (64 * 5))()
                     self._rust_pwm_rect_in_buf = (ctypes.c_int16 * (128 * 5))()
@@ -478,7 +521,7 @@ class Display:
         addr = 0x3C
         self._i2c_rdwr_active = bool(bus is not None and i2c_m is not None)
         tx_msgs = []
-        new_prev = list(prev_pages) if prev_pages is not None else [None] * 8
+        new_prev = list(prev_pages) if (prev_pages is not None and not isinstance(prev_pages, bytes)) else [None] * 8
         cur_ph = getattr(self, "_active_pwm_ph", -1)
         flushed_mask = 0
         # Strict 3-Phase Isolation:
@@ -490,7 +533,62 @@ class Display:
         is_fs_pwm = getattr(self, "_is_fullscreen_pwm", False)
         cache_hit = 0
         if is_fs_pwm and bus is not None and i2c_m is not None:
+            rlib_fs = self._get_rust_oled_lib()
+            if rlib_fs is not None and hasattr(rlib_fs, "flush_i2c0_fs_pwm_spans"):
+                import ctypes as _ct
+                if isinstance(target_pages, bytes) and len(target_pages) == 1024:
+                    curr_flat = target_pages
+                else:
+                    p0_first = target_pages[0][0]
+                    curr_flat = p0_first if (isinstance(p0_first, bytes) and len(p0_first) == 1024) else b"".join(tp[1] for tp in target_pages)
+                has_prev_flag = 0 if prev_pages is None else 1
+                if has_prev_flag and not getattr(self, "_rust_flush_prev_valid", False):
+                    self._rust_flush_prev_buf.raw = prev_pages if (isinstance(prev_pages, bytes) and len(prev_pages) == 1024) else b"".join(pp[1] for pp in prev_pages)
+                t_prep = time.monotonic()
+                dl = getattr(self, "_next_io_dl", 0.0)
+                t_wake = t_prep
+                if dl > 0.0:
+                    if hasattr(rlib_fs, "spin_until_mono"):
+                        t_wake = float(rlib_fs.spin_until_mono(dl))
+                    else:
+                        while time.monotonic() < dl:
+                            pass
+                        t_wake = time.monotonic()
+                    if (t_wake - dl) > 0.0030:
+                        self._next_io_dl = t_wake
+                shm_ref = getattr(self, "_shm", None)
+                if shm_ref is not None and struct.unpack("<I", shm_ref[12:16])[0] != 0:
+                    return 0, 0
+                with self.bus_lock:
+                    if shm_ref is not None and struct.unpack("<I", shm_ref[12:16])[0] != 0:
+                        return 0, 0
+                    target_ccr = getattr(self, "_overdrive_ccr", 0x90)
+                    self._write_twi0_ccr(target_ccr)
+                    t_ioctl0 = time.monotonic()
+                    self._last_ioctl0_t = t_ioctl0
+                    rc = rlib_fs.flush_i2c0_fs_pwm_spans(int(bus.fd), int(addr), int(col_base), has_prev_flag, self._rust_flush_prev_buf, curr_flat, _ct.byref(self._rust_flush_io_c), _ct.byref(self._rust_span_mask), _ct.byref(self._rust_span_pages), _ct.byref(self._rust_span_bytes), _ct.byref(self._rust_flush_nmsgs_c))
+                    if rc < 0:
+                        if getattr(self, "_twi_mmap", None) is not None:
+                            self._twi_mmap[0x1C:0x20] = struct.pack("<I", 0x01)
+                            time.sleep(0.0005)
+                        self._write_twi0_ccr(0x28)
+                        time.sleep(0.0003)
+                        rc = rlib_fs.flush_i2c0_fs_pwm_spans(int(bus.fd), int(addr), int(col_base), 0, self._rust_flush_prev_buf, curr_flat, _ct.byref(self._rust_flush_io_c), _ct.byref(self._rust_span_mask), _ct.byref(self._rust_span_pages), _ct.byref(self._rust_span_bytes), _ct.byref(self._rust_flush_nmsgs_c))
+                        self._write_twi0_ccr(target_ccr)
+                    t_ioctl1 = time.monotonic()
+                if rc == 0:
+                    self._rust_flush_prev_valid = True
+                    self._last_viz_done_t = t_ioctl1
+                    self._last_flush_meta = (int(self._rust_flush_nmsgs_c.value), round(float(self._rust_flush_io_c.value), 3), int(target_ccr), int(self._rust_span_mask.value), 1, round((t_prep - t_f0) * 1000.0, 2), round((t_wake - dl) * 1000.0, 2) if dl > 0.0 else 0.0, round((t_ioctl0 - t_wake) * 1000.0, 2), int(cur_ph))
+                    self._prev_pages = target_pages
+                    return int(self._rust_span_pages.value), int(self._rust_span_bytes.value)
+                self._rust_flush_prev_valid = False
             self._rust_flush_prev_valid = False
+            if isinstance(target_pages, bytes) and len(target_pages) == 1024:
+                target_pages = [(target_pages if _p == 0 else target_pages[_p * 128 : (_p + 1) * 128], target_pages[_p * 128 : (_p + 1) * 128]) for _p in range(8)]
+            if isinstance(prev_pages, bytes) and len(prev_pages) == 1024:
+                prev_pages = [(prev_pages if _p == 0 else prev_pages[_p * 128 : (_p + 1) * 128], prev_pages[_p * 128 : (_p + 1) * 128]) for _p in range(8)]
+                new_prev = list(prev_pages)
             # Stage: Verified S-293 Zero-Overrun Full-Screen Pure PWM Engine with Persistent Per-Page Span Cache
             fs_cache = getattr(self, "_fs_tx_cache", None)
             if fs_cache is None:
@@ -571,21 +669,27 @@ class Display:
             rlib = self._get_rust_oled_lib()
             if bus is not None and rlib is not None and hasattr(rlib, "flush_i2c0_dirty_spans"):
                 import ctypes as _ct
-                p0_first = target_pages[0][0]
-                curr_flat = p0_first if (isinstance(p0_first, bytes) and len(p0_first) == 1024) else b"".join(tp[1] for tp in target_pages)
+                if isinstance(target_pages, bytes) and len(target_pages) == 1024:
+                    curr_flat = target_pages
+                else:
+                    p0_first = target_pages[0][0]
+                    curr_flat = p0_first if (isinstance(p0_first, bytes) and len(p0_first) == 1024) else b"".join(tp[1] for tp in target_pages)
                 if prev_pages is None:
                     has_prev_flag = 0
                 else:
                     if not getattr(self, "_rust_flush_prev_valid", False):
-                        self._rust_flush_prev_buf.raw = b"".join(pp[1] for pp in prev_pages)
+                        self._rust_flush_prev_buf.raw = prev_pages if (isinstance(prev_pages, bytes) and len(prev_pages) == 1024) else b"".join(pp[1] for pp in prev_pages)
                     has_prev_flag = 1
                 t_prep = time.monotonic()
                 dl = getattr(self, "_next_io_dl", 0.0)
                 t_wake = t_prep
                 if dl > 0.0:
-                    while time.monotonic() < dl:
-                        pass
-                    t_wake = time.monotonic()
+                    if hasattr(rlib, "spin_until_mono"):
+                        t_wake = float(rlib.spin_until_mono(dl))
+                    else:
+                        while time.monotonic() < dl:
+                            pass
+                        t_wake = time.monotonic()
                     if (t_wake - dl) > 0.0030:
                         self._next_io_dl = t_wake
                 shm_ref = getattr(self, "_shm", None)
@@ -640,9 +744,13 @@ class Display:
                     flushed_mask = int(self._rust_span_mask.value)
                     d_pages = int(self._rust_span_pages.value)
                     ph2_bytes = int(self._rust_span_bytes.value)
-                    for p in range(8):
-                        if flushed_mask & (1 << p):
-                            new_prev[p] = target_pages[p]
+                    if isinstance(target_pages, bytes) and len(target_pages) == 1024:
+                        self._prev_pages = target_pages
+                    else:
+                        for p in range(8):
+                            if flushed_mask & (1 << p):
+                                new_prev[p] = target_pages[p]
+                        self._prev_pages = new_prev
                     self._last_viz_done_t = t_ioctl1
                     prep_ms = round((t_prep - t_f0) * 1000.0, 2)
                     late_ms = round((t_wake - dl) * 1000.0, 2) if dl > 0.0 else 0.0
@@ -658,9 +766,13 @@ class Display:
                         lock_ms,
                         int(cur_ph),
                     )
-                    self._prev_pages = new_prev
                     return d_pages, ph2_bytes
                 self._rust_flush_prev_valid = False
+            if isinstance(target_pages, bytes) and len(target_pages) == 1024:
+                target_pages = [(target_pages if _p == 0 else target_pages[_p * 128 : (_p + 1) * 128], target_pages[_p * 128 : (_p + 1) * 128]) for _p in range(8)]
+            if isinstance(prev_pages, bytes) and len(prev_pages) == 1024:
+                prev_pages = [(prev_pages if _p == 0 else prev_pages[_p * 128 : (_p + 1) * 128], prev_pages[_p * 128 : (_p + 1) * 128]) for _p in range(8)]
+                new_prev = list(prev_pages)
             if bus is not None and rlib is not None and hasattr(rlib, "find_dirty_spans_1bit"):
                 import ctypes as _ct
                 p0_first = target_pages[0][0]
@@ -984,16 +1096,30 @@ class Display:
                 last_shm_ver = v1
                 if hasattr(self, "_fs_tx_cache") and len(self._fs_tx_cache) > 32:
                     self._fs_tx_cache.clear()
-                # Comment: Store the full 1024-byte plane bytes at p==0 slot [0] so _flush_precompiled_pages can use (prev_pages[0][0], target_pages[0][0]) as an O(1) content-hash cache key across 30 FPS SHM updates while keeping slot [1] as the 128-byte page slice.
-                raw_hi = [(b_ph0 if p == 0 else b_ph0[p*128:(p+1)*128], b_ph0[p*128:(p+1)*128]) for p in range(8)]
+                # Comment (invariant): Measure pure frame-to-frame motion strictly between consecutive lo planes (same PWM phase) via Rust find_dirty_spans_1bit so static 33%/67% PWM gray contributes 0 bytes to mot_b (eliminating the self-inclusion paradox where ph2 67% PWM gray was miscounted as motion).
+                prev_lo_b = pages_lo if (isinstance(pages_lo, bytes) and len(pages_lo) == 1024) else None
+                if b_lo is not None and prev_lo_b is not None:
+                    if b_lo == prev_lo_b:
+                        self._last_lo_mot_b = 0.0
+                    else:
+                        rlib_m = self._get_rust_oled_lib()
+                        if rlib_m is not None and hasattr(rlib_m, "find_dirty_spans_1bit"):
+                            import ctypes as _ct
+                            n_msp = rlib_m.find_dirty_spans_1bit(
+                                prev_lo_b, b_lo, self._rust_span_buf, 64,
+                                _ct.byref(self._rust_span_mask), _ct.byref(self._rust_span_pages), _ct.byref(self._rust_span_bytes),
+                            )
+                            self._last_lo_mot_b = float(int(self._rust_span_bytes.value) + int(n_msp) * 10)
+                        else:
+                            self._last_lo_mot_b = float(sum(1 for _a, _b in zip(prev_lo_b, b_lo) if _a != _b))
+                elif b_lo is not None:
+                    self._last_lo_mot_b = 0.0
+                # Stage: In-Phase 3-Plane Full-Screen PWM Selector (Zero-alloc flat 1024B bytes for Rust flushers; lazy 8-page tuple expansion on Python fallback)
+                # Comment: Keep all 8 pages in-phase (b_ph0, b_ph1, b_lo); never stagger even/odd pages across phases as out-of-phase adjacent 8px strips flicker visibly and prevent global ph0->ph1->ph2 span reuse.
                 if b_ph1 is not None and b_lo is not None:
-                    raw_ph1 = [(b_ph1 if p == 0 else b_ph1[p*128:(p+1)*128], b_ph1[p*128:(p+1)*128]) for p in range(8)]
-                    raw_lo = [(b_lo if p == 0 else b_lo[p*128:(p+1)*128], b_lo[p*128:(p+1)*128]) for p in range(8)]
-                    # Stage: In-Phase 3-Plane Full-Screen PWM Selector (Matches verified live_pwm_tuner.py 1:3Ph-InPhase 0..7 schedule)
-                    # Comment: Keep all 8 pages in-phase (raw_hi, raw_ph1, raw_lo); never stagger even/odd pages across phases as out-of-phase adjacent 8px strips flicker visibly and prevent global ph0->ph1->ph2 span reuse.
-                    pages_hi, pages_ph1, pages_lo = raw_hi, raw_ph1, raw_lo
+                    pages_hi, pages_ph1, pages_lo = b_ph0, b_ph1, b_lo
                 else:
-                    pages_hi = raw_hi
+                    pages_hi = b_ph0
                     pages_ph1 = None
                     pages_lo = None
                 t_comp = time.monotonic()
@@ -1105,35 +1231,36 @@ class Display:
                         if hasattr(self, "_mot_extra_b"):
                             self._mot_extra_b *= 0.90
                     else:
-                        # Comment (decision): Compute the Hybrid PWM byte budget deterministically from measured hardware bus throughput (d_bytes / io_ms), non-IO overhead (prep + lock), and ph2 frame-motion extra bytes; avoids step-heuristic pinning (CR-782 pinned at 48B despite 1.43ms io) and scales automatically across 400kHz/800kHz I2C and SPI boards.
+                        # Comment (decision): Compute the Hybrid PWM byte budget deterministically in effective wire bytes (d_bytes + spans*10, matching SPAN_OVH=10 in Rust apply_hybrid_tile_budget) from measured hardware throughput, non-IO overhead (prep + lock), and ph2 motion extra bytes; avoids step-heuristic pinning (CR-782 pinned at 48B despite 1.43ms io) and prevents double-penalizing multi-span H-1/H-2/H-3 modes across 400kHz/800kHz I2C and SPI boards.
                         dt_ms = (b_dt * 1000.0) if pages_lo is not None else 6.452
                         io_ms = f_meta[1]
+                        eff_b = d_bytes + ((f_meta[0] >> 1) * 10)
                         ovh_ms = (f_meta[5] if len(f_meta) > 5 else 0.0) + (f_meta[7] if len(f_meta) > 7 else 0.0)
-                        rate = getattr(self, "_bus_rate_bpms", 50.0)
-                        if d_bytes >= 48 and io_ms >= 0.35:
-                            inst_r = max(10.0, min(2000.0, d_bytes / io_ms))
+                        rate = getattr(self, "_bus_rate_bpms", 62.0)
+                        if eff_b >= 48 and io_ms >= 0.35:
+                            inst_r = max(10.0, min(2000.0, eff_b / io_ms))
                             rate = rate * 0.90 + inst_r * 0.10
                             self._bus_rate_bpms = rate
                         ovh_ema = getattr(self, "_bus_ovh_ms", 0.45)
                         ovh_ema = ovh_ema * 0.92 + min(2.0, ovh_ms) * 0.08
                         self._bus_ovh_ms = ovh_ema
-                        ph01_b = getattr(self, "_last_ph01_bytes", 0)
                         mot_b = getattr(self, "_mot_extra_b", 0.0)
-                        if pwm_phase in (0, 1):
-                            ph01_b = d_bytes
-                            self._last_ph01_bytes = ph01_b
-                        elif has_new_shm:
-                            extra = max(0.0, float(d_bytes - ph01_b))
-                            mot_b = (mot_b * 0.70 + extra * 0.30) if extra > mot_b else (mot_b * 0.97 + extra * 0.03)
+                        if has_new_shm:
+                            lo_mot = getattr(self, "_last_lo_mot_b", 0.0)
+                            mot_b = (mot_b * 0.75 + lo_mot * 0.25) if lo_mot > mot_b else (mot_b * 0.92 + lo_mot * 0.08)
                             self._mot_extra_b = mot_b
                         else:
                             mot_b *= 0.985
                             self._mot_extra_b = mot_b
                         cap_b = int(max(48.0, min(1024.0, (dt_ms * 0.82 - ovh_ema) * rate)))
-                        raw_bud = max(48, min(1024, int(cap_b - mot_b)))
+                        # Comment (invariant): Cap motion deduction at 55% of cap_b and slew bud by <=16B per update so moving scenes smoothly trim Hybrid tiles instead of collapsing to 0% PWM and triggering bang-bang PWM<->Dither conversion bursts.
+                        min_bud = 80 if cap_b >= 96 else 48
+                        raw_bud = max(min_bud, min(cap_b, int(cap_b - min(mot_b, cap_b * 0.55))))
                         bud = getattr(self, "_adapt_pwm_budget", 144)
-                        if abs(raw_bud - bud) >= 16 or (raw_bud == 1024 and bud != 1024):
-                            bud = max(48, min(1024, (raw_bud // 8) * 8))
+                        diff_b = raw_bud - bud
+                        if abs(diff_b) >= 16 or (raw_bud == 1024 and bud != 1024):
+                            step_b = 16 if diff_b > 0 else -16
+                            bud = max(min_bud, min(1024, ((bud + step_b) // 8) * 8))
                             self._adapt_pwm_budget = bud
                             if shm is not None:
                                 shm[36:40] = struct.pack("<I", bud)
@@ -1162,7 +1289,7 @@ class Display:
                             )
                             self._diag_win_t0 = t_done
                             self._diag_win_rows.clear()
-                    if os.path.exists("/tmp/oled_diag_dump_hw"):
+                    if _rst_chk == 0 and os.path.exists("/tmp/oled_diag_dump_hw"):
                         try:
                             os.remove("/tmp/oled_diag_dump_hw")
                             with open("/tmp/oled_hw_diag.json.tmp", "w") as df:
@@ -1469,12 +1596,12 @@ class Display:
                     if in_dither and now_h >= hold_until:
                         self._hybrid_in_dither = False
                         in_dither = False
-                        if pwm_budget < 256:
-                            pwm_budget = 256
+                        if pwm_budget < 144:
+                            pwm_budget = 144
                             if len(_shm_b) >= 40:
-                                _shm_b[36:40] = struct.pack("<I", 256)
-                    elif not in_dither and pwm_budget < 80:
-                        self._hybrid_dither_hold_until = now_h + 1.0
+                                _shm_b[36:40] = struct.pack("<I", 144)
+                    elif not in_dither and pwm_budget < 48:
+                        self._hybrid_dither_hold_until = now_h + 0.5
                         self._hybrid_in_dither = True
                         in_dither = True
                 fast_sig = (g_bytes, ov_bytes, gm, sc_src, self.invert_mode, t0, t1, t2, pwm_budget, in_dither, getattr(self, "dither_algo", "bayer8"))
@@ -1555,12 +1682,12 @@ class Display:
                 if in_dither and now_h >= hold_until:
                     self._hybrid_in_dither = False
                     in_dither = False
-                    if pwm_budget < 256:
-                        pwm_budget = 256
+                    if pwm_budget < 144:
+                        pwm_budget = 144
                         if _shm_b is not None and len(_shm_b) >= 40:
-                            _shm_b[36:40] = struct.pack("<I", 256)
-                elif not in_dither and pwm_budget < 80:
-                    self._hybrid_dither_hold_until = now_h + 1.0
+                            _shm_b[36:40] = struct.pack("<I", 144)
+                elif not in_dither and pwm_budget < 48:
+                    self._hybrid_dither_hold_until = now_h + 0.5
                     self._hybrid_in_dither = True
                     in_dither = True
             ph1_b = gray_planes[0].tobytes() if gray_planes else None
@@ -1650,13 +1777,13 @@ class Display:
                 if in_dither and now_h >= hold_until:
                     self._hybrid_in_dither = False
                     in_dither = False
-                    # Comment (invariant): Restore probe budget to 256B on hold expiry because shm_pwm_flag=0 pauses compositor budget scaling; without this, 80<=pwm_budget<total_pwm_b traps the frame in dither indefinitely.
-                    if pwm_budget < 256:
-                        pwm_budget = 256
+                    # Comment (invariant): Restore probe budget to 144B on hold expiry because shm_pwm_flag=0 pauses compositor budget scaling; gentle 144B recovery avoids slamming 256B and re-triggering oscillation.
+                    if pwm_budget < 144:
+                        pwm_budget = 144
                         if _shm_b is not None and len(_shm_b) >= 40:
-                            _shm_b[36:40] = struct.pack("<I", 256)
-                elif not in_dither and pwm_budget < 80:
-                    self._hybrid_dither_hold_until = now_h + 1.0
+                            _shm_b[36:40] = struct.pack("<I", 144)
+                elif not in_dither and pwm_budget < 48:
+                    self._hybrid_dither_hold_until = now_h + 0.5
                     self._hybrid_in_dither = True
                     in_dither = True
                 overflow_pages = None
@@ -1871,8 +1998,8 @@ class Display:
                 tile_mid[idx] = mid if g_raw is not None else c
                 tile_grad[idx] = grad
 
-        # Comment (invariant): Charge 12B per disjoint SH1106 span and cap at MAX_SPANS=6 (<=12 I2C msgs = <=2 8-msg ioctls) to match Rust compile_gray_fullscreen and hold 154.9Hz.
-        span_ovh = 12
+        # Comment (invariant): Charge 10B per disjoint SH1106 span and cap at MAX_SPANS=6 (<=12 I2C msgs = <=2 8-msg ioctls) to match Rust compile_gray_fullscreen and hold 154.9Hz.
+        span_ovh = 10
         max_spans = 6
         kept = [False] * 64
         used_wire = 0
@@ -2264,10 +2391,66 @@ class Display:
                 self._last_fast_gray_bytes = gray_bytes
                 self.has_active_marquee = True
                 return
-        g_img = Image.frombytes("L", (w, h), gray_bytes)
         self._gray_force_pwm = (gm == "pwm")
         self._gray_frame_mode = gm
         self._gray_scaled_source = bool(scaled_source)
+        if (
+            gm not in ("off", "dithering")
+            and getattr(self.image, "size", None) == (128, 64)
+            and getattr(self.image, "mode", None) == "1"
+            and len(gray_bytes) >= int(w) * int(h)
+            and w > 0 and h > 0
+        ):
+            rlib_p = self._get_rust_oled_lib()
+            if rlib_p is not None and hasattr(rlib_p, "blit_gray_patch_3phase"):
+                import ctypes as _ct
+                t0 = max(1, min(250, int(getattr(self, "pwm_t0", 48))))
+                t1 = max(t0 + 1, min(252, int(getattr(self, "pwm_t1", 128))))
+                t2 = max(t1 + 1, min(254, int(getattr(self, "pwm_t2", 208))))
+                b_base = getattr(self, "_rust_patch_base_buf", None)
+                if b_base is None:
+                    b_base = _ct.create_string_buffer(1024)
+                    b_ph1 = _ct.create_string_buffer(1024)
+                    b_lo = _ct.create_string_buffer(1024)
+                    b_src = _ct.create_string_buffer(8192)
+                    self._rust_patch_base_buf = b_base
+                    self._rust_patch_ph1_buf = b_ph1
+                    self._rust_patch_lo_buf = b_lo
+                    self._rust_patch_src_buf = b_src
+                else:
+                    b_ph1 = self._rust_patch_ph1_buf
+                    b_lo = self._rust_patch_lo_buf
+                    b_src = self._rust_patch_src_buf
+                b_base.raw = self.image.tobytes()
+                prev_planes = getattr(self, "_pwm_gray_planes", None)
+                if prev_planes is not None:
+                    b_ph1.raw = prev_planes[0].tobytes()
+                    b_lo.raw = prev_planes[1].tobytes()
+                    if len(prev_planes) >= 4 and prev_planes[3] is not None:
+                        b_src.raw = prev_planes[3].tobytes()
+                        has_prev_p = 1
+                    else:
+                        has_prev_p = 2
+                else:
+                    has_prev_p = 0
+                rlib_p.blit_gray_patch_3phase(
+                    b_base, b_ph1, b_lo, b_src, has_prev_p,
+                    int(x0), int(y0), int(w), int(h),
+                    gray_bytes, t0, t1, t2,
+                )
+                self.image = Image.frombytes("1", (128, 64), b_base.raw)
+                self.draw = ImageDraw.Draw(self.image)
+                self._canvas_is_black = False
+                prev_sig = prev_planes[2] if prev_planes else None
+                self._pwm_gray_planes = (
+                    Image.frombytes("1", (128, 64), b_ph1.raw),
+                    Image.frombytes("1", (128, 64), b_lo.raw),
+                    (prev_sig, hash(gray_bytes)),
+                    Image.frombytes("L", (128, 64), b_src.raw),
+                )
+                self.has_active_marquee = True
+                return
+        g_img = Image.frombytes("L", (w, h), gray_bytes)
         if gm == "off":
             bw_lut = getattr(self, "_bw_thresh_lut", None)
             if bw_lut is None:

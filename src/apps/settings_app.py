@@ -568,8 +568,11 @@ class SettingsApp(ListMenuApp):
                 ang = self.display.get_anim_phase(3.6) if hasattr(self.display, "get_anim_phase") else (time.monotonic() * 3.6)
                 self.display.render_wireframe_3d(verts, edges, ang * 0.6, ang, cx=98, cy=43, scale=17.0, dist=3.2)
             if hasattr(self.display, "draw_gray_frame"):
-                row = bytes([0] * 15 + [85] * 15 + [170] * 15 + [255] * 15)
-                self.display.draw_gray_frame(4, 34, 60, 24, row * 24, mode_override=gm)
+                bar_b = getattr(self, "_gmcal_bar_bytes", None)
+                if bar_b is None:
+                    bar_b = bytes([0] * 15 + [85] * 15 + [170] * 15 + [255] * 15) * 24
+                    self._gmcal_bar_bytes = bar_b
+                self.display.draw_gray_frame(4, 34, 60, 24, bar_b, mode_override=gm)
             self.display.has_active_marquee = True
             return
         super()._draw_state()

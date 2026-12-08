@@ -344,6 +344,11 @@ pub unsafe extern "C" fn compile_gray_fullscreen(
         total_cost += p_cost;
     }
 
+    // Comment (optimization): Pure 100% black/white frames have zero PWM delta columns; drop cleanly to static 1-bit (shm_pwm=0) so OSKernel and Core-1 avoid 51.73Hz/155Hz PWM overhead.
+    if total_cost == 0 {
+        return 0;
+    }
+
     apply_hybrid_tile_budget(
         hi,
         ph1,
@@ -385,6 +390,7 @@ fn apply_hybrid_tile_budget(
         return 2;
     }
 
+    const SPAN_OVH: i32 = 10;
     if mode == 3 {
         let mut order = [0usize, 1, 2, 3, 4, 5, 6, 7];
         order.sort_by_key(|&p| page_costs[p]);
@@ -396,28 +402,40 @@ fn apply_hybrid_tile_budget(
             if cost == 0 {
                 continue;
             }
-            if used_b + cost <= pwm_budget {
-                used_b += cost;
+            let wire_c = cost + (SPAN_OVH as u32);
+            if used_b + wire_c <= pwm_budget {
+                used_b += wire_c;
                 kept_gray += 1;
             } else {
                 overflow[p] = true;
             }
         }
 
-        let mut dith = [0u8; 1024];
-        pack_dither_pages(gray, ov, inv, algo, d_lut.unwrap(), tile, &mut dith);
-
+        let lut = d_lut.unwrap();
         if kept_gray == 0 {
+            let mut dith = [0u8; 1024];
+            pack_dither_pages(gray, ov, inv, algo, lut, tile, &mut dith);
             hi.copy_from_slice(&dith);
             return 0x100;
         }
 
-        for p in 0..8usize {
-            if overflow[p] {
-                let off = p * 128;
-                hi[off..off + 128].copy_from_slice(&dith[off..off + 128]);
-                ph1[off..off + 128].copy_from_slice(&dith[off..off + 128]);
-                lo[off..off + 128].copy_from_slice(&dith[off..off + 128]);
+        if algo == 0 {
+            // Comment (optimization): Ordered/matrix dithers are pixel-independent; pack only overflowed pages directly into hi/ph1/lo without dithering kept PWM pages.
+            for p in 0..8usize {
+                if overflow[p] {
+                    pack_matrix_dither_cols(gray, ov, inv, lut, tile, p, 0, 128, hi, ph1, lo);
+                }
+            }
+        } else {
+            let mut dith = [0u8; 1024];
+            pack_dither_pages(gray, ov, inv, algo, lut, tile, &mut dith);
+            for p in 0..8usize {
+                if overflow[p] {
+                    let off = p * 128;
+                    hi[off..off + 128].copy_from_slice(&dith[off..off + 128]);
+                    ph1[off..off + 128].copy_from_slice(&dith[off..off + 128]);
+                    lo[off..off + 128].copy_from_slice(&dith[off..off + 128]);
+                }
             }
         }
         return 2;
@@ -461,8 +479,15 @@ fn apply_hybrid_tile_budget(
         }
     }
 
-    // Comment (invariant): Each disjoint SH1106 span costs ~12B of command/ioctl overhead; cap disjoint PWM spans at 6 (<=12 I2C msgs = <=2 8-msg ioctls) so H-1/H-2/H-3 hold 154.9Hz without I2C bus overruns.
-    const SPAN_OVH: i32 = 12;
+    // Comment (invariant): Each disjoint SH1106 span costs ~10B of command/ioctl overhead (matched in Display._hardware_render_loop eff_b); cap disjoint PWM spans at 6 (<=12 I2C msgs = <=2 8-msg ioctls) so H-1/H-2/H-3 hold 154.9Hz without I2C bus overruns.
+    use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+    static LAST_HYBRID_MASK: AtomicU64 = AtomicU64::new(0);
+    static LAST_HYBRID_MODE: AtomicU8 = AtomicU8::new(0);
+    let prev_mask = if LAST_HYBRID_MODE.load(Ordering::Relaxed) == mode {
+        LAST_HYBRID_MASK.load(Ordering::Relaxed)
+    } else {
+        0u64
+    };
     const MAX_SPANS: u32 = 6;
     let mut kept = [false; 64];
     let mut used_wire: u32 = 0;
@@ -500,7 +525,11 @@ fn apply_hybrid_tile_budget(
         let mut base_score = [0u32; 64];
         for i in 0..64usize {
             if tile_costs[i] > 0 {
-                base_score[i] = ((tile_mid[i] + 1) * 256) / (16 + (tile_grad[i] >> 6));
+                let mut sc = ((tile_mid[i] + 1) * 256) / (16 + (tile_grad[i] >> 6));
+                if (prev_mask & (1u64 << i)) != 0 {
+                    sc = sc.saturating_add(sc >> 3);
+                }
+                base_score[i] = sc;
             }
         }
         for _step in 0..64usize {
@@ -527,11 +556,16 @@ fn apply_hybrid_tile_budget(
             try_keep(best_idx, &mut kept, &mut used_wire, &mut active_spans, &mut kept_tiles);
         }
     } else if mode == 5 {
+        let mut eff_mid = [0u32; 64];
+        for i in 0..64usize {
+            let m = tile_mid[i];
+            eff_mid[i] = if (prev_mask & (1u64 << i)) != 0 { m + (m >> 3) + 1 } else { m };
+        }
         let mut pages = [0usize; 8];
         let mut page_mid = [0u32; 8];
         for p in 0..8usize {
             pages[p] = p;
-            for tx in 0..8usize { page_mid[p] += tile_mid[p * 8 + tx]; }
+            for tx in 0..8usize { page_mid[p] += eff_mid[p * 8 + tx]; }
         }
         pages.sort_by(|&a, &b| page_mid[b].cmp(&page_mid[a]).then_with(|| a.cmp(&b)));
         for &p in &pages {
@@ -540,8 +574,8 @@ fn apply_hybrid_tile_budget(
             let mut best_m = 0u32;
             for tx in 0..8usize {
                 let idx = p * 8 + tx;
-                if tile_costs[idx] > 0 && tile_mid[idx] >= best_m {
-                    best_m = tile_mid[idx];
+                if tile_costs[idx] > 0 && eff_mid[idx] >= best_m {
+                    best_m = eff_mid[idx];
                     best_tx = tx;
                 }
             }
@@ -551,7 +585,7 @@ fn apply_hybrid_tile_budget(
         }
         let mut rem = [0usize; 64];
         for i in 0..64 { rem[i] = i; }
-        rem.sort_by(|&a, &b| tile_mid[b].cmp(&tile_mid[a]).then_with(|| a.cmp(&b)));
+        rem.sort_by(|&a, &b| eff_mid[b].cmp(&eff_mid[a]).then_with(|| a.cmp(&b)));
         for &idx in &rem {
             try_keep(idx, &mut kept, &mut used_wire, &mut active_spans, &mut kept_tiles);
         }
@@ -573,37 +607,97 @@ fn apply_hybrid_tile_budget(
         }
     }
 
+    let mut new_mask = 0u64;
     let mut dither_tile = [false; 64];
     for idx in 0..64usize {
-        if tile_costs[idx] > 0 && !kept[idx] {
+        if kept[idx] {
+            new_mask |= 1u64 << idx;
+        } else if tile_costs[idx] > 0 {
             dither_tile[idx] = true;
         }
     }
+    LAST_HYBRID_MODE.store(mode, Ordering::Relaxed);
+    LAST_HYBRID_MASK.store(new_mask, Ordering::Relaxed);
 
     if !dither_tile.iter().any(|&d| d) {
         return 2;
     }
 
-    let mut dith = [0u8; 1024];
-    pack_dither_pages(gray, ov, inv, algo, d_lut.unwrap(), tile, &mut dith);
-
+    let lut = d_lut.unwrap();
     if kept_tiles == 0 && total_cost > pwm_budget {
+        let mut dith = [0u8; 1024];
+        pack_dither_pages(gray, ov, inv, algo, lut, tile, &mut dith);
         hi.copy_from_slice(&dith);
         return 0x100;
     }
 
-    for p in 0..8usize {
-        let off = p * 128;
-        for tx in 0..8usize {
-            if dither_tile[p * 8 + tx] {
-                let s = off + tx * 16;
-                hi[s..s + 16].copy_from_slice(&dith[s..s + 16]);
-                ph1[s..s + 16].copy_from_slice(&dith[s..s + 16]);
-                lo[s..s + 16].copy_from_slice(&dith[s..s + 16]);
+    if algo == 0 {
+        for p in 0..8usize {
+            for tx in 0..8usize {
+                if dither_tile[p * 8 + tx] {
+                    let x0 = tx * 16;
+                    pack_matrix_dither_cols(gray, ov, inv, lut, tile, p, x0, x0 + 16, hi, ph1, lo);
+                }
+            }
+        }
+    } else {
+        let mut dith = [0u8; 1024];
+        pack_dither_pages(gray, ov, inv, algo, lut, tile, &mut dith);
+        for p in 0..8usize {
+            let off = p * 128;
+            for tx in 0..8usize {
+                if dither_tile[p * 8 + tx] {
+                    let s = off + tx * 16;
+                    hi[s..s + 16].copy_from_slice(&dith[s..s + 16]);
+                    ph1[s..s + 16].copy_from_slice(&dith[s..s + 16]);
+                    lo[s..s + 16].copy_from_slice(&dith[s..s + 16]);
+                }
             }
         }
     }
     2
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn pack_matrix_dither_cols(
+    gray: &[u8],
+    ov: Option<&[u8]>,
+    inv: bool,
+    d_lut: &[u8],
+    tile: Option<&[u8]>,
+    p: usize,
+    x0: usize,
+    x1: usize,
+    hi: &mut [u8],
+    ph1: &mut [u8],
+    lo: &mut [u8],
+) {
+    let y_base = p * 8;
+    let off = p * 128;
+    for x in x0..x1 {
+        let mut b = 0u8;
+        for bit in 0..8usize {
+            let y = y_base + bit;
+            let on = if overlay_bit(ov, x, y) {
+                !inv
+            } else {
+                let idx = y * 128 + x;
+                let v = if inv { 255 - gray[idx] } else { gray[idx] };
+                if let Some(t) = tile {
+                    d_lut[v as usize] > t[idx]
+                } else {
+                    v >= 128
+                }
+            };
+            if on {
+                b |= 1u8 << bit;
+            }
+        }
+        hi[off + x] = b;
+        ph1[off + x] = b;
+        lo[off + x] = b;
+    }
 }
 
 #[inline]
@@ -893,6 +987,23 @@ pub unsafe extern "C" fn compile_mixed_hybrid_planes(
         return 1;
     }
 
+    let mut page_costs = [0u32; 8];
+    let mut total_cost: u32 = 0;
+    for p in 0..8usize {
+        let off = p * 128;
+        let mut pc = 0u32;
+        for x in 0..128usize {
+            if ((hi[off + x] ^ lo[off + x]) | (hi[off + x] ^ ph1[off + x])) != 0 {
+                pc += 1;
+            }
+        }
+        page_costs[p] = pc;
+        total_cost += pc;
+    }
+    if total_cost == 0 {
+        return 0;
+    }
+
     let is_hybrid = matches!(mode, 3 | 4 | 5 | 6);
     let d_lut = if d_lut_ptr.is_null() { None } else { Some(std::slice::from_raw_parts(d_lut_ptr, 256)) };
     let tile = if tile_ptr.is_null() { None } else { Some(std::slice::from_raw_parts(tile_ptr, 8192)) };
@@ -929,20 +1040,6 @@ pub unsafe extern "C" fn compile_mixed_hybrid_planes(
         pack_dither_pages(&synth_g, None, inv, algo, d_lut.unwrap(), tile, &mut dith);
         hi.copy_from_slice(&dith);
         return 0;
-    }
-
-    let mut page_costs = [0u32; 8];
-    let mut total_cost: u32 = 0;
-    for p in 0..8usize {
-        let off = p * 128;
-        let mut pc = 0u32;
-        for x in 0..128usize {
-            if (hi[off + x] ^ lo[off + x]) != 0 {
-                pc += 1;
-            }
-        }
-        page_costs[p] = pc;
-        total_cost += pc;
     }
 
     apply_hybrid_tile_budget(
@@ -2010,4 +2107,178 @@ pub unsafe extern "C" fn flush_i2c0_dirty_spans(
         *out_nmsgs = nmsgs_total;
     }
     0
+}
+// Comment (optimization): Zero-alloc Core-1 155.18Hz full-screen PWM burst executor in Rust (N001, N006): linear 0..7 page order, 10B span split + <=12B coalescing when spans*2>16, and <=8-msg (4-span) chunked I2C_RDWR (0x0707) bursts.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn flush_i2c0_fs_pwm_spans(
+    i2c_fd: i32, addr: u16, col_base: u8, has_prev: u8,
+    prev_1024: *mut u8, curr_1024: *const u8,
+    out_ioctl_ms: *mut f64, out_dirty_mask: *mut u8,
+    out_dirty_pages: *mut u32, out_bytes: *mut u32, out_nmsgs: *mut u32,
+) -> i32 {
+    if prev_1024.is_null() || curr_1024.is_null() { return -1; }
+    let prev = std::slice::from_raw_parts_mut(prev_1024, 1024);
+    let curr = std::slice::from_raw_parts(curr_1024, 1024);
+    let mut spans = [(0u8, 0u8, 0u8); 64];
+    let mut span_cnt = 0usize;
+    let mut dirty_mask = 0u8;
+    let mut d_pages = 0u32;
+    for p in 0..8usize {
+        let off = p * 128;
+        let c_pg = &curr[off..off + 128];
+        if has_prev == 0 {
+            dirty_mask |= 1u8 << p; d_pages += 1;
+            if span_cnt < 64 { spans[span_cnt] = (p as u8, 0, 127); span_cnt += 1; }
+            continue;
+        }
+        let p_pg = &prev[off..off + 128];
+        if c_pg == p_pg { continue; }
+        dirty_mask |= 1u8 << p; d_pages += 1;
+        let (mut in_sp, mut x0, mut last_nz) = (false, 0usize, 0usize);
+        for x in 0..128usize {
+            if c_pg[x] != p_pg[x] {
+                if !in_sp { in_sp = true; x0 = x; last_nz = x; }
+                else if x - last_nz <= 10 { last_nz = x; }
+                else {
+                    if span_cnt < 64 { spans[span_cnt] = (p as u8, x0 as u8, last_nz as u8); span_cnt += 1; }
+                    x0 = x; last_nz = x;
+                }
+            }
+        }
+        if in_sp && span_cnt < 64 { spans[span_cnt] = (p as u8, x0 as u8, last_nz as u8); span_cnt += 1; }
+    }
+    while span_cnt * 2 > 16 {
+        let (mut best_g, mut best_i) = (999i32, 64usize);
+        for i in 0..span_cnt.saturating_sub(1) {
+            if spans[i].0 == spans[i + 1].0 {
+                let g = (spans[i + 1].1 as i32) - (spans[i].2 as i32) - 1;
+                if g < best_g { best_g = g; best_i = i; }
+            }
+        }
+        if best_i >= span_cnt || best_g > 12 { break; }
+        spans[best_i].2 = spans[best_i + 1].2;
+        for k in (best_i + 1)..(span_cnt - 1) { spans[k] = spans[k + 1]; }
+        span_cnt -= 1;
+    }
+    let mut total_bytes = 0u32;
+    for si in 0..span_cnt { total_bytes += (spans[si].2 as u32) - (spans[si].1 as u32) + 1; }
+    let (mut ioctl_ms, mut nmsgs_total) = (0.0f64, 0u32);
+    if i2c_fd >= 0 && span_cnt > 0 {
+        let t0 = mono_now_sec();
+        let mut cmds = [[0u8; 4]; 4];
+        let mut dats = [[0u8; 130]; 4];
+        for ci in 0..4 { dats[ci][0] = 0x40; }
+        let mut idx = 0usize;
+        while idx < span_cnt {
+            let cn = (span_cnt - idx).min(4);
+            let mut msgs = [LinuxI2cMsg { addr, flags: 0, len: 0, buf: std::ptr::null_mut() }; 8];
+            for ci in 0..cn {
+                let (p, x0, x1) = spans[idx + ci];
+                let col = col_base.wrapping_add(x0);
+                let slen = (x1 as usize) - (x0 as usize) + 1;
+                let off = (p as usize) * 128 + (x0 as usize);
+                cmds[ci] = [0x00, 0xB0 + p, col & 0x0F, 0x10 | ((col >> 4) & 0x0F)];
+                dats[ci][1..1 + slen].copy_from_slice(&curr[off..off + slen]);
+                msgs[ci * 2].len = 4; msgs[ci * 2].buf = cmds[ci].as_mut_ptr();
+                msgs[ci * 2 + 1].len = (1 + slen) as u16; msgs[ci * 2 + 1].buf = dats[ci].as_mut_ptr();
+            }
+            let nm = (cn * 2) as u32;
+            let mut rdwr = LinuxI2cRdwrData { msgs: msgs.as_mut_ptr(), nmsgs: nm };
+            if ioctl(i2c_fd, 0x0707, &mut rdwr as *mut LinuxI2cRdwrData) < 0 { return -1; }
+            nmsgs_total += nm; idx += cn;
+        }
+        ioctl_ms = (mono_now_sec() - t0) * 1000.0;
+    }
+    if has_prev != 0 {
+        for si in 0..span_cnt {
+            let (p, x0, x1) = spans[si];
+            let off = (p as usize) * 128;
+            prev[off + (x0 as usize)..=off + (x1 as usize)].copy_from_slice(&curr[off + (x0 as usize)..=off + (x1 as usize)]);
+        }
+    } else { prev.copy_from_slice(curr); }
+    if !out_ioctl_ms.is_null() { *out_ioctl_ms = ioctl_ms; }
+    if !out_dirty_mask.is_null() { *out_dirty_mask = dirty_mask; }
+    if !out_dirty_pages.is_null() { *out_dirty_pages = d_pages; }
+    if !out_bytes.is_null() { *out_bytes = total_bytes; }
+    if !out_nmsgs.is_null() { *out_nmsgs = nmsgs_total; }
+    0
+}
+// Comment (optimization): Zero-PIL sub-rect 3-phase PWM + L8 composite blitter for Display.draw_gray_frame() in Rust (N006).
+// has_prev_planes: 0=init ph1/lo/src_gray from base_1bit; 1=ph1/lo/src_gray valid; 2=ph1/lo valid, init src_gray from base_1bit.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn blit_gray_patch_3phase(
+    base_1bit: *mut u8,
+    ph1_1bit: *mut u8,
+    lo_1bit: *mut u8,
+    src_gray: *mut u8,
+    has_prev_planes: u8,
+    x0: i32,
+    y0: i32,
+    w: i32,
+    h: i32,
+    patch_gray: *const u8,
+    t0: u8,
+    t1: u8,
+    t2: u8,
+) {
+    if base_1bit.is_null() || ph1_1bit.is_null() || lo_1bit.is_null() || src_gray.is_null() || patch_gray.is_null() || w <= 0 || h <= 0 {
+        return;
+    }
+    let base = std::slice::from_raw_parts_mut(base_1bit, 1024);
+    let ph1 = std::slice::from_raw_parts_mut(ph1_1bit, 1024);
+    let lo = std::slice::from_raw_parts_mut(lo_1bit, 1024);
+    let src_g = std::slice::from_raw_parts_mut(src_gray, 8192);
+    let patch = std::slice::from_raw_parts(patch_gray, (w as usize) * (h as usize));
+
+    if has_prev_planes == 0 {
+        ph1.copy_from_slice(base);
+        lo.copy_from_slice(base);
+    }
+    if has_prev_planes == 0 || has_prev_planes == 2 {
+        for y in 0..64usize {
+            let row1 = y * 16;
+            let rowg = y * 128;
+            for x in 0..128usize {
+                let on = (base[row1 + (x >> 3)] & (0x80u8 >> (x & 7))) != 0;
+                src_g[rowg + x] = if on { 255 } else { 0 };
+            }
+        }
+    }
+
+    let wu = w as usize;
+    for py in 0..(h as usize) {
+        let dy = y0 + (py as i32);
+        if !(0..64).contains(&dy) {
+            continue;
+        }
+        let row1 = (dy as usize) * 16;
+        let rowg = (dy as usize) * 128;
+        let prow = py * wu;
+        for px in 0..(w as usize) {
+            let dx = x0 + (px as i32);
+            if !(0..128).contains(&dx) {
+                continue;
+            }
+            let v = patch[prow + px];
+            let dxu = dx as usize;
+            src_g[rowg + dxu] = v;
+            let bi = row1 + (dxu >> 3);
+            let bm = 0x80u8 >> (dxu & 7);
+            if v >= t0 { base[bi] |= bm; } else { base[bi] &= !bm; }
+            if v >= t1 { ph1[bi] |= bm; } else { ph1[bi] &= !bm; }
+            if v >= t2 { lo[bi] |= bm; } else { lo[bi] &= !bm; }
+        }
+    }
+}
+// Comment (optimization): Native CLOCK_MONOTONIC deadline spin-wait in Rust (N005) called before bus_lock so Core-1 avoids CPython bytecode loop jitter without holding I2C bus_lock during the wait.
+#[no_mangle]
+pub unsafe extern "C" fn spin_until_mono(dl_sec: f64) -> f64 {
+    if dl_sec > 0.0 {
+        while mono_now_sec() < dl_sec {
+            std::hint::spin_loop();
+        }
+    }
+    mono_now_sec()
 }
