@@ -82,13 +82,7 @@ class RecentApp(BaseApp):
         if key == "C":
             # Trigger sleek card-zoom-to-fullscreen launch animation into the resumed app when Full animations are enabled.
             if not self._is_minimal():
-                try:
-                    self.ui._trans_prev_img = self.display.image.copy()
-                    self.ui._trans_start_ts = time.monotonic()
-                    self.ui._trans_kind = "zoom"
-                    self.ui._trans_dur = 0.20
-                except Exception:
-                    pass
+                self.ui._next_trans_override = ("zoom", 0.20)
             await self.ui.switch_app(cur_id)
             return
         if key in ("0", "2"):
@@ -134,7 +128,8 @@ class RecentApp(BaseApp):
                 diff -= n
             elif diff < -n * 0.5:
                 diff += n
-        if abs(diff) > 0.01:
+        smooth_on = self.ui.is_smooth_ui() if hasattr(self.ui, "is_smooth_ui") else True
+        if smooth_on and abs(diff) > 0.01:
             self._anim_pos = (self._anim_pos + diff * (1.0 - (2.718281828 ** (-22.0 * dt)))) % n
             self.display.has_active_marquee = True
         else:

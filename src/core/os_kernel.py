@@ -184,7 +184,18 @@ class OSKernel:
                 self.ui_manager.needs_render = False
                 self.display.has_active_marquee = False
                 self.display.next_marquee_wake = 0.0
-                await asyncio.sleep(0.25)
+                # Comment (invariant): Wait on _render_event instead of uninterruptible asyncio.sleep(0.25) so DOWN '*' wakes composite_frame in 0ms instead of eating the 0.26s CRT screen-on animation window.
+                ev_w = getattr(self.ui_manager, '_render_event', None)
+                if ev_w is None:
+                    ev_w = asyncio.Event()
+                    self.ui_manager._render_event = ev_w
+                ev_w.clear()
+                if not getattr(self.ui_manager, 'is_screen_off', False):
+                    continue
+                try:
+                    await asyncio.wait_for(ev_w.wait(), timeout=0.25)
+                except asyncio.TimeoutError:
+                    pass
                 continue
 
             current_time = time.monotonic()
@@ -210,7 +221,12 @@ class OSKernel:
                     else:
                         await asyncio.sleep(0.0007)
                 else:
-                    frame_interval = getattr(self.ui_manager, 'frame_interval', 0.05)
+                    is_crt_anim = (
+                        getattr(self.ui_manager, '_power_on_ts', 0.0) != 0.0
+                        or getattr(self.ui_manager, '_power_off_ts', 0.0) > 0.0
+                    )
+                    is_trans_anim = getattr(self.ui_manager, '_trans_prev_img', None) is not None
+                    is_toast_anim = bool(getattr(self.ui_manager, '_toast_fading', False))
                     # Comment (invariant): When only text marquees are active in 1-bit mode (not needs_render, no transition/toast/vertical smooth-scroll), phase-lock wakeups directly to Display's 51.73Hz (19.331ms) PLL grid (_marq_grid_t) instead of waking asynchronously at 120Hz (8.33ms), eliminating 2-2-3 pulldown judder and wasted 0px compositor passes when two marquees scroll simultaneously.
                     cur_app = getattr(self.ui_manager, 'current_app', None)
                     anim_px = getattr(cur_app, '_anim_scroll_px', None)
@@ -219,15 +235,22 @@ class OSKernel:
                         tgt_idx = getattr(cur_app, 'scroll_offset', getattr(cur_app, 'top_index', 0))
                         row_h = getattr(getattr(cur_app, 'layout', None), 'font_h', 12)
                         is_vscroll = abs(float(anim_px) - float(tgt_idx * row_h)) > 0.35
+                    dock_obj = getattr(cur_app, 'dock', cur_app)
+                    anim_pos = getattr(dock_obj, '_anim_pos', None)
+                    is_hscroll = False
+                    if anim_pos is not None:
+                        cur_idx = float(getattr(dock_obj, 'cursor_index', 0))
+                        is_hscroll = abs(cur_idx - float(anim_pos)) > 0.01
+                    is_ui_anim = is_vscroll or is_hscroll or is_crt_anim or is_trans_anim or is_toast_anim
+                    frame_interval = 0.008 if is_ui_anim else getattr(self.ui_manager, 'frame_interval', 0.05)
                     mq_slots = getattr(self.display, '_marquee_slots', None)
                     grid_t = getattr(self.display, '_marq_grid_t', None)
                     pure_marquee = (
                         not self.ui_manager.needs_render
+                        and not is_ui_anim
                         and has_marquee
                         and bool(mq_slots)
                         and grid_t is not None
-                        and not is_vscroll
-                        and getattr(self.ui_manager, '_trans_prev_img', None) is None
                         and getattr(self.ui_manager, '_toast_message', None) is None
                         and getattr(self.ui_manager, 'active_overlay', None) is None
                     )
@@ -243,21 +266,22 @@ class OSKernel:
                         next_grid = getattr(self.display, '_marq_grid_t', current_time)
                         rem = (next_grid + eff_period) - time.monotonic()
                         await asyncio.sleep(max(0.0006, min(0.025, rem - 0.00035)))
-                    elif is_vscroll and shm_m is not None:
-                        # Comment (invariant): In 1-bit mode (pwm_m == 0), Core-1 increments shm[20:24] immediately upon latching shm_ver before its ~12ms 6-page I2C0 flush; triggering composite_frame right after shm[20:24] increments pipelines CPU render during the I2C0 flush with zero dropped frames and zero 4ms queue timeouts.
+                    elif is_ui_anim and shm_m is not None:
+                        # Comment (invariant): In 1-bit mode (pwm_m == 0), Core-1 increments shm[20:24] immediately upon latching shm_ver before its I2C0 flush; pipelining composite_frame on hw_tk != last_v_tk drives CRT on/off, transitions, horizontal dock/recent glides, toast fades, and smooth scroll at full ~120 FPS hardware latch rate.
                         hw_tk = int.from_bytes(shm_m[20:24], "little")
                         last_v_tk = getattr(self, '_last_vscroll_hw_tk', -1)
+                        max_gap = 0.010 if (is_crt_anim or is_trans_anim or is_hscroll) else 0.020
                         if (
                             self.ui_manager.needs_render
                             or hw_tk != last_v_tk
-                            or (current_time - self.ui_manager.last_render_time) >= 0.020
+                            or (current_time - self.ui_manager.last_render_time) >= max_gap
                         ):
                             self._last_vscroll_hw_tk = hw_tk
                             self.ui_manager.last_render_time = current_time
                             await self.ui_manager.composite_frame()
-                            await asyncio.sleep(0.0012)
-                        else:
                             await asyncio.sleep(0.0008)
+                        else:
+                            await asyncio.sleep(0.0006)
                     else:
                         elapsed_f = current_time - self.ui_manager.last_render_time
                         if elapsed_f >= frame_interval and self.display.frame_queue.empty():

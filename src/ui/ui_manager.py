@@ -1463,15 +1463,18 @@ class UIManager:
     def _render_universal_toast(self):
         msg = self._toast_message
         if not msg:
+            self._toast_fading = False
             return
         now = time.monotonic()
         is_min = self.is_minimal_ui()
+        self._toast_fading = False
         # Comment (invariant): Universal Blocking-Toast Auto-Clear — legacy apps (IR Wi-Fi Restore/Disable, Bluetooth, Hotspot, CrudListApp) reset `self.is_working = False` or call `switch_app()` in `finally:` without calling `ui.clear_toast()`; auto-clearing whenever the spawning owner is no longer working or no longer mounted eliminates stuck blocking toasts across the entire OS!
         if self._toast_blocking:
             owner = self._toast_owner
             if now >= self._toast_expire_ts or (
                 owner is not None and (owner is not self.current_app or not getattr(owner, "is_working", True))
             ):
+                self._toast_fading = False
                 self.clear_toast()
                 return
             if is_min:
@@ -1479,9 +1482,11 @@ class UIManager:
             else:
                 alpha = min(1.0, (now - self._toast_birth_ts) / 0.14) if (now - self._toast_birth_ts) < 0.14 else 1.0
                 if alpha < 1.0:
+                    self._toast_fading = True
                     self.display.has_active_marquee = True
         else:
             if now >= self._toast_expire_ts:
+                self._toast_fading = False
                 self.clear_toast()
                 return
             if is_min:
@@ -1491,9 +1496,11 @@ class UIManager:
                 rem = self._toast_expire_ts - now
                 if age < 0.14:
                     alpha = max(0.15, age / 0.14)
+                    self._toast_fading = True
                     self.display.has_active_marquee = True
                 elif rem < 0.28:
                     alpha = max(0.08, rem / 0.28)
+                    self._toast_fading = True
                     self.display.has_active_marquee = True
                 else:
                     alpha = 1.0
@@ -1625,7 +1632,7 @@ class UIManager:
                 if has_fg_in or has_pl_in:
                     from PIL import Image, ImageChops
                     if has_fg_in:
-                        g_in1 = Image.frombytes("L", (128, 64), bytes(fg_in[1])).point(lambda p: 255 if p >= 64 else 0, mode="1")
+                        g_in1 = Image.frombytes("L", (128, 64), bytes(fg_in[1])).point(lambda p: 255 if p >= 64 else 0).convert("1")
                         self.display.image.paste(ImageChops.lighter(self.display.image, g_in1))
                     else:
                         p1 = planes_in[0] if getattr(planes_in[0], "mode", None) == "1" else planes_in[0].convert("1")
@@ -1705,8 +1712,12 @@ class UIManager:
         if self.is_minimal_ui():
             self._power_on_ts = 0.0
         pon_ts = getattr(self, "_power_on_ts", 0.0)
-        if pon_ts > 0.0:
-            dur_on = getattr(self, "_power_on_dur", 0.20)
+        if pon_ts != 0.0:
+            # Comment (invariant): Latch _power_on_ts on the FIRST rendered awake frame (when pon_ts < 0.0) so event-loop scheduling or SH1106 charge-pump startup never consumes the animation before frame 1 draws.
+            if pon_ts < 0.0:
+                pon_ts = time.monotonic()
+                self._power_on_ts = pon_ts
+            dur_on = getattr(self, "_power_on_dur", 0.26)
             el_on = time.monotonic() - pon_ts
             if el_on >= dur_on:
                 self._power_on_ts = 0.0
@@ -1724,7 +1735,7 @@ class UIManager:
                 if has_fg_w or has_pl_w:
                     from PIL import Image, ImageChops
                     if has_fg_w:
-                        g_w1 = Image.frombytes("L", (128, 64), bytes(fg_w[1])).point(lambda p: 255 if p >= 64 else 0, mode="1")
+                        g_w1 = Image.frombytes("L", (128, 64), bytes(fg_w[1])).point(lambda p: 255 if p >= 64 else 0).convert("1")
                         self.display.image.paste(ImageChops.lighter(self.display.image, g_w1))
                     else:
                         p1 = pl_w[0] if getattr(pl_w[0], "mode", None) == "1" else pl_w[0].convert("1")
@@ -1734,14 +1745,14 @@ class UIManager:
                     self.display._pwm_gray_planes = None
                     self.display._pwm_rects = []
                 u_on = max(0.0, min(1.0, el_on / dur_on))
-                p_on = 1.0 - ((1.0 - u_on) ** 3)
+                p_on = u_on * u_on * (3.0 - 2.0 * u_on)
                 self.display.has_active_marquee = True
-                if p_on < 0.30:
-                    hw = max(2, int(round(64.0 * (p_on / 0.30))))
+                if p_on < 0.32:
+                    hw = max(2, int(round(64.0 * (p_on / 0.32))))
                     self.display.draw.rectangle((0, 0, 127, 63), fill=0)
                     self.display.draw.rectangle((max(0, 64 - hw), 31, min(127, 64 + hw), 32), fill=1)
                 else:
-                    v_on = (p_on - 0.30) / 0.70
+                    v_on = (p_on - 0.32) / 0.68
                     hh = max(1, int(round(32.0 * v_on)))
                     y0, y1 = max(0, 32 - hh), min(64, 32 + hh)
                     band = self.display.image.crop((0, y0, 128, y1))
@@ -1845,7 +1856,7 @@ class UIManager:
             return base_1
         fg = getattr(self.display, "_fast_gray_frame", None)
         if fg is not None and len(fg) >= 2 and isinstance(fg[1], (bytes, bytearray)) and len(fg[1]) == 8192:
-            g_1 = Image.frombytes("L", (128, 64), bytes(fg[1])).point(lambda p: 255 if p >= 64 else 0, mode="1")
+            g_1 = Image.frombytes("L", (128, 64), bytes(fg[1])).point(lambda p: 255 if p >= 64 else 0).convert("1")
             return ImageChops.lighter(base_1, g_1)
         planes = getattr(self.display, "_pwm_gray_planes", None)
         if planes and len(planes) >= 2 and planes[0] is not None and planes[1] is not None:
@@ -1864,6 +1875,8 @@ class UIManager:
             self.clear_toast()
 
         # Snapshot current 1-bit frame for reversible App Launch / Screen Lock / Unlock transition (unless set to 'off')
+        tr_override = getattr(self, "_next_trans_override", None)
+        self._next_trans_override = None
         tr_cfg = "off" if self.is_minimal_ui() else self.db.get_setting("ui_transition_fx", "iris")
         if tr_cfg == "off" or getattr(self, "is_screen_off", False):
             self._trans_prev_img = None
@@ -1871,8 +1884,12 @@ class UIManager:
             try:
                 self._trans_prev_img = self._capture_transition_1bit()
                 self._trans_start_ts = time.monotonic()
-                self._trans_kind = tr_cfg
-                self._trans_dur = 0.24 if (app_id == "lock_screen" or previous_app_id == "lock_screen") else 0.16
+                if tr_override is not None:
+                    self._trans_kind = str(tr_override[0])
+                    self._trans_dur = float(tr_override[1])
+                else:
+                    self._trans_kind = tr_cfg
+                    self._trans_dur = 0.24 if (app_id == "lock_screen" or previous_app_id == "lock_screen") else 0.16
             except Exception:
                 self._trans_prev_img = None
 
@@ -1977,8 +1994,8 @@ class UIManager:
                             await self.switch_app('lock_screen')
                         tr_cfg = "off" if self.is_minimal_ui() else self.db.get_setting("ui_transition_fx", "iris")
                         if tr_cfg != "off":
-                            self._power_on_ts = time.monotonic()
-                            self._power_on_dur = 0.20
+                            self._power_on_ts = -1.0
+                            self._power_on_dur = 0.26
                             self._trans_prev_img = None
                         if hasattr(self, 'power_monitor') and self.power_monitor:
                             self.power_monitor.notify_screen_wake()
