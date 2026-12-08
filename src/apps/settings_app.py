@@ -1213,6 +1213,7 @@ class SettingsApp(ListMenuApp):
                 },
                 {
                     "name": "Animations & UX",
+                    "suffix": "Min" if min_on else "",
                     "end_indicator": ">",
                     "action": lambda: self._open_submenu("ui_ux_cfg")
                 },
@@ -1229,46 +1230,51 @@ class SettingsApp(ListMenuApp):
             ]
         elif self.current_menu == "ui_ux_cfg":
             self.title = "Animations & UX"
+            min_on = self.db.get_setting("ui_minimal_mode", "0") == "1"
             ln_style = self.db.get_setting("ui_launcher_style", "modern")
-            ln_lbl = "Minimal List" if ln_style == "minimal" else "Modern Dock ★"
+            ln_lbl = "Min Mode" if min_on else ("Minimal List" if ln_style == "minimal" else "Modern Dock ★")
             rc_style = self.db.get_setting("ui_recent_style", "modern")
-            rc_lbl = "Classic List" if rc_style == "minimal" else "Live Cards ★"
+            rc_lbl = "Min Mode" if min_on else ("Classic List" if rc_style == "minimal" else "Live Cards ★")
             tr_fx = self.db.get_setting("ui_transition_fx", "iris")
-            tr_lbl = {"iris": "Portal ★", "bayer": "Bayer", "curtain": "Curtain", "off": "Off"}.get(tr_fx, "Portal ★")
+            tr_lbl = "Min Mode" if min_on else {"iris": "Portal ★", "bayer": "Bayer", "curtain": "Curtain", "off": "Off"}.get(tr_fx, "Portal ★")
             scn_scr = self.db.get_setting("ui_scene_scroll", "1") != "0"
-            scn_lbl = "Slide ★" if scn_scr else "Instant"
+            scn_lbl = "Min Mode" if min_on else ("Slide ★" if scn_scr else "Instant")
             sm_scr = self.db.get_setting("ui_smooth_scroll", "1") != "0"
-            sm_lbl = "Smooth ★" if sm_scr else "Instant"
+            sm_lbl = "Min Mode" if min_on else ("Smooth ★" if sm_scr else "Instant")
+            # Comment (invariant): When Minimal Mode is enabled, UIManager.is_minimal_ui() overrides all 5 style/animation keys; warn instead of mutating shadowed settings.
+            def _min_locked(_d=1):
+                if hasattr(self.ui, "show_toast"):
+                    self.ui.show_toast("Minimal Mode is On", duration=1.2)
             items = [
                 {
                     "name": "App Launcher",
                     "suffix": ln_lbl,
-                    "action": lambda: self._cycle_db_opts("ui_launcher_style", ["modern", "minimal"], "modern", 1),
-                    "on_tune": lambda d: self._cycle_db_opts("ui_launcher_style", ["modern", "minimal"], "modern", d)
+                    "action": _min_locked if min_on else (lambda: self._cycle_db_opts("ui_launcher_style", ["modern", "minimal"], "modern", 1)),
+                    "on_tune": _min_locked if min_on else (lambda d: self._cycle_db_opts("ui_launcher_style", ["modern", "minimal"], "modern", d))
                 },
                 {
                     "name": "Recent Style",
                     "suffix": rc_lbl,
-                    "action": lambda: self._cycle_db_opts("ui_recent_style", ["modern", "minimal"], "modern", 1),
-                    "on_tune": lambda d: self._cycle_db_opts("ui_recent_style", ["modern", "minimal"], "modern", d)
+                    "action": _min_locked if min_on else (lambda: self._cycle_db_opts("ui_recent_style", ["modern", "minimal"], "modern", 1)),
+                    "on_tune": _min_locked if min_on else (lambda d: self._cycle_db_opts("ui_recent_style", ["modern", "minimal"], "modern", d))
                 },
                 {
                     "name": "Screen Trans",
                     "suffix": tr_lbl,
-                    "action": lambda: self._cycle_db_opts("ui_transition_fx", ["iris", "bayer", "curtain", "off"], "iris", 1),
-                    "on_tune": lambda d: self._cycle_db_opts("ui_transition_fx", ["iris", "bayer", "curtain", "off"], "iris", d)
+                    "action": _min_locked if min_on else (lambda: self._cycle_db_opts("ui_transition_fx", ["iris", "bayer", "curtain", "off"], "iris", 1)),
+                    "on_tune": _min_locked if min_on else (lambda d: self._cycle_db_opts("ui_transition_fx", ["iris", "bayer", "curtain", "off"], "iris", d))
                 },
                 {
                     "name": "Scene Scroll",
                     "suffix": scn_lbl,
-                    "action": lambda: self._cycle_db_opts("ui_scene_scroll", ["1", "0"], "1", 1),
-                    "on_tune": lambda d: self._cycle_db_opts("ui_scene_scroll", ["1", "0"], "1", d)
+                    "action": _min_locked if min_on else (lambda: self._cycle_db_opts("ui_scene_scroll", ["1", "0"], "1", 1)),
+                    "on_tune": _min_locked if min_on else (lambda d: self._cycle_db_opts("ui_scene_scroll", ["1", "0"], "1", d))
                 },
                 {
                     "name": "Menu Scroll",
                     "suffix": sm_lbl,
-                    "action": lambda: self._cycle_db_opts("ui_smooth_scroll", ["1", "0"], "1", 1),
-                    "on_tune": lambda d: self._cycle_db_opts("ui_smooth_scroll", ["1", "0"], "1", d)
+                    "action": _min_locked if min_on else (lambda: self._cycle_db_opts("ui_smooth_scroll", ["1", "0"], "1", 1)),
+                    "on_tune": _min_locked if min_on else (lambda d: self._cycle_db_opts("ui_smooth_scroll", ["1", "0"], "1", d))
                 },
                 {
                     "name": "Scroll Speed",
