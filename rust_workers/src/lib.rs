@@ -2139,7 +2139,8 @@ pub unsafe extern "C" fn flush_i2c0_fs_pwm_spans(
         for x in 0..128usize {
             if c_pg[x] != p_pg[x] {
                 if !in_sp { in_sp = true; x0 = x; last_nz = x; }
-                else if x - last_nz <= 10 { last_nz = x; }
+                // Comment (optimization): On mv64xxx_i2c @ 800kHz, a new SH1106 span costs 7 wire bytes + 2 START/STOP IRQs (~13 byte-times); bridging <=13B gaps (and <=16B when >16 msgs) lowers avgM and peak ph0 io.
+                else if x - last_nz <= 13 { last_nz = x; }
                 else {
                     if span_cnt < 64 { spans[span_cnt] = (p as u8, x0 as u8, last_nz as u8); span_cnt += 1; }
                     x0 = x; last_nz = x;
@@ -2156,7 +2157,7 @@ pub unsafe extern "C" fn flush_i2c0_fs_pwm_spans(
                 if g < best_g { best_g = g; best_i = i; }
             }
         }
-        if best_i >= span_cnt || best_g > 12 { break; }
+        if best_i >= span_cnt || best_g > 16 { break; }
         spans[best_i].2 = spans[best_i + 1].2;
         for k in (best_i + 1)..(span_cnt - 1) { spans[k] = spans[k + 1]; }
         span_cnt -= 1;
