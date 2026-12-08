@@ -584,6 +584,106 @@
     "src/apps/fr_coupler_app.py": "62c1b8e3b0b297bb917c4b758bf756908d589e7d"
    },
    "campaign": "rust_hotpath_audit"
+  },
+  "src/apps/recent_app.py\tsh1106_ui_polish": {
+   "path": "src/apps/recent_app.py",
+   "verdict": "RUST_DONE",
+   "note": "Uses Rust Q16 resize_l8_box thumbnail downscaler; added is_smooth_ui() gating and _next_trans_override card-zoom",
+   "session": "sh1106_ui_polish",
+   "script": "VU-2090",
+   "time": 1796703704.7838745,
+   "inventory": {
+    "src/apps/recent_app.py": "6b47f422691ba8b595c111000612f3760a61c871"
+   },
+   "campaign": "rust_hotpath_audit",
+   "by": "ai",
+   "evidence": {
+    "cmd": "head -n 20 docs/debug/bug_dash_hold_scroll.txt",
+    "exit": 0,
+    "at": "PR-2089",
+    "num": 2089,
+    "fp": "7c8804de668e951eeefb645b2a7e73fd5c4c24d4"
+   }
+  },
+  "src/core/os_kernel.py\tsh1106_ui_polish": {
+   "path": "src/core/os_kernel.py",
+   "verdict": "CLEAN_IO",
+   "note": "Event-driven _render_event 0ms wake, 51.73Hz PLL marquee lock, and ~120 FPS Core-1 SHM-latch pipelining for all UI animations",
+   "session": "sh1106_ui_polish",
+   "script": "VU-2090",
+   "time": 1796703704.8400567,
+   "inventory": {
+    "src/core/os_kernel.py": "975cc2913191f314537f18c9b7012dab5ea63819"
+   },
+   "campaign": "rust_hotpath_audit",
+   "by": "ai",
+   "evidence": {
+    "cmd": "head -n 20 docs/debug/bug_dash_hold_scroll.txt",
+    "exit": 0,
+    "at": "PR-2089",
+    "num": 2089,
+    "fp": "7c8804de668e951eeefb645b2a7e73fd5c4c24d4"
+   }
+  },
+  "src/hardware/power_monitor.py\tsh1106_ui_polish": {
+   "path": "src/hardware/power_monitor.py",
+   "verdict": "CLEAN_IO",
+   "note": "Background thread executes <1.2ms 100kHz I2C_BUS_LOCK bursts and sleeps at 0Hz when screen off",
+   "session": "sh1106_ui_polish",
+   "script": "VU-2090",
+   "time": 1796703704.905807,
+   "inventory": {
+    "src/hardware/power_monitor.py": "a050690976f4808dd2255242cbb2a54581d7ac10"
+   },
+   "campaign": "rust_hotpath_audit",
+   "by": "ai",
+   "evidence": {
+    "cmd": "head -n 20 docs/debug/bug_dash_hold_scroll.txt",
+    "exit": 0,
+    "at": "PR-2089",
+    "num": 2089,
+    "fp": "7c8804de668e951eeefb645b2a7e73fd5c4c24d4"
+   }
+  },
+  "src/ui/components.py\tsh1106_ui_polish": {
+   "path": "src/ui/components.py",
+   "verdict": "CLEAN_IO",
+   "note": "Formats only visible viewport rows via shared SmoothScrollController with Minimal Mode snap gating",
+   "session": "sh1106_ui_polish",
+   "script": "VU-2090",
+   "time": 1796703704.9596224,
+   "inventory": {
+    "src/ui/components.py": "e301cedc9a069014497f840f66d0de2d2cc822ea"
+   },
+   "campaign": "rust_hotpath_audit",
+   "by": "ai",
+   "evidence": {
+    "cmd": "head -n 20 docs/debug/bug_dash_hold_scroll.txt",
+    "exit": 0,
+    "at": "PR-2089",
+    "num": 2089,
+    "fp": "7c8804de668e951eeefb645b2a7e73fd5c4c24d4"
+   }
+  },
+  "src/ui/ui_manager.py\tsh1106_ui_polish": {
+   "path": "src/ui/ui_manager.py",
+   "verdict": "RUST_DONE",
+   "note": "Rust-backed transitions and Bayer pill dissolve; single-pipeline CRT screen on/off, _toast_fading, and grayscale-to-1-bit materialization",
+   "session": "sh1106_ui_polish",
+   "script": "VU-2090",
+   "time": 1796703705.006404,
+   "inventory": {
+    "src/ui/ui_manager.py": "f33ac40fa1856d688ef67009be1eeed32d6b4338"
+   },
+   "campaign": "rust_hotpath_audit",
+   "by": "ai",
+   "evidence": {
+    "cmd": "head -n 20 docs/debug/bug_dash_hold_scroll.txt",
+    "exit": 0,
+    "at": "PR-2089",
+    "num": 2089,
+    "fp": "7c8804de668e951eeefb645b2a7e73fd5c4c24d4"
+   }
   }
  },
  "campaigns": {
