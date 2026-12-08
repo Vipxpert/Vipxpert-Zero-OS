@@ -93,6 +93,7 @@ class UIManager:
         self._transp_lock = asyncio.Lock()
 
         # Restore lock state from DB on boot
+        self.is_screen_off = False
         if self.db.get_setting("is_locked", "True") == "True":
             self.current_app_id = 'lock_screen'
 
@@ -1546,6 +1547,42 @@ class UIManager:
         self.display.clear()
         t_c1 = time.monotonic()
 
+        # 0. Single-Pipeline CRT Screen-Off Collapse (Owned solely by composite_frame so OSKernel never strobes full frames)
+        poff_ts = getattr(self, "_power_off_ts", 0.0)
+        if poff_ts > 0.0:
+            dur_off = getattr(self, "_power_off_dur", 0.18)
+            el_off = time.monotonic() - poff_ts
+            if self.is_minimal_ui() or el_off >= dur_off:
+                if not self.is_minimal_ui():
+                    await self.display.show()
+                self._power_off_ts = 0.0
+                self._power_off_snap = None
+                post_lock = getattr(self, "_power_off_post_lock", False)
+                self._power_off_post_lock = False
+                await self._finalize_screen_sleep(post_lock=post_lock)
+                self.needs_render = False
+                return
+            snap = getattr(self, "_power_off_snap", None)
+            u_off = max(0.0, min(1.0, el_off / dur_off))
+            self.display.has_active_marquee = True
+            if u_off < 0.65 and snap is not None:
+                v_off = u_off / 0.65
+                ev = v_off * v_off * (3.0 - 2.0 * v_off)
+                hh = max(1, int(round(32.0 * (1.0 - ev))))
+                y0, y1 = 32 - hh, 32 + hh
+                scaled = snap.resize((128, max(1, y1 - y0)))
+                self.display.image.paste(scaled, (0, y0))
+                self.display.draw.line((0, max(0, y0), 127, max(0, y0)), fill=1)
+                self.display.draw.line((0, min(63, y1 - 1), 127, min(63, y1 - 1)), fill=1)
+            else:
+                h_u = max(0.0, (u_off - 0.65) / 0.35)
+                eh = h_u * h_u
+                hw = max(1, int(round(64.0 * (1.0 - eh))))
+                self.display.draw.rectangle((max(0, 64 - hw), 31, min(127, 64 + hw), 32), fill=1)
+            await self.display.show()
+            self.needs_render = False
+            return
+
         # 1. Base Layer (Guarded so a scene render error never crashes OSKernel._main_loop)
         if self.current_app and hasattr(self.current_app, '_draw_state'):
             try:
@@ -1566,7 +1603,7 @@ class UIManager:
                 traceback.print_exc()
 
         # 2.5 Reversible App Launch & Screen Lock Transition Layer ('iris' ★ / 'bayer' / 'curtain' / 'off')
-        if self.is_minimal_ui():
+        if self.is_minimal_ui() or getattr(self, "_power_on_ts", 0.0) > 0.0:
             self._trans_prev_img = None
         prev_im = getattr(self, "_trans_prev_img", None)
         if prev_im is not None:
@@ -1663,6 +1700,56 @@ class UIManager:
                     self.display.image.paste(new_crop, (max(0, ix0), max(0, iy0)))
                     if 2 < hw < 63 and 2 < hh < 31:
                         self.display.draw.rectangle((ix0, iy0, ix1 - 1, iy1 - 1), outline=1)
+
+        # 2.6 CRT Screen-On Wake Expansion Layer (Gated off in Minimal Mode)
+        if self.is_minimal_ui():
+            self._power_on_ts = 0.0
+        pon_ts = getattr(self, "_power_on_ts", 0.0)
+        if pon_ts > 0.0:
+            dur_on = getattr(self, "_power_on_dur", 0.20)
+            el_on = time.monotonic() - pon_ts
+            if el_on >= dur_on:
+                self._power_on_ts = 0.0
+            else:
+                fg_w = getattr(self.display, "_fast_gray_frame", None)
+                pl_w = getattr(self.display, "_pwm_gray_planes", None)
+                has_fg_w = (
+                    fg_w is not None
+                    and len(fg_w) >= 2
+                    and fg_w[0] == getattr(self.display, "_frame_seq", 0)
+                    and isinstance(fg_w[1], (bytes, bytearray))
+                    and len(fg_w[1]) == 8192
+                )
+                has_pl_w = bool(pl_w and len(pl_w) >= 2 and pl_w[0] is not None and pl_w[1] is not None)
+                if has_fg_w or has_pl_w:
+                    from PIL import Image, ImageChops
+                    if has_fg_w:
+                        g_w1 = Image.frombytes("L", (128, 64), bytes(fg_w[1])).point(lambda p: 255 if p >= 64 else 0, mode="1")
+                        self.display.image.paste(ImageChops.lighter(self.display.image, g_w1))
+                    else:
+                        p1 = pl_w[0] if getattr(pl_w[0], "mode", None) == "1" else pl_w[0].convert("1")
+                        p2 = pl_w[1] if getattr(pl_w[1], "mode", None) == "1" else pl_w[1].convert("1")
+                        self.display.image.paste(ImageChops.lighter(self.display.image, ImageChops.lighter(p1, p2)))
+                    self.display._fast_gray_frame = None
+                    self.display._pwm_gray_planes = None
+                    self.display._pwm_rects = []
+                u_on = max(0.0, min(1.0, el_on / dur_on))
+                p_on = 1.0 - ((1.0 - u_on) ** 3)
+                self.display.has_active_marquee = True
+                if p_on < 0.30:
+                    hw = max(2, int(round(64.0 * (p_on / 0.30))))
+                    self.display.draw.rectangle((0, 0, 127, 63), fill=0)
+                    self.display.draw.rectangle((max(0, 64 - hw), 31, min(127, 64 + hw), 32), fill=1)
+                else:
+                    v_on = (p_on - 0.30) / 0.70
+                    hh = max(1, int(round(32.0 * v_on)))
+                    y0, y1 = max(0, 32 - hh), min(64, 32 + hh)
+                    band = self.display.image.crop((0, y0, 128, y1))
+                    self.display.draw.rectangle((0, 0, 127, 63), fill=0)
+                    self.display.image.paste(band, (0, y0))
+                    if hh < 31:
+                        self.display.draw.line((0, y0, 127, y0), fill=1)
+                        self.display.draw.line((0, max(0, y1 - 1), 127, max(0, y1 - 1)), fill=1)
 
         # 3. Universal Top-Z Toast Layer (Shared by all menus, apps, and Lock Screen scenes)
         self._render_universal_toast()
@@ -1834,6 +1921,37 @@ class UIManager:
             elif hasattr(self.current_app, 'update'):
                 await self.current_app.update()
 
+    async def _finalize_screen_sleep(self, post_lock: bool = False):
+        """Powers down the OLED panel, freezes the active app, and mounts LockScreenApp when requested."""
+        self.display.sleep()
+        self.is_screen_off = True
+        if post_lock:
+            self.db.set_setting("is_locked", "True")
+            if getattr(self.active_apps.get("lock_screen"), "standalone_scene", None) is not None:
+                await self.destroy_app("lock_screen")
+            await self.switch_app("lock_screen")
+        else:
+            if self.current_app and self.current_app_id != "lock_screen" and hasattr(self.current_app, "freeze"):
+                await self.current_app.freeze()
+            if self.current_app and hasattr(self.current_app, "on_screen_sleep"):
+                await self.current_app.on_screen_sleep()
+
+    async def sleep_screen(self, post_lock: bool = False):
+        """Schedules a single-pipeline 0.18s CRT beam collapse in composite_frame (or sleeps immediately in Minimal Mode)."""
+        if getattr(self, "is_screen_off", False) or getattr(self, "_power_off_ts", 0.0) > 0.0:
+            return
+        self._power_on_ts = 0.0
+        self._trans_prev_img = None
+        tr_cfg = "off" if self.is_minimal_ui() else self.db.get_setting("ui_transition_fx", "iris")
+        if tr_cfg == "off" or getattr(self.display, "is_asleep", False):
+            await self._finalize_screen_sleep(post_lock=post_lock)
+            return
+        self._power_off_snap = self._capture_transition_1bit()
+        self._power_off_ts = time.monotonic()
+        self._power_off_dur = 0.18
+        self._power_off_post_lock = bool(post_lock)
+        self.request_render()
+
     async def inject_key(self, event_tuple):
         """Routes Time-Aware key events (action, char) and handles global OS intercepts."""
         try:
@@ -1841,11 +1959,27 @@ class UIManager:
             self.poke_activity()
 
             # --- STRICT WAKE & HEADLESS PASSTHROUGH ---
-            if getattr(self, 'is_screen_off', False):
+            if getattr(self, 'is_screen_off', False) or getattr(self, '_power_off_ts', 0.0) > 0.0:
                 if char == '*':
                     if action == 'DOWN':
-                        self.display.wake()
+                        was_collapsing = getattr(self, '_power_off_ts', 0.0) > 0.0
+                        was_post_lock = bool(getattr(self, '_power_off_post_lock', False))
+                        self._power_off_ts = 0.0
+                        self._power_off_snap = None
+                        self._power_off_post_lock = False
+                        if not was_collapsing:
+                            self.display.wake()
                         self.is_screen_off = False
+                        if was_collapsing and was_post_lock and self.current_app_id != 'lock_screen':
+                            self.db.set_setting("is_locked", "True")
+                            if getattr(self.active_apps.get('lock_screen'), 'standalone_scene', None) is not None:
+                                await self.destroy_app('lock_screen')
+                            await self.switch_app('lock_screen')
+                        tr_cfg = "off" if self.is_minimal_ui() else self.db.get_setting("ui_transition_fx", "iris")
+                        if tr_cfg != "off":
+                            self._power_on_ts = time.monotonic()
+                            self._power_on_dur = 0.20
+                            self._trans_prev_img = None
                         if hasattr(self, 'power_monitor') and self.power_monitor:
                             self.power_monitor.notify_screen_wake()
                         if self.current_app is not None:
@@ -1906,10 +2040,7 @@ class UIManager:
                         self._process_pending_overlays()
                         return
                     elif action == 'CLICK':
-                        self.display.sleep()
-                        self.is_screen_off = True
-                        if self.current_app and hasattr(self.current_app, 'on_screen_sleep'):
-                            await self.current_app.on_screen_sleep()
+                        await self.sleep_screen(post_lock=False)
                         return
                 else:
                     if action == 'CLICK':
@@ -1919,12 +2050,7 @@ class UIManager:
                         await self.switch_app('lock_screen')
                         return
                     elif action == 'HOLD':
-                        self.display.sleep()
-                        self.is_screen_off = True
-                        self.db.set_setting("is_locked", "True")
-                        if getattr(self.active_apps.get('lock_screen'), 'standalone_scene', None) is not None:
-                            await self.destroy_app('lock_screen')
-                        await self.switch_app('lock_screen')
+                        await self.sleep_screen(post_lock=True)
                         return
                 return
 
@@ -2255,11 +2381,6 @@ class UIManager:
 
             # Stage 2: Display Sleep
             if t_disp > 0 and elapsed >= t_disp and not getattr(self, 'is_screen_off', False):
-                self.display.sleep()
-                self.is_screen_off = True
-                if self.current_app and self.current_app_id != 'lock_screen' and hasattr(self.current_app, 'freeze'):
-                    await self.current_app.freeze()
-                if self.current_app and hasattr(self.current_app, 'on_screen_sleep'):
-                    await self.current_app.on_screen_sleep()
+                await self.sleep_screen(post_lock=False)
 
             await asyncio.sleep(1.0)
