@@ -209,15 +209,26 @@ class OSKernel:
                 shm_m = getattr(self.display, '_shm', None)
                 pwm_m = int.from_bytes(shm_m[8:12], "little") if shm_m is not None else 0
                 if pwm_m in (1, 2) and shm_m is not None:
-                    # Comment (invariant): When 3-phase PWM is active (pwm_m in (1, 2)), Core-1 latches shm_ver strictly on pwm_phase==2 (incrementing shm[20:24] every 19.33ms); triggering composite_frame immediately after shm[20:24] increments guarantees shm_ver lands ~13ms BEFORE the next 19.33ms latch instead of falling back to the 20Hz frame_interval timer.
+                    # Comment (invariant): When 3-phase PWM is active (pwm_m in (1, 2)), Core-1 latches shm_ver strictly on pwm_phase==2 (incrementing shm[20:24] every 19.33ms); triggering composite_frame immediately after shm[20:24] increments guarantees shm_ver lands ~13ms BEFORE the next 19.33ms latch instead of falling back to the 20Hz frame_interval timer, while waking early on _render_event when needs_render is set eliminates 13-25ms keypress/menu lag.
                     hw_tk = int.from_bytes(shm_m[20:24], "little")
                     last_tk = getattr(self, '_last_vsync_hw_tk', -1)
-                    if hw_tk != last_tk or (current_time - self.ui_manager.last_render_time) >= 0.025:
+                    dt_render = current_time - self.ui_manager.last_render_time
+                    if hw_tk != last_tk or dt_render >= 0.025 or (self.ui_manager.needs_render and dt_render >= 0.008):
                         self._last_vsync_hw_tk = hw_tk
                         self.ui_manager.last_render_time = current_time
                         await self.ui_manager.composite_frame()
                         elapsed_c = time.monotonic() - current_time
-                        await asyncio.sleep(max(0.0008, min(0.013, 0.0165 - elapsed_c)))
+                        sleep_t = max(0.0008, min(0.013, 0.0165 - elapsed_c))
+                        ev_w = getattr(self.ui_manager, '_render_event', None)
+                        if ev_w is not None and not self.ui_manager.needs_render:
+                            ev_w.clear()
+                            if not self.ui_manager.needs_render:
+                                try:
+                                    await asyncio.wait_for(ev_w.wait(), timeout=sleep_t)
+                                except asyncio.TimeoutError:
+                                    pass
+                        elif not self.ui_manager.needs_render:
+                            await asyncio.sleep(sleep_t)
                     else:
                         await asyncio.sleep(0.0007)
                 else:
