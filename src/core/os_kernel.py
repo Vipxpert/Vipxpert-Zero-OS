@@ -295,15 +295,31 @@ class OSKernel:
                             await asyncio.sleep(0.0006)
                     else:
                         elapsed_f = current_time - self.ui_manager.last_render_time
-                        if elapsed_f >= frame_interval and self.display.frame_queue.empty():
-                            if elapsed_f > frame_interval * 2.0:
+                        hw_tk_1b = int.from_bytes(shm_m[20:24], "little") if shm_m is not None else -1
+                        last_v_tk = getattr(self, '_last_vscroll_hw_tk', -1)
+                        # Comment (optimization): In 1-bit/dither mode, pipeline explicit needs_render frames (e.g. 60fps games, input) directly on Core-1 hw_tk latch without waiting for frame_interval, and wait on _render_event so new frames wake composite_frame in 0ms.
+                        hw_ready = (shm_m is not None and self.ui_manager.needs_render and hw_tk_1b != last_v_tk)
+                        if (elapsed_f >= frame_interval or hw_ready) and self.display.frame_queue.empty():
+                            if shm_m is not None:
+                                self._last_vscroll_hw_tk = hw_tk_1b
+                            if hw_ready or elapsed_f > frame_interval * 2.0:
                                 self.ui_manager.last_render_time = current_time
                             else:
                                 self.ui_manager.last_render_time += frame_interval
                             await self.ui_manager.composite_frame()
-                        # Comment (optimization): Sleep directly to the next frame deadline (rem - 0.25ms) instead of rem * 0.85, avoiding 3-4 spurious asyncio wakeups per frame (~400Hz churn at 120 FPS).
+                        # Comment (optimization): Sleep directly to the next frame deadline (rem - 0.25ms) instead of rem * 0.85, avoiding 3-4 spurious asyncio wakeups per frame (~400Hz churn at 120 FPS), and wake immediately on _render_event when a new frame or keypress arrives.
                         rem = frame_interval - (time.monotonic() - self.ui_manager.last_render_time)
-                        await asyncio.sleep(max(0.0006, min(0.015, rem - 0.00025)))
+                        sleep_t = max(0.0004, min(0.015, rem - 0.00025))
+                        ev_w = getattr(self.ui_manager, '_render_event', None)
+                        if ev_w is not None and not self.ui_manager.needs_render:
+                            ev_w.clear()
+                            if not self.ui_manager.needs_render:
+                                try:
+                                    await asyncio.wait_for(ev_w.wait(), timeout=sleep_t)
+                                except asyncio.TimeoutError:
+                                    pass
+                        elif not self.ui_manager.needs_render:
+                            await asyncio.sleep(sleep_t)
             else:
                 # Comment (optimization): Wait on _render_event (bounded by next_marquee_wake or 0.25s) instead of polling at 66.7Hz when the screen is static, preserving 0ms wakeup latency on input/render requests.
                 ev = getattr(self.ui_manager, '_render_event', None)
