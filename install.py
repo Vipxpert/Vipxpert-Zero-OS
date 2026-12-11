@@ -502,6 +502,7 @@ def step_compile_ldac():
             
         write_file('/usr/lib/pkgconfig/ldacBT-dec.pc', pc_content)
         run_cmd("ldconfig")
+        run_cmd("rm -rf /tmp/libldacdec")
         
         print("  -> [OK] LDAC Decoder compiled, forged, and installed.")
 
@@ -540,6 +541,7 @@ def step_compile_lhdcv5():
             Cflags: -I${includedir}/lhdc""")
         write_file('/usr/lib/pkgconfig/lhdcv5.pc', pc_content)
         run_cmd("ldconfig")
+        run_cmd("rm -rf /tmp/lhdcv5_dec")
         print("  -> [OK] LHDC V5 Decoder compiled and installed (/usr/lib/liblhdcv5dec.so).")
 
 def step_compile_pipewire():

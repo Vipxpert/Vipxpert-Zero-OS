@@ -561,6 +561,22 @@ class UIManager:
             self._transp_lock = asyncio.Lock()
 
         async with self._transp_lock:
+            # 0. Guard against WirePlumber falling back to output:stereo-fallback (0 capture sources), which silently starves ICS43434 transparency & mic feed
+            if self.transparency_enabled or self.mic_feed_mode in ("mic", "mix"):
+                chk_src = await asyncio.create_subprocess_shell(
+                    "runuser -u vipxpert -- env XDG_RUNTIME_DIR=/run/user/1000 pactl list short sources 2>/dev/null | grep -q 'alsa_input.platform-soc_ahub0_mach.stereo-fallback'",
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+                )
+                await chk_src.wait()
+                if chk_src.returncode != 0:
+                    print("[UIManager] alsa_input ahub0 source missing; restoring duplex card profile...", flush=True)
+                    p_dup = await asyncio.create_subprocess_shell(
+                        "runuser -u vipxpert -- env XDG_RUNTIME_DIR=/run/user/1000 pactl set-card-profile alsa_card.platform-soc_ahub0_mach output:stereo-fallback+input:stereo-fallback",
+                        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL
+                    )
+                    await p_dup.wait()
+                    await asyncio.sleep(0.4)
+
             # 1. Manage Transparency Loopback (I2S Mic -> Default Sink)
             if self.transparency_enabled:
                 # Verify whether an existing vip_transp_in port is actually alive in PipeWire

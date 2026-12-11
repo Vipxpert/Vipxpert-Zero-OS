@@ -341,10 +341,10 @@ class OSKernel:
                 
                 if sink_name:
                     break
-                # Comment (invariant): If WirePlumber destroyed the ahub0 ALSA sink after a transient hw:0 busy error, toggling the card profile off -> output:stereo-fallback forces WirePlumber to recreate the sink node.
+                # Comment (invariant): If WirePlumber destroyed the ahub0 ALSA sink after a transient hw:0 busy error, toggling the card profile off -> output:stereo-fallback+input:stereo-fallback forces WirePlumber to recreate both the I2S DAC sink and the ICS43434 capture source.
                 if attempt == 1 and "ahub0" in search_term and not rebuilt_ahub_profile:
                     rebuilt_ahub_profile = True
-                    print("[OSKernel] ahub0 sink missing in PipeWire; cycling card profile to self-heal...", flush=True)
+                    print("[OSKernel] ahub0 sink missing in PipeWire; cycling card profile to duplex self-heal...", flush=True)
                     p_off = await asyncio.create_subprocess_shell(
                         "sudo -u vipxpert XDG_RUNTIME_DIR=/run/user/1000 pactl set-card-profile alsa_card.platform-soc_ahub0_mach off",
                         stdout=asyncio.subprocess.DEVNULL,
@@ -353,7 +353,7 @@ class OSKernel:
                     await p_off.communicate()
                     await asyncio.sleep(0.3)
                     p_on = await asyncio.create_subprocess_shell(
-                        "sudo -u vipxpert XDG_RUNTIME_DIR=/run/user/1000 pactl set-card-profile alsa_card.platform-soc_ahub0_mach output:stereo-fallback",
+                        "sudo -u vipxpert XDG_RUNTIME_DIR=/run/user/1000 pactl set-card-profile alsa_card.platform-soc_ahub0_mach output:stereo-fallback+input:stereo-fallback",
                         stdout=asyncio.subprocess.DEVNULL,
                         stderr=asyncio.subprocess.DEVNULL
                     )
