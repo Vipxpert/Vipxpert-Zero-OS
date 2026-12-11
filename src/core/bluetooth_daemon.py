@@ -2,6 +2,7 @@
 from src.core.bluez_avrcp_patch import ensure_bluez_avrcp_patch
 # /vipxpert_minimal_os/src/core/bluetooth_daemon.py
 import asyncio
+import subprocess
 from dbus_next.aio.message_bus import MessageBus
 from dbus_next.constants import BusType
 from dbus_next.service import ServiceInterface, method
@@ -538,14 +539,56 @@ class BluetoothDaemon:
             sco_mtu_val = "60:12" if mic_mode == "msbc" else "48:12"
             subprocess.run(["hciconfig", "hci0", "scomtu", sco_mtu_val], check=False)
 
-            cmd = 'sudo -u vipxpert env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus systemctl --user restart pipewire wireplumber pipewire-pulse'
-            proc = await asyncio.create_subprocess_shell(
-                cmd,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL
-            )
-            await proc.communicate()
-            print(f"[Bluetooth Daemon] FiiO hot-swap executed in 53-no-hearing-protection.conf. Codecs: {codec_string}")
+            prev_mac = self.media_state.get("connected_mac")
+            kernel = getattr(self.ui, 'os_kernel', None)
+            if os.geteuid() == 0:
+                pw_cmd = 'sudo -u vipxpert env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus systemctl --user restart pipewire wireplumber pipewire-pulse'
+                bt_cmd = 'systemctl restart bluetooth'
+            else:
+                pw_cmd = 'env XDG_RUNTIME_DIR=/run/user/1000 DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus systemctl --user restart pipewire wireplumber pipewire-pulse'
+                bt_cmd = 'sudo -n systemctl restart bluetooth'
+
+            if kernel is not None:
+                kernel._bt_recovering = True
+            try:
+                proc_bt = await asyncio.create_subprocess_shell(
+                    bt_cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                _, bt_err = await proc_bt.communicate()
+                if proc_bt.returncode != 0:
+                    print(f"[Bluetooth Daemon] bluetooth restart rc={proc_bt.returncode}: {bt_err.decode(errors='ignore').strip()}", flush=True)
+
+                proc = await asyncio.create_subprocess_shell(
+                    pw_cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE
+                )
+                _, pw_err = await proc.communicate()
+                if proc.returncode != 0:
+                    print(f"[Bluetooth Daemon] pipewire/wireplumber restart rc={proc.returncode}: {pw_err.decode(errors='ignore').strip()}", flush=True)
+
+                if prev_mac:
+                    self.ui.bt_user_disconnected = False
+                    for attempt in range(2):
+                        await asyncio.sleep(2.0 if attempt == 0 else 1.5)
+                        if self.media_state.get("connected_mac") == prev_mac:
+                            break
+                        rec = await asyncio.create_subprocess_exec(
+                            "bluetoothctl", "connect", prev_mac,
+                            stdout=asyncio.subprocess.PIPE,
+                            stderr=asyncio.subprocess.PIPE
+                        )
+                        rec_out, rec_err = await rec.communicate()
+                        if rec.returncode == 0 or self.media_state.get("connected_mac") == prev_mac:
+                            break
+                        msg = (rec_err or rec_out).decode(errors='ignore').strip()
+                        print(f"[Bluetooth Daemon] reconnect attempt {attempt + 1} rc={rec.returncode}: {msg}", flush=True)
+            finally:
+                if kernel is not None:
+                    kernel._bt_recovering = False
+            print(f"[Bluetooth Daemon] FiiO hot-swap executed in 53-no-hearing-protection.conf. Codecs: {codec_string}", flush=True)
         except Exception as e:
             print(f"[Bluetooth Daemon] Codec override failed: {e}")
 

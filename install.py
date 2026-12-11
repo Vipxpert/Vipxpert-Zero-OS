@@ -449,29 +449,28 @@ def _inject_i2s0_audio_overlay():
     print("  -> [OK] Full-Duplex I2S0 Audio overlay with internal pull-downs installed.")
 
 def step_compile_ldac():
-    # NOTE FOR MODDERS (LDAC SINK STATUS):
-    # While anonymix007/libldacdec compiles and links cleanly with PipeWire's bluez5 LDAC decoder plugin
-    # (allowing phones to negotiate A2DP LDAC HQ with the board), LDAC playback is currently SILENT for
-    # unknown reasons (likely floating-point/PCM sample scale or frame header mismatches inside libldacdec).
-    # Keep AAC / aptX HD / SBC-XQ active for daily listening until upstream or a modder resolves the silent output.
+    # NOTE FOR MODDERS (LDAC SINK ARM64 FIX):
+    # libldacdec's transform-shift tables store negative sentinels in plain `char`, which defaults
+    # to unsigned on ARM64 (aarch64) just like Xtensa—causing silent playback unless compiled with
+    # `-fsigned-char` alongside `-mstrict-align -fno-strict-aliasing`.
     if prompt("Check and ensure Sony LDAC codec library (Encoder & Decoder)"):
         # Check if our custom decoder is already installed
         if os.path.exists('/usr/lib/libldacBT_dec.so') and not FORCE_OVERWRITE:
             print("  -> [SKIP] LDAC Decoder is already natively installed.")
             return
             
-        print("  -> LDAC Decoder missing. Compiling anonymix007 LDAC from source...")
+        print("  -> LDAC Decoder missing. Compiling anonymix007 LDAC from source (ARM64 -fsigned-char)...")
         
         # 1. Ensure APT dependencies for both encoder headers and the build tools
         run_cmd("apt-get install -y libldacbt-enc-dev libldacbt-abr-dev libsndfile1-dev libsamplerate0-dev")
         
-        # 2. Build the decoder library with STRICT ARM64 memory alignment to prevent SIGBUS crashes
+        # 2. Build the decoder library with -fsigned-char + strict ARM64 alignment (fixes silent LDAC output & SIGBUS)
         ldac_cmd = (
             "cd /tmp && rm -rf libldacdec && "
             "git clone https://github.com/anonymix007/libldacdec.git && "
             "cd libldacdec && git submodule update --init && "
             "sed -i 's/-march=native//g' Makefile && "
-            "sed -i 's/-O3/-O2 -mstrict-align -fno-strict-aliasing/g' Makefile && "
+            "sed -i 's/-O3/-O2 -fsigned-char -mstrict-align -fno-strict-aliasing/g' Makefile && "
             "make libldacdec.so -j$(nproc)"
         )
         run_cmd(ldac_cmd)
@@ -506,13 +505,50 @@ def step_compile_ldac():
         
         print("  -> [OK] LDAC Decoder compiled, forged, and installed.")
 
+def step_compile_lhdcv5():
+    if prompt("Compile Open-Source LHDC V5 Decoder (WillyBilly06/LHDC-V5-Decoder)"):
+        if os.path.exists('/usr/lib/liblhdcv5dec.so') and not FORCE_OVERWRITE:
+            print("  -> [SKIP] LHDC V5 Decoder is already installed.")
+            return
+
+        print("  -> Compiling LHDC V5 open-source C decoder (up to 192kHz / 24-bit)...")
+        lhdc_cmd = (
+            "cd /tmp && rm -rf lhdcv5_dec && "
+            "git clone --depth 1 https://github.com/WillyBilly06/LHDC-V5-Decoder.git lhdcv5_dec && "
+            "cd lhdcv5_dec && "
+            "SRC_DIR=$( [ -d decoder ] && echo decoder || echo . ) && "
+            "gcc -O2 -fPIC -DLHDC_HOST_BUILD=1 -fsigned-char -mstrict-align -shared "
+            "-I\"$SRC_DIR\" \"$SRC_DIR\"/lhdc_dec.c \"$SRC_DIR\"/lhdc_bit_reader.c "
+            "\"$SRC_DIR\"/lhdc_entropy_dec.c \"$SRC_DIR\"/lhdc_imdct.c "
+            "\"$SRC_DIR\"/lhdc_sns_synth.c \"$SRC_DIR\"/lhdc_tables.c "
+            "\"$SRC_DIR\"/lhdc_diag_config.c -lm -o /usr/lib/liblhdcv5dec.so && "
+            "mkdir -p /usr/include/lhdc && "
+            "cp \"$SRC_DIR\"/lhdc_dec.h /usr/include/lhdc/lhdc_dec.h"
+        )
+        run_cmd(lhdc_cmd)
+
+        import textwrap
+        pc_content = textwrap.dedent("""\
+            prefix=/usr
+            libdir=${prefix}/lib
+            includedir=${prefix}/include
+
+            Name: lhdcv5
+            Description: Open-source LHDC V5 Bluetooth A2DP decoder library
+            Version: 5.0.0
+            Libs: -L${libdir} -llhdcv5dec -lm
+            Cflags: -I${includedir}/lhdc""")
+        write_file('/usr/lib/pkgconfig/lhdcv5.pc', pc_content)
+        run_cmd("ldconfig")
+        print("  -> [OK] LHDC V5 Decoder compiled and installed (/usr/lib/liblhdcv5dec.so).")
+
 def step_compile_pipewire():
     if prompt("Compile PipeWire & WirePlumber from source (Audiophile Codecs)"):
         if not FORCE_OVERWRITE and os.path.exists('/usr/local/bin/pipewire'):
             print("  -> [SKIP] Audiophile PipeWire is already compiled.")
             return
             
-        print("  -> Cloning and compiling PipeWire with LDAC, AAC, and aptX support...")
+        print("  -> Cloning and compiling PipeWire with LDAC, LHDC V5, aptX/HD/LL, Opus, AAC, LC3 support...")
         pw_src_dir = f"/home/{SUDO_USER}/pipewire"
         run_cmd(f"rm -rf {pw_src_dir} && git clone https://gitlab.freedesktop.org/pipewire/pipewire.git {pw_src_dir}", as_user=SUDO_USER)
         
@@ -733,9 +769,350 @@ def step_compile_pipewire():
                     f.write(nas_src.replace(old_nas, new_nas, 1))
                 print("  -> [PATCH] Patched null-audio-sink.c to lock 1024/48000 Hz timer against 8kHz HFP rate drag.")
 
+        # Patch PipeWire's spa/plugins/bluez5/a2dp-codec-lhdc.c to act as an A2DP Sink using liblhdcv5dec.so
+        lhdc_plugin_path = os.path.join(pw_src_dir, "spa/plugins/bluez5/a2dp-codec-lhdc.c")
+        if os.path.exists(lhdc_plugin_path) and os.path.exists("/usr/include/lhdc/lhdc_dec.h"):
+            import textwrap
+            lhdc_sink_c = textwrap.dedent("""\
+                /* Spa A2DP LHDC v5 Sink codec (backed by open-source WillyBilly06/LHDC-V5-Decoder) */
+                #include <unistd.h>
+                #include <stddef.h>
+                #include <stdint.h>
+                #include <stdlib.h>
+                #include <string.h>
+                #include <errno.h>
+                #include <arpa/inet.h>
+                #include <spa/param/audio/format.h>
+                #include <spa/param/audio/format-utils.h>
+                #include <spa/debug/log.h>
+                #include <lhdc_dec.h>
+                #include "rtp.h"
+                #include "media-codecs.h"
+
+                #define LHDCV5_CHANNELS 2
+                #define LHDCV5_FRAME_CONFIG (LHDC_V5_FRAME_LEN_5MS | LHDC_V5_VERSION_1)
+                #define LHDCV5_BITRATE_CONFIG (LHDC_V5_MIN_BITRATE_64K | LHDC_V5_MAX_BITRATE_1000K)
+                #define LHDCV5_FORMAT_CONFIG (LHDC_V5_BIT_FMT_16 | LHDC_V5_BIT_FMT_24)
+
+                static struct spa_log *log_;
+
+                static const struct media_codec_config lhdc_frequencies[] = {
+                    { LHDC_V5_SAMPLING_FREQ_44100, 44100, 3 },
+                    { LHDC_V5_SAMPLING_FREQ_48000, 48000, 2 },
+                    { LHDC_V5_SAMPLING_FREQ_96000, 96000, 1 },
+                    { LHDC_V5_SAMPLING_FREQ_192000, 192000, 0 },
+                };
+
+                struct lhdc_media_payload {
+                #if __BYTE_ORDER == __BIG_ENDIAN
+                    uint8_t frame_count:6;
+                    uint8_t latency:2;
+                #else
+                    uint8_t latency:2;
+                    uint8_t frame_count:6;
+                #endif
+                    uint8_t seq_number;
+                } __attribute__ ((packed));
+
+                struct impl {
+                    lhdc_decoder_t *dec;
+                    void *workspace;
+                    uint32_t sample_rate;
+                    uint32_t bit_depth;
+                    uint32_t sample_bytes;
+                    uint32_t block_bytes;
+                };
+
+                static int codec_fill_caps(const struct media_codec *codec, uint32_t flags,
+                        const struct spa_dict *settings, uint8_t caps[A2DP_MAX_CAPS_SIZE])
+                {
+                    const a2dp_lhdc_v5_t a2dp_lhdc = {
+                        .info = A2DP_VENDOR_INFO_INIT(LHDC_V5_VENDOR_ID, LHDC_V5_CODEC_ID),
+                        .frequency = LHDC_V5_SAMPLING_FREQ_44100 | LHDC_V5_SAMPLING_FREQ_48000 |
+                                     LHDC_V5_SAMPLING_FREQ_96000 | LHDC_V5_SAMPLING_FREQ_192000,
+                        .format = LHDCV5_FORMAT_CONFIG | LHDCV5_BITRATE_CONFIG,
+                        .frame_len = LHDCV5_FRAME_CONFIG,
+                    };
+                    memcpy(caps, &a2dp_lhdc, sizeof(a2dp_lhdc));
+                    return sizeof(a2dp_lhdc);
+                }
+
+                static int codec_select_config(const struct media_codec *codec, uint32_t flags,
+                        const void *caps, size_t caps_size,
+                        const struct media_codec_audio_info *info,
+                        const struct spa_dict *settings, uint8_t config[A2DP_MAX_CAPS_SIZE],
+                        void **config_data)
+                {
+                    a2dp_lhdc_v5_t conf;
+                    int idx;
+                    if (caps_size < sizeof(conf))
+                        return -EINVAL;
+                    memcpy(&conf, caps, sizeof(conf));
+                    if (A2DP_GET_VENDOR_ID(conf.info) != LHDC_V5_VENDOR_ID ||
+                        A2DP_GET_CODEC_ID(conf.info) != LHDC_V5_CODEC_ID)
+                        return -ENOTSUP;
+                    idx = media_codec_select_config(lhdc_frequencies, SPA_N_ELEMENTS(lhdc_frequencies),
+                            conf.frequency, info ? info->rate : A2DP_CODEC_DEFAULT_RATE);
+                    if (idx < 0)
+                        return -ENOTSUP;
+                    conf.frequency = lhdc_frequencies[idx].config;
+                    if (conf.format & LHDC_V5_BIT_FMT_24)
+                        conf.format = (conf.format & ~LHDCV5_FORMAT_CONFIG) | LHDC_V5_BIT_FMT_24;
+                    else if (conf.format & LHDC_V5_BIT_FMT_16)
+                        conf.format = (conf.format & ~LHDCV5_FORMAT_CONFIG) | LHDC_V5_BIT_FMT_16;
+                    else
+                        return -ENOTSUP;
+                    conf.frame_len = LHDCV5_FRAME_CONFIG;
+                    memcpy(config, &conf, sizeof(conf));
+                    return sizeof(conf);
+                }
+
+                static int codec_enum_config(const struct media_codec *codec, uint32_t flags,
+                        const void *caps, size_t caps_size, uint32_t id, uint32_t idx,
+                        struct spa_pod_builder *b, struct spa_pod **param)
+                {
+                    a2dp_lhdc_v5_t conf;
+                    struct spa_pod_frame f[1];
+                    uint32_t position[2] = { SPA_AUDIO_CHANNEL_FL, SPA_AUDIO_CHANNEL_FR };
+                    uint32_t rate = 48000;
+                    enum spa_audio_format fmt = SPA_AUDIO_FORMAT_S16;
+                    if (caps_size < sizeof(conf) || idx > 0)
+                        return 0;
+                    memcpy(&conf, caps, sizeof(conf));
+                    for (size_t i = 0; i < SPA_N_ELEMENTS(lhdc_frequencies); i++) {
+                        if (conf.frequency & lhdc_frequencies[i].config) {
+                            rate = lhdc_frequencies[i].value;
+                            break;
+                        }
+                    }
+                    if (conf.format & LHDC_V5_BIT_FMT_24)
+                        fmt = SPA_AUDIO_FORMAT_S24;
+                    spa_pod_builder_push_object(b, &f[0], SPA_TYPE_OBJECT_Format, id);
+                    spa_pod_builder_add(b,
+                            SPA_FORMAT_mediaType,      SPA_POD_Id(SPA_MEDIA_TYPE_audio),
+                            SPA_FORMAT_mediaSubtype,   SPA_POD_Id(SPA_MEDIA_SUBTYPE_raw),
+                            SPA_FORMAT_AUDIO_format,   SPA_POD_Id(fmt),
+                            SPA_FORMAT_AUDIO_rate,     SPA_POD_Int(rate),
+                            SPA_FORMAT_AUDIO_channels, SPA_POD_Int(LHDCV5_CHANNELS),
+                            SPA_FORMAT_AUDIO_position, SPA_POD_Array(sizeof(uint32_t), SPA_TYPE_Id, 2, position),
+                            0);
+                    *param = spa_pod_builder_pop(b, &f[0]);
+                    return 1;
+                }
+
+                static int codec_validate_config(const struct media_codec *codec, uint32_t flags,
+                        const void *caps, size_t caps_size, struct spa_audio_info *info)
+                {
+                    a2dp_lhdc_v5_t conf;
+                    if (caps_size < sizeof(conf))
+                        return -EINVAL;
+                    memcpy(&conf, caps, sizeof(conf));
+                    if (A2DP_GET_VENDOR_ID(conf.info) != LHDC_V5_VENDOR_ID ||
+                        A2DP_GET_CODEC_ID(conf.info) != LHDC_V5_CODEC_ID)
+                        return -ENOTSUP;
+                    spa_zero(*info);
+                    info->media_type = SPA_MEDIA_TYPE_audio;
+                    info->media_subtype = SPA_MEDIA_SUBTYPE_raw;
+                    info->info.raw.channels = LHDCV5_CHANNELS;
+                    info->info.raw.position[0] = SPA_AUDIO_CHANNEL_FL;
+                    info->info.raw.position[1] = SPA_AUDIO_CHANNEL_FR;
+                    info->info.raw.rate = 0;
+                    for (size_t i = 0; i < SPA_N_ELEMENTS(lhdc_frequencies); i++) {
+                        if (conf.frequency == lhdc_frequencies[i].config) {
+                            info->info.raw.rate = lhdc_frequencies[i].value;
+                            break;
+                        }
+                    }
+                    if (info->info.raw.rate == 0)
+                        return -EINVAL;
+                    if (conf.format & LHDC_V5_BIT_FMT_24)
+                        info->info.raw.format = SPA_AUDIO_FORMAT_S24;
+                    else if (conf.format & LHDC_V5_BIT_FMT_16)
+                        info->info.raw.format = SPA_AUDIO_FORMAT_S16;
+                    else
+                        return -EINVAL;
+                    return 0;
+                }
+
+                static void *codec_init(const struct media_codec *codec, uint32_t flags,
+                        void *config, size_t config_len, const struct spa_audio_info *info,
+                        void *props, size_t mtu)
+                {
+                    struct impl *this;
+                    lhdc_dec_config_t dcfg;
+                    size_t ws_sz;
+                    if (info->media_type != SPA_MEDIA_TYPE_audio ||
+                        info->media_subtype != SPA_MEDIA_SUBTYPE_raw) {
+                        errno = EINVAL;
+                        return NULL;
+                    }
+                    this = calloc(1, sizeof(struct impl));
+                    if (!this)
+                        return NULL;
+                    this->sample_rate = info->info.raw.rate;
+                    this->bit_depth = (info->info.raw.format == SPA_AUDIO_FORMAT_S24) ? 24 : 16;
+                    this->sample_bytes = (this->bit_depth == 24) ? 3 : 2;
+                    memset(&dcfg, 0, sizeof(dcfg));
+                    dcfg.sample_rate = (lhdc_dec_sample_rate_t)this->sample_rate;
+                    dcfg.bit_depth = (lhdc_dec_bitdepth_t)this->bit_depth;
+                    dcfg.frame_duration = LHDC_DEC_FRAME_5MS;
+                    dcfg.channels = LHDCV5_CHANNELS;
+                    ws_sz = lhdc_dec_get_workspace_size(this->sample_rate, LHDC_DEC_FRAME_5MS);
+                    this->workspace = calloc(1, ws_sz);
+                    if (!this->workspace) {
+                        free(this);
+                        errno = ENOMEM;
+                        return NULL;
+                    }
+                    this->dec = lhdc_dec_init(this->workspace, &dcfg);
+                    if (!this->dec) {
+                        free(this->workspace);
+                        free(this);
+                        errno = EIO;
+                        return NULL;
+                    }
+                    this->block_bytes = (this->sample_rate / 200) * LHDCV5_CHANNELS * this->sample_bytes;
+                    return this;
+                }
+
+                static void codec_deinit(void *data)
+                {
+                    struct impl *this = data;
+                    if (this->dec)
+                        lhdc_dec_deinit(this->dec);
+                    free(this->workspace);
+                    free(this);
+                }
+
+                static int codec_get_block_size(void *data)
+                {
+                    struct impl *this = data;
+                    return this->block_bytes;
+                }
+
+                static int codec_start_decode(void *data,
+                        const void *src, size_t src_size, uint16_t *seqnum, uint32_t *timestamp)
+                {
+                    const struct rtp_header *rtp = src;
+                    size_t header_size = sizeof(struct rtp_header) + sizeof(struct lhdc_media_payload);
+                    if (src_size <= header_size)
+                        return -EINVAL;
+                    if (seqnum)
+                        *seqnum = ntohs(rtp->sequence_number);
+                    if (timestamp)
+                        *timestamp = ntohl(rtp->timestamp);
+                    return (int)header_size;
+                }
+
+                static int codec_decode(void *data,
+                        const void *src, size_t src_size,
+                        void *dst, size_t dst_size,
+                        size_t *dst_out)
+                {
+                    struct impl *this = data;
+                    size_t consumed = 0;
+                    uint32_t generated = 0;
+                    uint32_t max_samples = (uint32_t)(dst_size / (LHDCV5_CHANNELS * this->sample_bytes));
+                    lhdc_dec_ret_t ret;
+                    *dst_out = 0;
+                    if (!src || src_size == 0 || max_samples == 0)
+                        return 0;
+                    ret = lhdc_dec_decode_frame(this->dec, (const uint8_t *)src, src_size,
+                            dst, max_samples, &consumed, &generated, NULL);
+                    if (ret != LHDC_DEC_OK) {
+                        if (ret == LHDC_DEC_NEED_MORE_DATA)
+                            return 0;
+                        return -EIO;
+                    }
+                    *dst_out = (size_t)generated * LHDCV5_CHANNELS * this->sample_bytes;
+                    return (int)consumed;
+                }
+
+                static void codec_set_log(struct spa_log *global_log)
+                {
+                    log_ = global_log;
+                }
+
+                const struct media_codec a2dp_codec_lhdc_v5 = {
+                    .id = SPA_BLUETOOTH_AUDIO_CODEC_LHDC_V5,
+                    .kind = MEDIA_CODEC_A2DP,
+                    .codec_id = A2DP_CODEC_VENDOR,
+                    .vendor = { .vendor_id = LHDC_V5_VENDOR_ID, .codec_id = LHDC_V5_CODEC_ID },
+                    .name = "lhdc_v5",
+                    .description = "LHDC v5",
+                    .fill_caps = codec_fill_caps,
+                    .select_config = codec_select_config,
+                    .enum_config = codec_enum_config,
+                    .validate_config = codec_validate_config,
+                    .init = codec_init,
+                    .deinit = codec_deinit,
+                    .get_block_size = codec_get_block_size,
+                    .start_decode = codec_start_decode,
+                    .decode = codec_decode,
+                    .set_log = codec_set_log,
+                };
+
+                MEDIA_CODEC_EXPORT_DEF(
+                    "lhdc",
+                    &a2dp_codec_lhdc_v5
+                );
+            """)
+            write_file(lhdc_plugin_path, lhdc_sink_c)
+            print("  -> [PATCH] Installed open-source LHDC V5 A2DP Sink plugin into spa/plugins/bluez5/a2dp-codec-lhdc.c.")
+
+        # Patch a2dp-codec-ldac.c so A2DP Sink connections (where omtu < 679) never abort codec_init()
+        # with LDACBT_ERR_ILL_MTU_SIZE before ldacBT_init_handle_decode() runs.
+        ldac_plugin_path = os.path.join(pw_src_dir, "spa/plugins/bluez5/a2dp-codec-ldac.c")
+        if os.path.exists(ldac_plugin_path):
+            with open(ldac_plugin_path, "r", encoding="utf-8") as f:
+                ldac_src = f.read()
+            old_ldac_enc = (
+                "\tres = ldacBT_init_handle_encode(this->ldac,\n"
+                "\t\t\tthis->mtu,\n"
+                "\t\t\tthis->eqmid,\n"
+                "\t\t\tconf->channel_mode,\n"
+                "\t\t\tthis->fmt,\n"
+                "\t\t\tthis->frequency);\n"
+                "\tif (res < 0) {\n"
+                "\t\tres = ldacBT_get_error_code(this->ldac);\n"
+                "\t\tspa_log_error(log_, \"LDAC encoder initialization failed: %s (%d)\",\n"
+                "\t\t\t\tldac_strerror(LDACBT_API_ERR(res)), res);\n"
+                "\t\tres = -EIO;\n"
+                "\t\tgoto error;\n"
+                "\t}"
+            )
+            new_ldac_enc = (
+                "\tint enc_mtu = this->mtu < 679 ? 679 : this->mtu;\n"
+                "\tres = ldacBT_init_handle_encode(this->ldac,\n"
+                "\t\t\tenc_mtu,\n"
+                "\t\t\tthis->eqmid,\n"
+                "\t\t\tconf->channel_mode,\n"
+                "\t\t\tthis->fmt,\n"
+                "\t\t\tthis->frequency);\n"
+                "\tif (res < 0) {\n"
+                "\t\tres = ldacBT_get_error_code(this->ldac);\n"
+                "\t\tspa_log_warn(log_, \"LDAC encoder initialization failed (mtu=%d): %s (%d)\",\n"
+                "\t\t\t\tenc_mtu, ldac_strerror(LDACBT_API_ERR(res)), res);\n"
+                "#ifndef ENABLE_LDAC_DEC\n"
+                "\t\tres = -EIO;\n"
+                "\t\tgoto error;\n"
+                "#endif\n"
+                "\t}"
+            )
+            if old_ldac_enc in ldac_src:
+                with open(ldac_plugin_path, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(ldac_src.replace(old_ldac_enc, new_ldac_enc, 1))
+                print("  -> [PATCH] Patched a2dp-codec-ldac.c to clamp enc_mtu >= 679 and allow A2DP Sink decode.")
+            else:
+                print("  -> [INFO] a2dp-codec-ldac.c encode-init pattern not matched.")
+
         pw_cmd = (
             f"cd {pw_src_dir} && "
-            "meson setup build --prefix=/usr/local -Dbluez5-codec-ldac=enabled -Dbluez5-codec-aac=enabled -Dbluez5-codec-aptx=enabled && "
+            "meson setup build --prefix=/usr/local "
+            "-Dbluez5-codec-ldac=enabled -Dbluez5-codec-ldac-dec=enabled "
+            "-Dbluez5-codec-lhdc=enabled -Dbluez5-codec-aac=enabled "
+            "-Dbluez5-codec-aptx=enabled -Dbluez5-codec-opus=enabled "
+            "-Dbluez5-codec-lc3=enabled && "
             "ninja -C build && "
             "ninja -C build install && "
             "ldconfig"
@@ -953,8 +1330,8 @@ def step_seed_codecs():
         import sqlite3
         db_path = f"/home/{SUDO_USER}/vipxpert_minimal_os/vipxpert_os.db"
         
-        # The exhaustive God Mode master list
-        god_mode_codecs = "sbc,sbc_xq,aac,aac_eld,aptx,aptx_hd,aptx_ll,aptx_ll_duplex,faststream,faststream_duplex,lc3plus_h3,ldac,opus_05,opus_05_51,opus_05_71,opus_05_duplex,opus_05_pro,opus_g,lc3,msbc"
+        # The exhaustive God Mode master list (includes LHDC V5, LDAC, aptX/HD/LL, Android Opus / Opus 05, AAC, SBC-XQ, LC3)
+        god_mode_codecs = "sbc,sbc_xq,aac,aac_eld,aptx,aptx_hd,aptx_ll,aptx_ll_duplex,faststream,faststream_duplex,lc3plus_h3,ldac,lhdc_v5,opus_05,opus_05_51,opus_05_71,opus_05_duplex,opus_05_pro,opus_g,lc3,msbc"
         
         # 1. Clean up deprecated SQLite codec keys (53-no-hearing-protection.conf is now the single source of truth)
         try:
@@ -1463,8 +1840,9 @@ if __name__ == '__main__':
         (step_groups_and_udev, "Configure Hardware Groups & UDEV"),
         (step_sudoers_and_scripts, "Configure Passwordless Sudo & DAC Script"),
         (step_armbian_env, "Inject Armbian Overlays"),
-        (step_compile_ldac, "Compile LDAC Decoder"),
-        (step_compile_pipewire, "Compile Audiophile PipeWire"),
+        (step_compile_ldac, "Compile LDAC Decoder (ARM64 -fsigned-char)"),
+        (step_compile_lhdcv5, "Compile LHDC V5 Decoder (WillyBilly06/LHDC-V5-Decoder)"),
+        (step_compile_pipewire, "Compile Audiophile PipeWire (All Codecs)"),
         (step_tplink_bluetooth, "Install TP-Link BT Firmware"),
         (step_enable_audio_services, "Enable/Restart Audio Services"),
         (step_python_requirements, "Install Python VENV & Requirements"),
@@ -1478,15 +1856,15 @@ if __name__ == '__main__':
     for i, (func, desc) in enumerate(STEPS, 1):
         print(f"  [{i}] {desc}")
     print("\n  [A] All Steps")
-    print("  [C] Config Apply Only (Steps 12 & 9)")
+    print("  [C] Config Apply Only (Steps 13 & 10)")
     
-    scope = input("\n1. Enter install scope (e.g., 1,4,12 or A or C): ").strip().lower()
+    scope = input("\n1. Enter install scope (e.g., 1,4,13 or A or C): ").strip().lower()
     
     to_run = []
     if 'a' in scope:
         to_run = list(range(1, len(STEPS) + 1))
     elif 'c' in scope:
-        to_run = [12, 9] 
+        to_run = [13, 10] 
     else:
         for x in scope.split(','):
             if x.strip().isdigit():

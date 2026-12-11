@@ -452,7 +452,7 @@ class BluetoothCodecApp(ListMenuApp):
         self.available_codecs = [
             "sbc", "sbc_xq", "aac", "aac_eld", "aptx", "aptx_hd", "aptx_ll", 
             "aptx_ll_duplex", "faststream", "faststream_duplex", "lc3plus_h3", 
-            "ldac", "opus_05", "opus_05_51", "opus_05_71", "opus_05_duplex", 
+            "ldac", "lhdc_v5", "opus_05", "opus_05_51", "opus_05_71", "opus_05_duplex", 
             "opus_05_pro", "opus_g", "lc3"
         ]
         
