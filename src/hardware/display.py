@@ -1055,6 +1055,7 @@ class Display:
             except Exception:
                 pass
         next_dl = time.monotonic()
+        last_shm_t = 0.0
         shm = getattr(self, "_shm", None)
         while True:
             if os.getppid() != parent_pid:
@@ -1079,12 +1080,26 @@ class Display:
                     hw_tick = (hw_tick + 1) & 0x7FFFFFFF
                     shm[20:24] = struct.pack("<I", hw_tick)
                     has_new_shm = True
+                    last_shm_t = time.monotonic()
                     pwm_phase = 0
                 else:
-                    try:
-                        item = self.frame_queue.get(timeout=0.004)
-                    except queue.Empty:
-                        continue
+                    # Comment (timing): In 1-bit/dither mode (pages_lo is None), blocking 4ms in frame_queue.get() wastes half of an 8.33ms (120 FPS) budget and pushes 12-14ms full-screen 1024B flushes past 16.67ms (60 FPS); poll at 150us while frames are actively streaming and fall back to 4ms idle wait after 150ms of inactivity (restoring hybrid probe budget on settle).
+                    if (time.monotonic() - last_shm_t) < 0.15:
+                        try:
+                            item = self.frame_queue.get_nowait()
+                        except queue.Empty:
+                            time.sleep(0.00015)
+                            continue
+                    else:
+                        if getattr(self, "_adapt_pwm_budget", 144) < 144:
+                            self._adapt_pwm_budget = 144
+                            self._mot_1bit_b = 0.0
+                            if shm is not None:
+                                shm[36:40] = struct.pack("<I", 144)
+                        try:
+                            item = self.frame_queue.get(timeout=0.004)
+                        except queue.Empty:
+                            continue
             if has_new_shm:
                 t_start = time.monotonic()
                 v1, f_seq_hw, shm_pwm, _, r_slot = struct.unpack("<IIIII", shm[0:20])
@@ -1233,6 +1248,19 @@ class Display:
                     if not getattr(self, "_is_fullscreen_pwm", False):
                         if hasattr(self, "_mot_extra_b"):
                             self._mot_extra_b *= 0.90
+                        if pages_lo is None and shm is not None:
+                            m1 = getattr(self, "_mot_1bit_b", 0.0)
+                            db_f = float(d_bytes)
+                            m1 = (m1 * 0.70 + db_f * 0.30) if db_f > m1 else (m1 * 0.85 + db_f * 0.15)
+                            self._mot_1bit_b = m1
+                            bud_1b = getattr(self, "_adapt_pwm_budget", 144)
+                            if m1 > 280.0:
+                                if bud_1b != 48:
+                                    self._adapt_pwm_budget = 48
+                                    shm[36:40] = struct.pack("<I", 48)
+                            elif m1 < 120.0 and bud_1b < 144:
+                                self._adapt_pwm_budget = 144
+                                shm[36:40] = struct.pack("<I", 144)
                     else:
                         # Comment (decision): Compute the Hybrid PWM byte budget deterministically in effective wire bytes (d_bytes + spans*10, matching SPAN_OVH=10 in Rust apply_hybrid_tile_budget) from measured hardware throughput, non-IO overhead (prep + lock), and ph2 motion extra bytes; avoids step-heuristic pinning (CR-782 pinned at 48B despite 1.43ms io) and prevents double-penalizing multi-span H-1/H-2/H-3 modes across 400kHz/800kHz I2C and SPI boards.
                         dt_ms = (b_dt * 1000.0) if pages_lo is not None else 6.452
@@ -1256,9 +1284,13 @@ class Display:
                             mot_b *= 0.985
                             self._mot_extra_b = mot_b
                         cap_b = int(max(48.0, min(1024.0, (dt_ms * 0.82 - ovh_ema) * rate)))
-                        # Comment (invariant): Cap motion deduction at 55% of cap_b and slew bud by <=16B per update so moving scenes smoothly trim Hybrid tiles instead of collapsing to 0% PWM and triggering bang-bang PWM<->Dither conversion bursts.
-                        min_bud = 80 if cap_b >= 96 else 48
-                        raw_bud = max(min_bud, min(cap_b, int(cap_b - min(mot_b, cap_b * 0.55))))
+                        # Comment (invariant): Cap moderate-motion deduction at 55% of cap_b (min_bud=80) so normal scenes smoothly trim Hybrid tiles without bang-bang PWM<->Dither bursts; only when sustained frame-to-frame motion alone exceeds 90% of the 6.45ms wire capacity (e.g. 60fps full-screen scrolling games) drop raw_bud to 48 so _resolve_hybrid_pwm_budget promotes to smooth 60fps 1-bit dither.
+                        if mot_b > cap_b * 0.90:
+                            min_bud = 48
+                            raw_bud = 48
+                        else:
+                            min_bud = 80 if cap_b >= 96 else 48
+                            raw_bud = max(min_bud, min(cap_b, int(cap_b - min(mot_b, cap_b * 0.55))))
                         bud = getattr(self, "_adapt_pwm_budget", 144)
                         diff_b = raw_bud - bud
                         if abs(diff_b) >= 16 or (raw_bud == 1024 and bud != 1024):
@@ -1301,8 +1333,6 @@ class Display:
                         except Exception:
                             pass
                 self._consecutive_errors = 0
-                if pages_lo is None:
-                    time.sleep(0.001)
             except Exception as e:
                 if hasattr(self, "_pwm_hw_log"):
                     ne = round((time.monotonic() - getattr(self, "_pwm_hw_t0", 0.0)) * 1000.0, 2)
@@ -1911,16 +1941,20 @@ class Display:
             hold_until = getattr(self, "_hybrid_dither_hold_until", 0.0)
             in_dither = getattr(self, "_hybrid_in_dither", False)
             if in_dither and now_h >= hold_until:
-                self._hybrid_in_dither = False
-                in_dither = False
-                # Comment (invariant): Restore probe budget to 144B on hold expiry because shm_pwm_flag=0 pauses compositor budget scaling; gentle 144B recovery avoids slamming 256B and re-triggering oscillation.
-                if pwm_budget < 144:
-                    pwm_budget = 144
-                    if shm_b is not None and len(shm_b) >= 40:
-                        shm_b[36:40] = struct.pack("<I", 144)
+                if pwm_budget <= 48:
+                    # Comment (invariant): Core-1 _mot_1bit_b still measures heavy full-screen 1-bit scrolling (>280B/frame); extend hold cleanly by 0.25s instead of probing 3-phase PWM and causing a periodic 1s stutter in scrolling games.
+                    self._hybrid_dither_hold_until = now_h + 0.25
+                else:
+                    self._hybrid_in_dither = False
+                    in_dither = False
+                    # Comment (invariant): Restore probe budget to 144B on hold expiry because shm_pwm_flag=0 pauses compositor budget scaling; gentle 144B recovery avoids slamming 256B and re-triggering oscillation.
+                    if pwm_budget < 144:
+                        pwm_budget = 144
+                        if shm_b is not None and len(shm_b) >= 40:
+                            shm_b[36:40] = struct.pack("<I", 144)
             elif not in_dither and pwm_budget < 80:
-                # Comment (invariant): Trigger 0.5s dither hold on extreme bus saturation (<80B, matching _hardware_render_loop's cap_b<96 drop below min_bud=80); previously checked <48 after clamping >=48 (dead code).
-                self._hybrid_dither_hold_until = now_h + 0.5
+                # Comment (invariant): Trigger 1.0s dither hold on extreme bus/motion saturation (<80B, matching _hardware_render_loop's saturation drop to 48B) so full-screen scrolling games hold smooth 60fps instead of probing every 0.5s.
+                self._hybrid_dither_hold_until = now_h + 1.0
                 self._hybrid_in_dither = True
                 in_dither = True
         return pwm_budget, in_dither, now_h
