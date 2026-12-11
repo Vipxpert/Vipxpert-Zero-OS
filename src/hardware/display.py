@@ -1636,9 +1636,29 @@ class Display:
         self._last_fast_sig = None
         gray_planes = getattr(self, "_pwm_gray_planes", None)
         raw_bytes = self.image.tobytes()
-        pwm_sig = (tuple(pwm_rects) if pwm_rects else (), gray_planes[2] if gray_planes else None)
+        _force_pwm = getattr(self, "_gray_force_pwm", False)
+        _cur_gm = "pwm" if _force_pwm else (getattr(self, "_gray_frame_mode", None) or getattr(self, "gray_mode", "hybrid"))
+        _shm_b = getattr(self, "_shm", None)
+        _is_hyb_mix = bool(gray_planes and _cur_gm in ("hybrid", "hybrid1", "hybrid2", "hybrid3"))
+        now_h = 0.0
+        if gray_planes:
+            pwm_budget, in_dither, now_h = self._resolve_hybrid_pwm_budget(_shm_b, _is_hyb_mix)
+            pwm_sig = (
+                tuple(pwm_rects) if pwm_rects else (),
+                gray_planes[2],
+                _cur_gm,
+                self.invert_mode,
+                pwm_budget,
+                in_dither,
+                getattr(self, "dither_algo", "bayer8"),
+            )
+        else:
+            pwm_budget, in_dither = 224, False
+            pwm_sig = (tuple(pwm_rects) if pwm_rects else (), None)
         if raw_bytes == getattr(self, "_last_frame_bytes", None) and pwm_sig == getattr(self, "_last_pwm_sig", None):
+            self._gray_force_pwm = False
             return
+        self._gray_force_pwm = False
         self._last_frame_bytes = raw_bytes
         self._last_pwm_sig = pwm_sig
 
@@ -1654,13 +1674,6 @@ class Display:
                 r_in[ro + 2] = int(rx2)
                 r_in[ro + 3] = int(ry2)
                 r_in[ro + 4] = int(round(float(rsh) * 100.0))
-            _force_pwm = getattr(self, "_gray_force_pwm", False)
-            self._gray_force_pwm = False
-            _cur_gm = "pwm" if _force_pwm else (getattr(self, "_gray_frame_mode", None) or getattr(self, "gray_mode", "hybrid"))
-            _shm_b = getattr(self, "_shm", None)
-            pwm_budget, in_dither, _ = self._resolve_hybrid_pwm_budget(
-                _shm_b, bool(gray_planes and _cur_gm in ("hybrid", "hybrid1", "hybrid2", "hybrid3"))
-            )
             ph1_b = gray_planes[0].tobytes() if gray_planes else None
             lo_b = gray_planes[1].tobytes() if gray_planes else None
             src_g_b = gray_planes[3].tobytes() if (gray_planes and len(gray_planes) >= 4 and gray_planes[3] is not None) else None
@@ -1734,12 +1747,7 @@ class Display:
             i_lo = ImageOps.invert(lo_copy.convert("L")).convert("1") if self.invert_mode else lo_copy
             c_lo = self._compile_page_buffers(i_lo, c_ph1)
             # Comment (invariant): Enforce the closed-loop hardware-adaptive Hybrid PWM-vs-Dither budget (read from shm[36:40]); keep per-page Hybrid PWM active when pwm_budget >= 80 so _hardware_render_loop scales up to full bus capacity (~250-290B), and promote to whole-frame dither only under extreme motion saturation (pwm_budget < 80) with a 1.0s hold and 224B probe recovery.
-            _force_pwm = getattr(self, "_gray_force_pwm", False)
-            self._gray_force_pwm = False
-            _cur_gm = getattr(self, "_gray_frame_mode", None) or getattr(self, "gray_mode", "hybrid")
             if gray_planes and not _force_pwm and _cur_gm in ("hybrid", "hybrid1", "hybrid2", "hybrid3") and hasattr(self, "_apply_dither_img"):
-                _shm_b = getattr(self, "_shm", None)
-                pwm_budget, in_dither, now_h = self._resolve_hybrid_pwm_budget(_shm_b, True)
                 overflow_pages = None
                 dither_tiles = None
                 src_l = gray_planes[3] if (len(gray_planes) >= 4 and gray_planes[3] is not None) else None
