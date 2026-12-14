@@ -1055,6 +1055,7 @@ class Display:
             except Exception:
                 pass
         next_dl = time.monotonic()
+        last_shm_t = 0.0
         shm = getattr(self, "_shm", None)
         while True:
             if os.getppid() != parent_pid:
@@ -1079,12 +1080,26 @@ class Display:
                     hw_tick = (hw_tick + 1) & 0x7FFFFFFF
                     shm[20:24] = struct.pack("<I", hw_tick)
                     has_new_shm = True
+                    last_shm_t = time.monotonic()
                     pwm_phase = 0
                 else:
-                    try:
-                        item = self.frame_queue.get(timeout=0.004)
-                    except queue.Empty:
-                        continue
+                    # Comment (timing): In 1-bit/dither mode (pages_lo is None), blocking 4ms in frame_queue.get() wastes half of an 8.33ms (120 FPS) budget and pushes 12-14ms full-screen 1024B flushes past 16.67ms (60 FPS); poll at 150us while frames are actively streaming and fall back to 4ms idle wait after 150ms of inactivity (restoring hybrid probe budget on settle).
+                    if (time.monotonic() - last_shm_t) < 0.15:
+                        try:
+                            item = self.frame_queue.get_nowait()
+                        except queue.Empty:
+                            time.sleep(0.00015)
+                            continue
+                    else:
+                        if getattr(self, "_adapt_pwm_budget", 144) < 144:
+                            self._adapt_pwm_budget = 144
+                            self._mot_1bit_b = 0.0
+                            if shm is not None:
+                                shm[36:40] = struct.pack("<I", 144)
+                        try:
+                            item = self.frame_queue.get(timeout=0.004)
+                        except queue.Empty:
+                            continue
             if has_new_shm:
                 t_start = time.monotonic()
                 v1, f_seq_hw, shm_pwm, _, r_slot = struct.unpack("<IIIII", shm[0:20])
@@ -1167,7 +1182,10 @@ class Display:
                     step_dt = b_dt + (0.0000350 if pwm_phase == 1 else (-0.0000350 if pwm_phase == 2 else 0.0))
                     next_dl += step_dt
                     now_chk = time.monotonic()
-                    if (now_chk - next_dl) > 0.003 or (next_dl - now_chk) > 0.020:
+                    if (now_chk - next_dl) > 0.003:
+                        # Comment (invariant): Never add +step_dt when already >3ms late from an I2C overrun; re-anchor to now_chk so spin_until_mono flushes immediately instead of burning an extra 6.45ms dead spin.
+                        next_dl = now_chk
+                    elif (next_dl - now_chk) > 0.020:
                         next_dl = now_chk + step_dt
                     self._next_io_dl = next_dl
                 else:
@@ -1230,6 +1248,19 @@ class Display:
                     if not getattr(self, "_is_fullscreen_pwm", False):
                         if hasattr(self, "_mot_extra_b"):
                             self._mot_extra_b *= 0.90
+                        if pages_lo is None and shm is not None:
+                            m1 = getattr(self, "_mot_1bit_b", 0.0)
+                            db_f = float(d_bytes)
+                            m1 = (m1 * 0.70 + db_f * 0.30) if db_f > m1 else (m1 * 0.85 + db_f * 0.15)
+                            self._mot_1bit_b = m1
+                            bud_1b = getattr(self, "_adapt_pwm_budget", 144)
+                            if m1 > 280.0:
+                                if bud_1b != 48:
+                                    self._adapt_pwm_budget = 48
+                                    shm[36:40] = struct.pack("<I", 48)
+                            elif m1 < 120.0 and bud_1b < 144:
+                                self._adapt_pwm_budget = 144
+                                shm[36:40] = struct.pack("<I", 144)
                     else:
                         # Comment (decision): Compute the Hybrid PWM byte budget deterministically in effective wire bytes (d_bytes + spans*10, matching SPAN_OVH=10 in Rust apply_hybrid_tile_budget) from measured hardware throughput, non-IO overhead (prep + lock), and ph2 motion extra bytes; avoids step-heuristic pinning (CR-782 pinned at 48B despite 1.43ms io) and prevents double-penalizing multi-span H-1/H-2/H-3 modes across 400kHz/800kHz I2C and SPI boards.
                         dt_ms = (b_dt * 1000.0) if pages_lo is not None else 6.452
@@ -1253,9 +1284,13 @@ class Display:
                             mot_b *= 0.985
                             self._mot_extra_b = mot_b
                         cap_b = int(max(48.0, min(1024.0, (dt_ms * 0.82 - ovh_ema) * rate)))
-                        # Comment (invariant): Cap motion deduction at 55% of cap_b and slew bud by <=16B per update so moving scenes smoothly trim Hybrid tiles instead of collapsing to 0% PWM and triggering bang-bang PWM<->Dither conversion bursts.
-                        min_bud = 80 if cap_b >= 96 else 48
-                        raw_bud = max(min_bud, min(cap_b, int(cap_b - min(mot_b, cap_b * 0.55))))
+                        # Comment (invariant): Cap moderate-motion deduction at 55% of cap_b (min_bud=80) so normal scenes smoothly trim Hybrid tiles without bang-bang PWM<->Dither bursts; only when sustained frame-to-frame motion alone exceeds 90% of the 6.45ms wire capacity (e.g. 60fps full-screen scrolling games) drop raw_bud to 48 so _resolve_hybrid_pwm_budget promotes to smooth 60fps 1-bit dither.
+                        if mot_b > cap_b * 0.90:
+                            min_bud = 48
+                            raw_bud = 48
+                        else:
+                            min_bud = 80 if cap_b >= 96 else 48
+                            raw_bud = max(min_bud, min(cap_b, int(cap_b - min(mot_b, cap_b * 0.55))))
                         bud = getattr(self, "_adapt_pwm_budget", 144)
                         diff_b = raw_bud - bud
                         if abs(diff_b) >= 16 or (raw_bud == 1024 and bud != 1024):
@@ -1298,8 +1333,6 @@ class Display:
                         except Exception:
                             pass
                 self._consecutive_errors = 0
-                if pages_lo is None:
-                    time.sleep(0.001)
             except Exception as e:
                 if hasattr(self, "_pwm_hw_log"):
                     ne = round((time.monotonic() - getattr(self, "_pwm_hw_t0", 0.0)) * 1000.0, 2)
@@ -1585,25 +1618,9 @@ class Display:
                 t1 = max(t0 + 1, min(252, int(getattr(self, "pwm_t1", 128))))
                 t2 = max(t1 + 1, min(254, int(getattr(self, "pwm_t2", 208))))
                 _shm_b = self._shm
-                pwm_budget = struct.unpack("<I", _shm_b[36:40])[0] if len(_shm_b) >= 40 else 224
-                if not (48 <= pwm_budget <= 1024):
-                    pwm_budget = 224
-                in_dither = False
-                if gm in ("hybrid", "hybrid1", "hybrid2", "hybrid3"):
-                    now_h = time.monotonic()
-                    hold_until = getattr(self, "_hybrid_dither_hold_until", 0.0)
-                    in_dither = getattr(self, "_hybrid_in_dither", False)
-                    if in_dither and now_h >= hold_until:
-                        self._hybrid_in_dither = False
-                        in_dither = False
-                        if pwm_budget < 144:
-                            pwm_budget = 144
-                            if len(_shm_b) >= 40:
-                                _shm_b[36:40] = struct.pack("<I", 144)
-                    elif not in_dither and pwm_budget < 48:
-                        self._hybrid_dither_hold_until = now_h + 0.5
-                        self._hybrid_in_dither = True
-                        in_dither = True
+                pwm_budget, in_dither, _ = self._resolve_hybrid_pwm_budget(
+                    _shm_b, gm in ("hybrid", "hybrid1", "hybrid2", "hybrid3")
+                )
                 fast_sig = (g_bytes, ov_bytes, gm, sc_src, self.invert_mode, t0, t1, t2, pwm_budget, in_dither, getattr(self, "dither_algo", "bayer8"))
                 if fast_sig == getattr(self, "_last_fast_sig", None):
                     return
@@ -1649,9 +1666,29 @@ class Display:
         self._last_fast_sig = None
         gray_planes = getattr(self, "_pwm_gray_planes", None)
         raw_bytes = self.image.tobytes()
-        pwm_sig = (tuple(pwm_rects) if pwm_rects else (), gray_planes[2] if gray_planes else None)
+        _force_pwm = getattr(self, "_gray_force_pwm", False)
+        _cur_gm = "pwm" if _force_pwm else (getattr(self, "_gray_frame_mode", None) or getattr(self, "gray_mode", "hybrid"))
+        _shm_b = getattr(self, "_shm", None)
+        _is_hyb_mix = bool(gray_planes and _cur_gm in ("hybrid", "hybrid1", "hybrid2", "hybrid3"))
+        now_h = 0.0
+        if gray_planes:
+            pwm_budget, in_dither, now_h = self._resolve_hybrid_pwm_budget(_shm_b, _is_hyb_mix)
+            pwm_sig = (
+                tuple(pwm_rects) if pwm_rects else (),
+                gray_planes[2],
+                _cur_gm,
+                self.invert_mode,
+                pwm_budget,
+                in_dither,
+                getattr(self, "dither_algo", "bayer8"),
+            )
+        else:
+            pwm_budget, in_dither = 224, False
+            pwm_sig = (tuple(pwm_rects) if pwm_rects else (), None)
         if raw_bytes == getattr(self, "_last_frame_bytes", None) and pwm_sig == getattr(self, "_last_pwm_sig", None):
+            self._gray_force_pwm = False
             return
+        self._gray_force_pwm = False
         self._last_frame_bytes = raw_bytes
         self._last_pwm_sig = pwm_sig
 
@@ -1667,29 +1704,6 @@ class Display:
                 r_in[ro + 2] = int(rx2)
                 r_in[ro + 3] = int(ry2)
                 r_in[ro + 4] = int(round(float(rsh) * 100.0))
-            _force_pwm = getattr(self, "_gray_force_pwm", False)
-            self._gray_force_pwm = False
-            _cur_gm = "pwm" if _force_pwm else (getattr(self, "_gray_frame_mode", None) or getattr(self, "gray_mode", "hybrid"))
-            _shm_b = getattr(self, "_shm", None)
-            pwm_budget = struct.unpack("<I", _shm_b[36:40])[0] if (_shm_b is not None and len(_shm_b) >= 40) else 224
-            if not (48 <= pwm_budget <= 1024):
-                pwm_budget = 224
-            in_dither = False
-            if gray_planes and _cur_gm in ("hybrid", "hybrid1", "hybrid2", "hybrid3"):
-                now_h = time.monotonic()
-                hold_until = getattr(self, "_hybrid_dither_hold_until", 0.0)
-                in_dither = getattr(self, "_hybrid_in_dither", False)
-                if in_dither and now_h >= hold_until:
-                    self._hybrid_in_dither = False
-                    in_dither = False
-                    if pwm_budget < 144:
-                        pwm_budget = 144
-                        if _shm_b is not None and len(_shm_b) >= 40:
-                            _shm_b[36:40] = struct.pack("<I", 144)
-                elif not in_dither and pwm_budget < 48:
-                    self._hybrid_dither_hold_until = now_h + 0.5
-                    self._hybrid_in_dither = True
-                    in_dither = True
             ph1_b = gray_planes[0].tobytes() if gray_planes else None
             lo_b = gray_planes[1].tobytes() if gray_planes else None
             src_g_b = gray_planes[3].tobytes() if (gray_planes and len(gray_planes) >= 4 and gray_planes[3] is not None) else None
@@ -1763,29 +1777,7 @@ class Display:
             i_lo = ImageOps.invert(lo_copy.convert("L")).convert("1") if self.invert_mode else lo_copy
             c_lo = self._compile_page_buffers(i_lo, c_ph1)
             # Comment (invariant): Enforce the closed-loop hardware-adaptive Hybrid PWM-vs-Dither budget (read from shm[36:40]); keep per-page Hybrid PWM active when pwm_budget >= 80 so _hardware_render_loop scales up to full bus capacity (~250-290B), and promote to whole-frame dither only under extreme motion saturation (pwm_budget < 80) with a 1.0s hold and 224B probe recovery.
-            _force_pwm = getattr(self, "_gray_force_pwm", False)
-            self._gray_force_pwm = False
-            _cur_gm = getattr(self, "_gray_frame_mode", None) or getattr(self, "gray_mode", "hybrid")
             if gray_planes and not _force_pwm and _cur_gm in ("hybrid", "hybrid1", "hybrid2", "hybrid3") and hasattr(self, "_apply_dither_img"):
-                _shm_b = getattr(self, "_shm", None)
-                pwm_budget = struct.unpack("<I", _shm_b[36:40])[0] if (_shm_b is not None and len(_shm_b) >= 40) else 224
-                if not (48 <= pwm_budget <= 1024):
-                    pwm_budget = 224
-                now_h = time.monotonic()
-                hold_until = getattr(self, "_hybrid_dither_hold_until", 0.0)
-                in_dither = getattr(self, "_hybrid_in_dither", False)
-                if in_dither and now_h >= hold_until:
-                    self._hybrid_in_dither = False
-                    in_dither = False
-                    # Comment (invariant): Restore probe budget to 144B on hold expiry because shm_pwm_flag=0 pauses compositor budget scaling; gentle 144B recovery avoids slamming 256B and re-triggering oscillation.
-                    if pwm_budget < 144:
-                        pwm_budget = 144
-                        if _shm_b is not None and len(_shm_b) >= 40:
-                            _shm_b[36:40] = struct.pack("<I", 144)
-                elif not in_dither and pwm_budget < 48:
-                    self._hybrid_dither_hold_until = now_h + 0.5
-                    self._hybrid_in_dither = True
-                    in_dither = True
                 overflow_pages = None
                 dither_tiles = None
                 src_l = gray_planes[3] if (len(gray_planes) >= 4 and gray_planes[3] is not None) else None
@@ -1938,6 +1930,35 @@ class Display:
                 pass
 
     # Comment (decision): Per-page Hybrid ('hybrid') packs the lightest gray pages into pwm_budget for 3-phase PWM and swaps overflow pages to static 8-bit dither, whereas 'hybrid1'/'hybrid2'/'hybrid3' distribute PWM vs static dither on 16x8 tiles (16 cols > 10B span-coalescing gap in find_dirty_spans_1bit) to eliminate horizontal page banding while saving I2C burst bytes.
+    def _resolve_hybrid_pwm_budget(self, shm_b, is_hybrid: bool):
+        """Single source of truth for reading SHM pwm_budget and managing Hybrid dither-hold hysteresis."""
+        pwm_budget = struct.unpack("<I", shm_b[36:40])[0] if (shm_b is not None and len(shm_b) >= 40) else 224
+        if not (48 <= pwm_budget <= 1024):
+            pwm_budget = 224
+        now_h = time.monotonic()
+        in_dither = False
+        if is_hybrid:
+            hold_until = getattr(self, "_hybrid_dither_hold_until", 0.0)
+            in_dither = getattr(self, "_hybrid_in_dither", False)
+            if in_dither and now_h >= hold_until:
+                if pwm_budget <= 48:
+                    # Comment (invariant): Core-1 _mot_1bit_b still measures heavy full-screen 1-bit scrolling (>280B/frame); extend hold cleanly by 0.25s instead of probing 3-phase PWM and causing a periodic 1s stutter in scrolling games.
+                    self._hybrid_dither_hold_until = now_h + 0.25
+                else:
+                    self._hybrid_in_dither = False
+                    in_dither = False
+                    # Comment (invariant): Restore probe budget to 144B on hold expiry because shm_pwm_flag=0 pauses compositor budget scaling; gentle 144B recovery avoids slamming 256B and re-triggering oscillation.
+                    if pwm_budget < 144:
+                        pwm_budget = 144
+                        if shm_b is not None and len(shm_b) >= 40:
+                            shm_b[36:40] = struct.pack("<I", 144)
+            elif not in_dither and pwm_budget < 80:
+                # Comment (invariant): Trigger 1.0s dither hold on extreme bus/motion saturation (<80B, matching _hardware_render_loop's saturation drop to 48B) so full-screen scrolling games hold smooth 60fps instead of probing every 0.5s.
+                self._hybrid_dither_hold_until = now_h + 1.0
+                self._hybrid_in_dither = True
+                in_dither = True
+        return pwm_budget, in_dither, now_h
+
     def _select_hybrid_dither_tiles(self, gm: str, c_hi, c_lo, src_l, pwm_budget: int):
         """Selects whole overflow pages (hybrid) or 16x8 tiles (hybrid1/hybrid2/hybrid3) to dither within pwm_budget."""
         page_costs = []

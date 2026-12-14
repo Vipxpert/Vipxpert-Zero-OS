@@ -722,7 +722,8 @@ class CartridgeHostApp(BaseApp):
                             self._set_hud(f"FILL {fallback}", 1.1)
                             asyncio.create_task(self._restart_worker_keep_view())
                             return
-                await asyncio.sleep(1.0 / 60.0)
+                # Comment (timing): Poll the 4-byte SHM frame seq at 4ms (0% CPU when unchanged) instead of 1/60s so asyncio timer overshoot never beats against 60Hz cart_libretro frames and drops frames.
+                await asyncio.sleep(0.004)
         except asyncio.CancelledError:
             return
         if exited_cleanly and not self.is_paused and getattr(self.ui, "current_app", None) is self:
