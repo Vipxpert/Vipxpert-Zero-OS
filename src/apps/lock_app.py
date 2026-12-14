@@ -2401,11 +2401,11 @@ finally:
             step_bars_now = (hw_tk_v != getattr(self, tk_attr, -1)) or not hasattr(self, lb_attr)
             setattr(self, tk_attr, hw_tk_v)
         else:
-            step_bars_now = (phys_dt_ch >= 0.015) or not hasattr(self, lb_attr)
+            step_bars_now = True
         if step_bars_now:
-            dt_sec = max(0.005, min(0.15, phys_dt_ch if phys_dt_ch < 1.0 else 0.0193))
+            dt_sec = max(0.001, min(0.15, phys_dt_ch if phys_dt_ch < 1.0 else 0.00833))
             setattr(self, ph_attr, now_v)
-            dt_ticks = dt_sec * 30.0
+            dt_ticks = dt_sec * 60.0
         else:
             dt_ticks = 0.0
             live_bins = getattr(self, lb_attr)
@@ -2560,7 +2560,7 @@ finally:
                 for idx, v in enumerate(live_bins):
                     nv = max(0.05, v * (0.72 ** dt_ticks))
                     fall_ticks[idx] += dt_ticks
-                    t_norm = min(2.5, fall_ticks[idx] / 25.0)
+                    t_norm = fall_ticks[idx] / 25.0
                     step_d = (v0_drift + (g_coeff * (t_norm ** exp_p) if exp_p > 0.0 else 0.0)) * dt_ticks
                     peaks[idx] = max(nv, peaks[idx] - step_d)
                     peak_holds[idx] = 0.0
@@ -2578,9 +2578,8 @@ finally:
                 if not bar_env or len(bar_env) != 20:
                     bar_env = list(live_bins)
                     setattr(self, be_attr, bar_env)
-                # Wall-Clock dt-Normalized Asymmetric Bar-Body Ballistics: 0.0ms instant upward snap (zero transient
-                # damping!) + smooth hardware-tick-locked exponential release (0.58^dt_ticks) eliminating 46.9Hz PipeWire burst step-jitter!
-                rel_k = 0.58 ** dt_ticks
+                # Wall-Clock dt-Normalized Asymmetric Bar-Body Ballistics: 0.0ms instant upward snap + smooth 60Hz-normalized exponential release (0.62^dt_ticks).
+                rel_k = 0.62 ** dt_ticks
                 smoothed_bars = []
                 for idx, v in enumerate(live_bins):
                     bv = v if v >= bar_env[idx] else max(0.05, v + (bar_env[idx] - v) * rel_k)
@@ -2588,7 +2587,7 @@ finally:
                     smoothed_bars.append(bv)
                     if bv >= peaks[idx]:
                         peaks[idx] = bv
-                        peak_holds[idx] = float(hold_frames) * 0.5
+                        peak_holds[idx] = float(hold_frames)
                         fall_ticks[idx] = 0.0
                     else:
                         if peak_holds[idx] > 0.0:
@@ -2596,7 +2595,7 @@ finally:
                             fall_ticks[idx] = 0.0
                         else:
                             fall_ticks[idx] += dt_ticks
-                            t_norm = min(2.8, fall_ticks[idx] / 25.0)
+                            t_norm = fall_ticks[idx] / 25.0
                             step_d = (v0_drift + (g_coeff * (t_norm ** exp_p) if exp_p > 0.0 else 0.0)) * dt_ticks
                             peaks[idx] = max(bv, peaks[idx] - step_d)
                 live_bins = smoothed_bars

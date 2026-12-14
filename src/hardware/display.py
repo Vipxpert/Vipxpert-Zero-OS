@@ -126,14 +126,16 @@ class Display:
         self.dither_lo = 42
         self.dither_hi = 70
         self.dither_ramp = True
-        self.pwm_t0 = 48
-        self.pwm_t1 = 128
-        self.pwm_t2 = 208
+        self.pwm_t0 = 71
+        self.pwm_lo1 = 103
+        self.pwm_hi0 = 168
+        self.pwm_t2 = 200
+        self.pwm_t1 = 135
         try:
             import sqlite3 as _sq
             with _sq.connect("/home/vipxpert/vipxpert_minimal_os/vipxpert_os.db") as _c:
                 _rows = dict(_c.execute(
-                    "SELECT key, value FROM settings WHERE key IN ('oled_pwm_dt','oled_gray_mode','oled_dither_algo','oled_dither_lo','oled_dither_hi','oled_dither_ramp','oled_pwm_t0','oled_pwm_t1','oled_pwm_t2');"
+                    "SELECT key, value FROM settings WHERE key IN ('oled_pwm_dt','oled_gray_mode','oled_dither_algo','oled_dither_lo','oled_dither_hi','oled_dither_ramp','oled_pwm_t0','oled_pwm_lo1','oled_pwm_hi0','oled_pwm_t1','oled_pwm_t2');"
                 ).fetchall())
                 if "oled_pwm_dt" in _rows and 0.004 < float(_rows["oled_pwm_dt"]) < 0.012:
                     init_dt = float(_rows["oled_pwm_dt"])
@@ -147,12 +149,14 @@ class Display:
                     self.dither_hi = max(4, min(96, int(_rows["oled_dither_hi"])))
                 if "oled_dither_ramp" in _rows:
                     self.dither_ramp = (_rows["oled_dither_ramp"] != "0")
-                if "oled_pwm_t0" in _rows:
-                    self.pwm_t0 = max(1, min(250, int(_rows["oled_pwm_t0"])))
-                if "oled_pwm_t1" in _rows:
-                    self.pwm_t1 = max(self.pwm_t0 + 1, min(252, int(_rows["oled_pwm_t1"])))
-                if "oled_pwm_t2" in _rows:
-                    self.pwm_t2 = max(self.pwm_t1 + 1, min(254, int(_rows["oled_pwm_t2"])))
+                _lo_v = max(1, min(253, int(round(self.dither_lo * 2.55))))
+                _hi_v = max(_lo_v + 1, min(254, int(round(self.dither_hi * 2.55))))
+                self.pwm_t0 = int(_rows["oled_pwm_t0"]) if "oled_pwm_t0" in _rows else max(1, _lo_v - 16)
+                self.pwm_lo1 = int(_rows["oled_pwm_lo1"]) if "oled_pwm_lo1" in _rows else min(_hi_v, _lo_v + 16)
+                self.pwm_hi0 = int(_rows["oled_pwm_hi0"]) if "oled_pwm_hi0" in _rows else max(self.pwm_lo1, _hi_v - 16)
+                self.pwm_t2 = int(_rows["oled_pwm_t2"]) if "oled_pwm_t2" in _rows else min(254, _hi_v + 16)
+                self.pwm_t0, self.pwm_lo1, self.pwm_hi0, self.pwm_t2, _, _ = self.get_pwm_bands()
+                self.pwm_t1 = (self.pwm_lo1 + self.pwm_hi0) // 2
         except Exception:
             pass
         self._pwm_base_dt = init_dt
@@ -322,7 +326,7 @@ class Display:
                     if hasattr(lib, "compile_gray_fullscreen"):
                         lib.compile_gray_fullscreen.argtypes = [
                             ctypes.c_char_p, ctypes.c_char_p,
-                            ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
                             ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
                             ctypes.c_char_p, ctypes.c_char_p,
                             ctypes.c_uint32, ctypes.c_uint8,
@@ -435,7 +439,8 @@ class Display:
                             ctypes.c_uint8,
                             ctypes.c_int32, ctypes.c_int32, ctypes.c_int32, ctypes.c_int32,
                             ctypes.c_char_p,
-                            ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8, ctypes.c_uint8,
+                            ctypes.c_uint8, ctypes.c_char_p, ctypes.c_char_p,
                         ]
                         lib.blit_gray_patch_3phase.restype = None
                     if hasattr(lib, "spin_until_mono"):
@@ -464,15 +469,12 @@ class Display:
         ramp = bool(getattr(self, "dither_ramp", True))
         lo_v = max(1, min(254, int(round(d_lo * 2.55))))
         hi_v = max(lo_v, min(254, int(round(d_hi * 2.55))))
-        t0 = max(1, min(250, int(getattr(self, "pwm_t0", 48))))
-        t1 = max(t0 + 1, min(252, int(getattr(self, "pwm_t1", 128))))
-        t2 = max(t1 + 1, min(254, int(getattr(self, "pwm_t2", 208))))
-        ck = (algo, lo_v, hi_v, ramp, t0, t1, t2)
+        ck = (algo, lo_v, hi_v, ramp)
         cached = getattr(self, "_rust_dither_cache", None)
         if cached is not None and cached[0] == ck:
             return cached[1], cached[2], cached[3]
         # Reuse existing _apply_dither_img tile/LUT builder once per settings change
-        if getattr(self, "_dither_tile_cache", None) is None or self._dither_tile_cache[0] != (128, 64, algo, lo_v, hi_v, ramp, t0, t1, t2):
+        if getattr(self, "_dither_tile_cache", None) is None or self._dither_tile_cache[0] != (128, 64, algo, lo_v, hi_v, ramp):
             self._apply_dither_img(Image.new("L", (128, 64), 0), algo=algo)
         tc = self._dither_tile_cache
         d_lut_bytes = bytes(tc[2])
@@ -1254,13 +1256,13 @@ class Display:
                             m1 = (m1 * 0.70 + db_f * 0.30) if db_f > m1 else (m1 * 0.85 + db_f * 0.15)
                             self._mot_1bit_b = m1
                             bud_1b = getattr(self, "_adapt_pwm_budget", 144)
-                            if m1 > 280.0:
+                            if m1 > 360.0:
                                 if bud_1b != 48:
                                     self._adapt_pwm_budget = 48
                                     shm[36:40] = struct.pack("<I", 48)
-                            elif m1 < 120.0 and bud_1b < 144:
-                                self._adapt_pwm_budget = 144
-                                shm[36:40] = struct.pack("<I", 144)
+                            elif m1 < 220.0 and bud_1b < 96:
+                                self._adapt_pwm_budget = 96
+                                shm[36:40] = struct.pack("<I", 96)
                     else:
                         # Comment (decision): Compute the Hybrid PWM byte budget deterministically in effective wire bytes (d_bytes + spans*10, matching SPAN_OVH=10 in Rust apply_hybrid_tile_budget) from measured hardware throughput, non-IO overhead (prep + lock), and ph2 motion extra bytes; avoids step-heuristic pinning (CR-782 pinned at 48B despite 1.43ms io) and prevents double-penalizing multi-span H-1/H-2/H-3 modes across 400kHz/800kHz I2C and SPI boards.
                         dt_ms = (b_dt * 1000.0) if pages_lo is not None else 6.452
@@ -1284,13 +1286,13 @@ class Display:
                             mot_b *= 0.985
                             self._mot_extra_b = mot_b
                         cap_b = int(max(48.0, min(1024.0, (dt_ms * 0.82 - ovh_ema) * rate)))
-                        # Comment (invariant): Cap moderate-motion deduction at 55% of cap_b (min_bud=80) so normal scenes smoothly trim Hybrid tiles without bang-bang PWM<->Dither bursts; only when sustained frame-to-frame motion alone exceeds 90% of the 6.45ms wire capacity (e.g. 60fps full-screen scrolling games) drop raw_bud to 48 so _resolve_hybrid_pwm_budget promotes to smooth 60fps 1-bit dither.
-                        if mot_b > cap_b * 0.90:
+                        # Comment (invariant): Deduct motion continuously up to 80% of cap_b down to min_bud=64 so Hybrid modes (H-1/H-2/H-3) trim 16x8 tiles proportionally instead of snapping between 0% and 100% dither; only drop to 48B (whole-frame 1-bit dither) when sustained full-screen motion exceeds 115% of wire capacity (e.g. 60fps full-screen scrolling games).
+                        if mot_b > cap_b * 1.15:
                             min_bud = 48
                             raw_bud = 48
                         else:
-                            min_bud = 80 if cap_b >= 96 else 48
-                            raw_bud = max(min_bud, min(cap_b, int(cap_b - min(mot_b, cap_b * 0.55))))
+                            min_bud = 64 if cap_b >= 80 else 48
+                            raw_bud = max(min_bud, min(cap_b, int(cap_b - min(mot_b, cap_b * 0.80))))
                         bud = getattr(self, "_adapt_pwm_budget", 144)
                         diff_b = raw_bud - bud
                         if abs(diff_b) >= 16 or (raw_bud == 1024 and bud != 1024):
@@ -1614,14 +1616,12 @@ class Display:
                 _, g_bytes, gm, sc_src = fast_gray
                 has_ov = not (getattr(self, "_canvas_is_black", False) and self.image.getbbox() is None)
                 ov_bytes = self.image.tobytes() if has_ov else None
-                t0 = max(1, min(250, int(getattr(self, "pwm_t0", 48))))
-                t1 = max(t0 + 1, min(252, int(getattr(self, "pwm_t1", 128))))
-                t2 = max(t1 + 1, min(254, int(getattr(self, "pwm_t2", 208))))
+                lo0, lo1, hi0, hi1, _, _ = self.get_pwm_bands()
                 _shm_b = self._shm
                 pwm_budget, in_dither, _ = self._resolve_hybrid_pwm_budget(
                     _shm_b, gm in ("hybrid", "hybrid1", "hybrid2", "hybrid3")
                 )
-                fast_sig = (g_bytes, ov_bytes, gm, sc_src, self.invert_mode, t0, t1, t2, pwm_budget, in_dither, getattr(self, "dither_algo", "bayer8"))
+                fast_sig = (g_bytes, ov_bytes, gm, sc_src, self.invert_mode, lo0, lo1, hi0, hi1, pwm_budget, in_dither, getattr(self, "dither_algo", "bayer8"))
                 if fast_sig == getattr(self, "_last_fast_sig", None):
                     return
                 self._last_fast_sig = fast_sig
@@ -1639,7 +1639,7 @@ class Display:
                 else:
                     ov_arg = None
                 res_flag = rlib.compile_gray_fullscreen(
-                    g_bytes, ov_arg, t0, t1, t2,
+                    g_bytes, ov_arg, lo0, lo1, hi0, hi1,
                     1 if self.invert_mode else 0,
                     mode_id, algo_id, d_lut_b, tile_b,
                     pwm_budget, 1 if in_dither else 0,
@@ -1947,14 +1947,14 @@ class Display:
                 else:
                     self._hybrid_in_dither = False
                     in_dither = False
-                    # Comment (invariant): Restore probe budget to 144B on hold expiry because shm_pwm_flag=0 pauses compositor budget scaling; gentle 144B recovery avoids slamming 256B and re-triggering oscillation.
-                    if pwm_budget < 144:
-                        pwm_budget = 144
+                    # Comment (invariant): Restore probe budget to 96B on hold expiry so Hybrid re-enters at partial tile dithering and slews up smoothly by 16B steps instead of snapping from 100% dither to 0% dither.
+                    if pwm_budget < 96:
+                        pwm_budget = 96
                         if shm_b is not None and len(shm_b) >= 40:
-                            shm_b[36:40] = struct.pack("<I", 144)
-            elif not in_dither and pwm_budget < 80:
-                # Comment (invariant): Trigger 1.0s dither hold on extreme bus/motion saturation (<80B, matching _hardware_render_loop's saturation drop to 48B) so full-screen scrolling games hold smooth 60fps instead of probing every 0.5s.
-                self._hybrid_dither_hold_until = now_h + 1.0
+                            shm_b[36:40] = struct.pack("<I", 96)
+            elif not in_dither and pwm_budget <= 48:
+                # Comment (invariant): Enter whole-frame 1-bit dither only at full bus/motion saturation (<=48B), keeping the 64B..256B range continuously active for proportional 16x8 tile Hybrid PWM.
+                self._hybrid_dither_hold_until = now_h + 0.5
                 self._hybrid_in_dither = True
                 in_dither = True
         return pwm_budget, in_dither, now_h
@@ -2090,7 +2090,16 @@ class Display:
             return True, None, None
         return False, None, dither_tile
 
-    def set_gray_engine_config(self, gray_mode: str = None, dither_algo: str = None, dither_lo: int = None, dither_hi: int = None, dither_ramp: bool = None, pwm_t0: int = None, pwm_t1: int = None, pwm_t2: int = None):
+    def get_pwm_bands(self):
+        """Single source of truth for narrow-band PWM bounds clamped strictly around fixed Gray Sync input anchors (85, 170)."""
+        lo_a, hi_a = 85, 170
+        lo0 = max(1, min(lo_a, int(getattr(self, "pwm_t0", lo_a - 16))))
+        lo1 = max(lo_a, min(hi_a, int(getattr(self, "pwm_lo1", lo_a + 16))))
+        hi0 = max(lo1, min(hi_a, int(getattr(self, "pwm_hi0", hi_a - 16))))
+        hi1 = max(hi_a, min(254, int(getattr(self, "pwm_t2", hi_a + 16))))
+        return lo0, lo1, hi0, hi1, lo_a, hi_a
+
+    def set_gray_engine_config(self, gray_mode: str = None, dither_algo: str = None, dither_lo: int = None, dither_hi: int = None, dither_ramp: bool = None, pwm_t0: int = None, pwm_t1: int = None, pwm_t2: int = None, pwm_lo1: int = None, pwm_hi0: int = None):
         """Updates universal Gray Engine parameters live and invalidates cached dither tiles/LUTs."""
         if gray_mode in ("hybrid", "hybrid1", "hybrid2", "hybrid3", "pwm", "dithering", "off"):
             self.gray_mode = gray_mode
@@ -2103,12 +2112,21 @@ class Display:
         if dither_ramp is not None:
             self.dither_ramp = bool(dither_ramp)
         if pwm_t0 is not None:
-            self.pwm_t0 = max(1, min(250, int(pwm_t0)))
-        if pwm_t1 is not None:
-            self.pwm_t1 = max(getattr(self, "pwm_t0", 48) + 1, min(252, int(pwm_t1)))
+            self.pwm_t0 = int(pwm_t0)
+        if pwm_lo1 is not None:
+            self.pwm_lo1 = int(pwm_lo1)
+        if pwm_hi0 is not None:
+            self.pwm_hi0 = int(pwm_hi0)
         if pwm_t2 is not None:
-            self.pwm_t2 = max(getattr(self, "pwm_t1", 128) + 1, min(254, int(pwm_t2)))
+            self.pwm_t2 = int(pwm_t2)
+        if pwm_t1 is not None and pwm_lo1 is None and pwm_hi0 is None:
+            self.pwm_lo1 = int(pwm_t1)
+            self.pwm_hi0 = int(pwm_t1)
+        lo0, lo1, hi0, hi1, _, _ = self.get_pwm_bands()
+        self.pwm_t0, self.pwm_lo1, self.pwm_hi0, self.pwm_t2 = lo0, lo1, hi0, hi1
+        self.pwm_t1 = (lo1 + hi0) // 2
         self._dither_tile_cache = None
+        self._rust_dither_cache = None
         self._pwm_gray_luts = None
 
     def _apply_dither_img(self, g_img: Image.Image, algo: str = None, d_lo: int = None, d_hi: int = None, ramp: bool = None) -> Image.Image:
@@ -2122,27 +2140,20 @@ class Display:
         lo_v = max(1, min(254, int(round(d_lo * 2.55))))
         hi_v = max(lo_v, min(254, int(round(d_hi * 2.55))))
         cache = getattr(self, "_dither_tile_cache", None)
-        t0 = max(1, min(250, int(getattr(self, "pwm_t0", 48))))
-        t1 = max(t0 + 1, min(252, int(getattr(self, "pwm_t1", 128))))
-        t2 = max(t1 + 1, min(254, int(getattr(self, "pwm_t2", 208))))
-        ck = (w, h, algo, lo_v, hi_v, ramp, t0, t1, t2)
+        ck = (w, h, algo, lo_v, hi_v, ramp)
         if cache is None or cache[0] != ck:
-            # Comment (invariant): Anchor Smooth Ramp piecewise-linearly at 85->lo_v and 170->hi_v so 4-shade Dither & Calib (0, 85, 170, 255) matches Hybrid and Dithering identically with zero luminance drift.
+            # Comment (invariant): Anchor Smooth Ramp strictly at (0->0, 85->lo_v, 170->hi_v, 255->255) independent of PWM bounds so the dither gray scale never shifts when narrowing/widening PWM ranges.
             if ramp:
-                a1 = max(t0 + 1, min(85, t1))
-                a2 = min(t2 - 1, max(170, a1 + 1))
                 d_lut = [
-                    0 if p < t0 else (
-                        int((p - t0) * lo_v / float(a1 - t0)) if p < a1 else (
-                            int(lo_v + (p - a1) * (hi_v - lo_v) / float(a2 - a1)) if p < a2 else (
-                                int(hi_v + (p - a2) * (255 - hi_v) / float(t2 - a2)) if p < t2 else 255
-                            )
+                    int(p * lo_v / 85.0) if p < 85 else (
+                        int(lo_v + (p - 85) * (hi_v - lo_v) / 85.0) if p < 170 else (
+                            int(hi_v + (p - 170) * (255 - hi_v) / 85.0)
                         )
                     )
                     for p in range(256)
                 ]
             else:
-                d_lut = [0 if p < t0 else (255 if p >= t2 else (lo_v if p < t1 else hi_v)) for p in range(256)]
+                d_lut = [0 if p < 42 else (255 if p >= 213 else (lo_v if p < 128 else hi_v)) for p in range(256)]
             nz_lut = [0] + [255] * 255
             tile_img = None
             if algo == "bayer2":
@@ -2425,9 +2436,8 @@ class Display:
             rlib_p = self._get_rust_oled_lib()
             if rlib_p is not None and hasattr(rlib_p, "blit_gray_patch_3phase"):
                 import ctypes as _ct
-                t0 = max(1, min(250, int(getattr(self, "pwm_t0", 48))))
-                t1 = max(t0 + 1, min(252, int(getattr(self, "pwm_t1", 128))))
-                t2 = max(t1 + 1, min(254, int(getattr(self, "pwm_t2", 208))))
+                lo0, lo1, hi0, hi1, _, _ = self.get_pwm_bands()
+                algo_id, d_lut_b, tile_b = self._get_rust_dither_params(bool(scaled_source))
                 b_base = getattr(self, "_rust_patch_base_buf", None)
                 if b_base is None:
                     b_base = _ct.create_string_buffer(1024)
@@ -2457,7 +2467,7 @@ class Display:
                 rlib_p.blit_gray_patch_3phase(
                     b_base, b_ph1, b_lo, b_src, has_prev_p,
                     int(x0), int(y0), int(w), int(h),
-                    gray_bytes, t0, t1, t2,
+                    gray_bytes, lo0, lo1, hi0, hi1, algo_id, d_lut_b, tile_b,
                 )
                 self.image = Image.frombytes("1", (128, 64), b_base.raw)
                 self.draw = ImageDraw.Draw(self.image)

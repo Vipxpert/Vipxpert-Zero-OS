@@ -245,6 +245,155 @@ fn pack_dither_pages(
 }
 
 /// Zero-PIL full-screen grayscale -> SH1106 3-phase PWM / Hybrid-Dither page compiler.
+/// Single-source-of-truth 4-level narrow-band PWM+Dither quantizer (0=Black, 1=PWM Lo, 2=PWM Hi, 3=White).
+/// Pixels inside [lo0..lo1] stay pure PWM Lo (1) and inside [hi0..hi1] stay pure PWM Hi (2);
+/// pixels in the 3 transition gaps (0..lo0, lo1..hi0, hi1..255) dither smoothly between adjacent levels.
+#[allow(clippy::too_many_arguments)]
+fn quantize_4level_pwm_dither(
+    gray: &[u8],
+    w: usize,
+    h: usize,
+    x_off: i32,
+    y_off: i32,
+    lo0: u8,
+    lo1: u8,
+    hi0: u8,
+    hi1: u8,
+    algo: u8,
+    d_lut: Option<&[u8]>,
+    tile: Option<&[u8]>,
+    out_levels: &mut [u8],
+) {
+    let mut tone_lut = [0u16; 256];
+    let mut is_pure = [false; 256];
+    let l0 = (lo0 as u32).max(1);
+    let l1 = (lo1 as u32).max(l0);
+    let h0 = (hi0 as u32).max(l1);
+    let h1 = (hi1 as u32).max(h0).min(254);
+    // Fixed Gray-Sync anchor densities: d_lut[85] == lo_v (PWM Lo), d_lut[170] == hi_v (PWM Hi)
+    let lo_v = d_lut.map(|l| (l[85] as u32).max(1).min(253)).unwrap_or(85);
+    let hi_v = d_lut.map(|l| (l[170] as u32).max(lo_v + 1).min(254)).unwrap_or(170);
+    for v in 0..=255u32 {
+        if v == 0 {
+            tone_lut[v as usize] = 0;
+            is_pure[v as usize] = true;
+        } else if v == 255 {
+            tone_lut[v as usize] = 765;
+            is_pure[v as usize] = true;
+        } else if v >= l0 && v <= l1 {
+            tone_lut[v as usize] = 255;
+            is_pure[v as usize] = true;
+        } else if v >= h0 && v <= h1 {
+            tone_lut[v as usize] = 510;
+            is_pure[v as usize] = true;
+        } else {
+            // Outside the narrow PWM bands, use the fixed Gray-Sync luminance d_lut[v] (no warping when bounds move)
+            let d = d_lut.map(|l| l[v as usize] as u32).unwrap_or(v);
+            if d <= lo_v {
+                tone_lut[v as usize] = ((d * 255 + (lo_v >> 1)) / lo_v) as u16;
+            } else if d <= hi_v {
+                let span = hi_v - lo_v;
+                tone_lut[v as usize] = (255 + ((d - lo_v) * 255 + (span >> 1)) / span) as u16;
+            } else {
+                let span = 255 - hi_v;
+                tone_lut[v as usize] = (510 + ((d - hi_v) * 255 + (span >> 1)) / span) as u16;
+            }
+        }
+    }
+
+    let n = w * h;
+    match algo {
+        1 | 2 | 3 => {
+            let mut buf = vec![0i32; n];
+            for i in 0..n {
+                buf[i] = tone_lut[gray[i] as usize] as i32;
+            }
+            for y in 0..h {
+                let row = y * w;
+                let n1 = row + w;
+                let n2 = n1 + w;
+                let rev = algo == 2 && (y & 1) == 1;
+                for step_x in 0..w {
+                    let x = if rev { w - 1 - step_x } else { step_x };
+                    let idx = row + x;
+                    let gv = gray[idx] as usize;
+                    if is_pure[gv] {
+                        out_levels[idx] = (tone_lut[gv] / 255) as u8;
+                        continue;
+                    }
+                    let val = buf[idx].clamp(0, 765);
+                    let lvl = ((val + 127) / 255).clamp(0, 3) as u8;
+                    out_levels[idx] = lvl;
+                    let err = val - (lvl as i32) * 255;
+                    if err == 0 {
+                        continue;
+                    }
+                    if algo == 1 {
+                        let e = err >> 3;
+                        if e != 0 {
+                            if x + 1 < w {
+                                buf[idx + 1] += e;
+                                if x + 2 < w { buf[idx + 2] += e; }
+                            }
+                            if y + 1 < h {
+                                if x > 0 { buf[n1 + x - 1] += e; }
+                                buf[n1 + x] += e;
+                                if x + 1 < w { buf[n1 + x + 1] += e; }
+                            }
+                            if y + 2 < h { buf[n2 + x] += e; }
+                        }
+                    } else if algo == 2 {
+                        let e1 = err >> 2;
+                        if e1 != 0 {
+                            if !rev {
+                                if x + 1 < w { buf[idx + 1] += err >> 1; }
+                                if y + 1 < h {
+                                    if x > 0 { buf[n1 + x - 1] += e1; }
+                                    buf[n1 + x] += e1;
+                                }
+                            } else {
+                                if x > 0 { buf[idx - 1] += err >> 1; }
+                                if y + 1 < h {
+                                    if x + 1 < w { buf[n1 + x + 1] += e1; }
+                                    buf[n1 + x] += e1;
+                                }
+                            }
+                        }
+                    } else {
+                        if x + 1 < w { buf[idx + 1] += (err * 7) >> 4; }
+                        if y + 1 < h {
+                            if x > 0 { buf[n1 + x - 1] += (err * 3) >> 4; }
+                            buf[n1 + x] += (err * 5) >> 4;
+                            if x + 1 < w { buf[n1 + x + 1] += err >> 4; }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {
+            for y in 0..h {
+                let gy = ((y_off + y as i32) & 63) as usize;
+                let row = y * w;
+                let trow = gy * 128;
+                for x in 0..w {
+                    let idx = row + x;
+                    let tone = tone_lut[gray[idx] as usize];
+                    let base = (tone / 255) as u8;
+                    let rem = (tone % 255) as u8;
+                    if rem == 0 {
+                        out_levels[idx] = base;
+                    } else if let Some(t) = tile {
+                        let gx = ((x_off + x as i32) & 127) as usize;
+                        out_levels[idx] = if rem > t[trow + gx] { base + 1 } else { base };
+                    } else {
+                        out_levels[idx] = if rem >= 128 { base + 1 } else { base };
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// mode: 0=off, 1=dithering, 2=pwm, 3=hybrid (whole-page), 4=hybrid1 (H-1 smooth tiles), 5=hybrid2 (H-2 page-spread tiles), 6=hybrid3 (H-3 checkerboard tiles)
 /// algo: 0=matrix tile (tile_ptr), 1=atkinson, 2=sierra, 3=floyd
 /// Returns: 0 (static 1-plane in out_hi), 2 (3-phase PWM in out_hi/out_ph1/out_lo),
@@ -253,9 +402,10 @@ fn pack_dither_pages(
 pub unsafe extern "C" fn compile_gray_fullscreen(
     gray_ptr: *const u8,
     overlay_ptr: *const u8,
-    t0: u8,
-    t1: u8,
-    t2: u8,
+    lo0: u8,
+    lo1: u8,
+    hi0: u8,
+    hi1: u8,
     invert: u8,
     mode: u8,
     algo: u8,
@@ -306,7 +456,9 @@ pub unsafe extern "C" fn compile_gray_fullscreen(
         return 0;
     }
 
-    // Mode 2 (Pure PWM) or Modes 3..6 (Hybrid): pack 3-phase planes directly from grayscale + overlay
+    // Mode 2 (Pure PWM) or Modes 3..6 (Hybrid): quantize narrow-band 4-level PWM+Dither and pack 3-phase planes
+    let mut levels = [0u8; 8192];
+    quantize_4level_pwm_dither(gray, 128, 64, 0, 0, lo0, lo1, hi0, hi1, algo, d_lut, tile, &mut levels);
     let mut page_costs = [0u32; 8];
     let mut total_cost: u32 = 0;
     for p in 0..8usize {
@@ -327,10 +479,11 @@ pub unsafe extern "C" fn compile_gray_fullscreen(
                         b_lo |= m;
                     }
                 } else {
-                    let v = gray[y * 128 + x];
-                    if (v >= t0) ^ inv { b_hi |= m; }
-                    if (v >= t1) ^ inv { b_ph1 |= m; }
-                    if (v >= t2) ^ inv { b_lo |= m; }
+                    let raw_lvl = levels[y * 128 + x];
+                    let lvl = if inv { 3 - raw_lvl } else { raw_lvl };
+                    if lvl >= 1 { b_hi |= m; }
+                    if lvl >= 2 { b_ph1 |= m; }
+                    if lvl >= 3 { b_lo |= m; }
                 }
             }
             hi[off + x] = b_hi;
@@ -357,8 +510,8 @@ pub unsafe extern "C" fn compile_gray_fullscreen(
         total_cost,
         gray,
         ov,
-        t0,
-        t2,
+        lo0,
+        hi1,
         inv,
         mode,
         algo,
@@ -1663,7 +1816,7 @@ pub unsafe extern "C" fn render_spectrum_bars_1bit(
                 let nv = (env[idx] * dec_k).max(0.05);
                 env[idx] = nv;
                 falls[idx] += dt_ticks;
-                let t_norm = (falls[idx] / 25.0).min(2.5);
+                let t_norm = falls[idx] / 25.0;
                 let grav = if exp_p > 0.0 { g_coeff * t_norm.powf(exp_p) } else { 0.0 };
                 let step_d = (v0_drift + grav) * dt_ticks;
                 pks[idx] = nv.max(pks[idx] - step_d);
@@ -1674,7 +1827,7 @@ pub unsafe extern "C" fn render_spectrum_bars_1bit(
             }
         } else {
             any_high = true;
-            let rel_k = 0.58f32.powf(dt_ticks);
+            let rel_k = 0.62f32.powf(dt_ticks);
             for idx in 0..20usize {
                 let v = live[idx];
                 let bv = if v >= env[idx] {
@@ -1685,14 +1838,14 @@ pub unsafe extern "C" fn render_spectrum_bars_1bit(
                 env[idx] = bv;
                 if bv >= pks[idx] {
                     pks[idx] = bv;
-                    holds[idx] = hold_frames * 0.5;
+                    holds[idx] = hold_frames;
                     falls[idx] = 0.0;
                 } else if holds[idx] > 0.0 {
                     holds[idx] = (holds[idx] - dt_ticks).max(0.0);
                     falls[idx] = 0.0;
                 } else {
                     falls[idx] += dt_ticks;
-                    let t_norm = (falls[idx] / 25.0).min(2.8);
+                    let t_norm = falls[idx] / 25.0;
                     let grav = if exp_p > 0.0 { g_coeff * t_norm.powf(exp_p) } else { 0.0 };
                     let step_d = (v0_drift + grav) * dt_ticks;
                     pks[idx] = bv.max(pks[idx] - step_d);
@@ -2220,9 +2373,13 @@ pub unsafe extern "C" fn blit_gray_patch_3phase(
     w: i32,
     h: i32,
     patch_gray: *const u8,
-    t0: u8,
-    t1: u8,
-    t2: u8,
+    lo0: u8,
+    lo1: u8,
+    hi0: u8,
+    hi1: u8,
+    algo: u8,
+    d_lut_ptr: *const u8,
+    tile_ptr: *const u8,
 ) {
     if base_1bit.is_null() || ph1_1bit.is_null() || lo_1bit.is_null() || src_gray.is_null() || patch_gray.is_null() || w <= 0 || h <= 0 {
         return;
@@ -2231,7 +2388,11 @@ pub unsafe extern "C" fn blit_gray_patch_3phase(
     let ph1 = std::slice::from_raw_parts_mut(ph1_1bit, 1024);
     let lo = std::slice::from_raw_parts_mut(lo_1bit, 1024);
     let src_g = std::slice::from_raw_parts_mut(src_gray, 8192);
-    let patch = std::slice::from_raw_parts(patch_gray, (w as usize) * (h as usize));
+    let wu = w as usize;
+    let hu = h as usize;
+    let patch = std::slice::from_raw_parts(patch_gray, wu * hu);
+    let d_lut = if d_lut_ptr.is_null() { None } else { Some(std::slice::from_raw_parts(d_lut_ptr, 256)) };
+    let tile = if tile_ptr.is_null() { None } else { Some(std::slice::from_raw_parts(tile_ptr, 8192)) };
 
     if has_prev_planes == 0 {
         ph1.copy_from_slice(base);
@@ -2248,8 +2409,10 @@ pub unsafe extern "C" fn blit_gray_patch_3phase(
         }
     }
 
-    let wu = w as usize;
-    for py in 0..(h as usize) {
+    let mut levels = vec![0u8; wu * hu];
+    quantize_4level_pwm_dither(patch, wu, hu, x0, y0, lo0, lo1, hi0, hi1, algo, d_lut, tile, &mut levels);
+
+    for py in 0..hu {
         let dy = y0 + (py as i32);
         if !(0..64).contains(&dy) {
             continue;
@@ -2257,19 +2420,20 @@ pub unsafe extern "C" fn blit_gray_patch_3phase(
         let row1 = (dy as usize) * 16;
         let rowg = (dy as usize) * 128;
         let prow = py * wu;
-        for px in 0..(w as usize) {
+        for px in 0..wu {
             let dx = x0 + (px as i32);
             if !(0..128).contains(&dx) {
                 continue;
             }
-            let v = patch[prow + px];
+            let idx = prow + px;
             let dxu = dx as usize;
-            src_g[rowg + dxu] = v;
+            src_g[rowg + dxu] = patch[idx];
+            let lvl = levels[idx];
             let bi = row1 + (dxu >> 3);
             let bm = 0x80u8 >> (dxu & 7);
-            if v >= t0 { base[bi] |= bm; } else { base[bi] &= !bm; }
-            if v >= t1 { ph1[bi] |= bm; } else { ph1[bi] &= !bm; }
-            if v >= t2 { lo[bi] |= bm; } else { lo[bi] &= !bm; }
+            if lvl >= 1 { base[bi] |= bm; } else { base[bi] &= !bm; }
+            if lvl >= 2 { ph1[bi] |= bm; } else { ph1[bi] &= !bm; }
+            if lvl >= 3 { lo[bi] |= bm; } else { lo[bi] &= !bm; }
         }
     }
 }

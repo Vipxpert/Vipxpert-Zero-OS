@@ -80,16 +80,21 @@ class SettingsApp(ListMenuApp):
         self.ui.request_render()
 
     def _open_tone_calibrator(self):
-        """Launches the live Gradient Mapping (T0/T1/T2 + Grad/Snap) tuner with PWM & 16-scale dither preview."""
-        self._tcal_orig_t0 = int(self.db.get_setting("oled_pwm_t0", str(getattr(self.display, "pwm_t0", 48))))
-        self._tcal_orig_t1 = int(self.db.get_setting("oled_pwm_t1", str(getattr(self.display, "pwm_t1", 128))))
-        self._tcal_orig_t2 = int(self.db.get_setting("oled_pwm_t2", str(getattr(self.display, "pwm_t2", 208))))
+        """Launches the live narrow-band PWM Gradient Mapping (Lo0/Lo1/Hi0/Hi1 clamped to Gray Sync) tuner."""
+        lo0, lo1, hi0, hi1, lo_v, hi_v = self.display.get_pwm_bands()
+        self._tcal_lo_v = lo_v
+        self._tcal_hi_v = hi_v
+        self._tcal_orig_lo0 = lo0
+        self._tcal_orig_lo1 = lo1
+        self._tcal_orig_hi0 = hi0
+        self._tcal_orig_hi1 = hi1
         self._tcal_orig_ramp = self.db.get_setting("oled_dither_ramp", "1" if getattr(self.display, "dither_ramp", True) else "0") != "0"
-        self._tcal_t0 = max(1, min(250, self._tcal_orig_t0))
-        self._tcal_t1 = max(self._tcal_t0 + 1, min(252, self._tcal_orig_t1))
-        self._tcal_t2 = max(self._tcal_t1 + 1, min(254, self._tcal_orig_t2))
+        self._tcal_lo0 = lo0
+        self._tcal_lo1 = lo1
+        self._tcal_hi0 = hi0
+        self._tcal_hi1 = hi1
         self._tcal_ramp = self._tcal_orig_ramp
-        self._tcal_sel = 0  # 0=T0, 1=T1, 2=T2
+        self._tcal_sel = 0  # 0=Lo0, 1=Lo1, 2=Hi0, 3=Hi1
         self.current_menu = "tone_cal"
         self.is_tuning = False
         self.ui.request_render()
@@ -268,44 +273,64 @@ class SettingsApp(ListMenuApp):
                 self.ui.request_render()
             return
         if self.current_menu == "tone_cal":
+            lo_v = getattr(self, "_tcal_lo_v", 87)
+            hi_v = getattr(self, "_tcal_hi_v", 184)
             if action == "CLICK" and char in ("2", "8"):
                 delta = -1 if char == "2" else 1
-                self._tcal_sel = (getattr(self, "_tcal_sel", 0) + delta) % 3
+                self._tcal_sel = (getattr(self, "_tcal_sel", 0) + delta) % 4
                 self.ui.request_render()
             elif action in ("CLICK", "HOLD") and char in ("4", "6"):
                 step = -4 if char == "4" else 4
                 sel = getattr(self, "_tcal_sel", 0)
                 if sel == 0:
-                    self._tcal_t0 = max(1, min(self._tcal_t1 - 4, self._tcal_t0 + step))
+                    self._tcal_lo0 = max(1, min(lo_v, self._tcal_lo0 + step))
                 elif sel == 1:
-                    self._tcal_t1 = max(self._tcal_t0 + 4, min(self._tcal_t2 - 4, self._tcal_t1 + step))
+                    self._tcal_lo1 = max(lo_v, min(self._tcal_hi0, self._tcal_lo1 + step))
+                elif sel == 2:
+                    self._tcal_hi0 = max(self._tcal_lo1, min(hi_v, self._tcal_hi0 + step))
                 else:
-                    self._tcal_t2 = max(self._tcal_t1 + 4, min(254, self._tcal_t2 + step))
-                self.display.set_gray_engine_config(pwm_t0=self._tcal_t0, pwm_t1=self._tcal_t1, pwm_t2=self._tcal_t2)
+                    self._tcal_hi1 = max(hi_v, min(254, self._tcal_hi1 + step))
+                self.display.set_gray_engine_config(
+                    pwm_t0=self._tcal_lo0, pwm_lo1=self._tcal_lo1,
+                    pwm_hi0=self._tcal_hi0, pwm_t2=self._tcal_hi1,
+                )
                 self.ui.request_render()
             elif action == "CLICK" and char == "0":
-                self._tcal_t0, self._tcal_t1, self._tcal_t2 = 48, 128, 208
-                self.display.set_gray_engine_config(pwm_t0=48, pwm_t1=128, pwm_t2=208)
+                self._tcal_lo0 = max(1, lo_v - 16)
+                self._tcal_lo1 = min(hi_v, lo_v + 16)
+                self._tcal_hi0 = max(self._tcal_lo1, hi_v - 16)
+                self._tcal_hi1 = min(254, hi_v + 16)
+                self.display.set_gray_engine_config(
+                    pwm_t0=self._tcal_lo0, pwm_lo1=self._tcal_lo1,
+                    pwm_hi0=self._tcal_hi0, pwm_t2=self._tcal_hi1,
+                )
                 self.ui.request_render()
             elif action == "CLICK" and char == "#":
                 self._tcal_ramp = not getattr(self, "_tcal_ramp", True)
                 self.display.set_gray_engine_config(dither_ramp=self._tcal_ramp)
                 self.ui.request_render()
             elif action == "CLICK" and char == "C":
-                self.db.set_setting("oled_pwm_t0", str(self._tcal_t0))
-                self.db.set_setting("oled_pwm_t1", str(self._tcal_t1))
-                self.db.set_setting("oled_pwm_t2", str(self._tcal_t2))
+                self.db.set_setting("oled_pwm_t0", str(self._tcal_lo0))
+                self.db.set_setting("oled_pwm_lo1", str(self._tcal_lo1))
+                self.db.set_setting("oled_pwm_hi0", str(self._tcal_hi0))
+                self.db.set_setting("oled_pwm_t1", str((self._tcal_lo1 + self._tcal_hi0) // 2))
+                self.db.set_setting("oled_pwm_t2", str(self._tcal_hi1))
                 self.db.set_setting("oled_dither_ramp", "1" if getattr(self, "_tcal_ramp", True) else "0")
-                self.display.set_gray_engine_config(pwm_t0=self._tcal_t0, pwm_t1=self._tcal_t1, pwm_t2=self._tcal_t2, dither_ramp=getattr(self, "_tcal_ramp", True))
+                self.display.set_gray_engine_config(
+                    pwm_t0=self._tcal_lo0, pwm_lo1=self._tcal_lo1,
+                    pwm_hi0=self._tcal_hi0, pwm_t2=self._tcal_hi1,
+                    dither_ramp=getattr(self, "_tcal_ramp", True),
+                )
                 self.current_menu = "gray_cfg"
                 self._rebuild_menu(preserve_cursor=True)
-                self.show_info_toast(f"Saved {'Grad' if getattr(self, '_tcal_ramp', True) else 'Snap'} {self._tcal_t0}/{self._tcal_t1}/{self._tcal_t2}")
+                self.show_info_toast(f"Saved L:{self._tcal_lo0}-{self._tcal_lo1} H:{self._tcal_hi0}-{self._tcal_hi1}")
                 self.ui.request_render()
             elif action == "CLICK" and char == "D":
                 self.display.set_gray_engine_config(
-                    pwm_t0=getattr(self, "_tcal_orig_t0", 48),
-                    pwm_t1=getattr(self, "_tcal_orig_t1", 128),
-                    pwm_t2=getattr(self, "_tcal_orig_t2", 208),
+                    pwm_t0=getattr(self, "_tcal_orig_lo0", 71),
+                    pwm_lo1=getattr(self, "_tcal_orig_lo1", 103),
+                    pwm_hi0=getattr(self, "_tcal_orig_hi0", 168),
+                    pwm_t2=getattr(self, "_tcal_orig_hi1", 200),
                     dither_ramp=getattr(self, "_tcal_orig_ramp", True),
                 )
                 self.current_menu = "gray_cfg"
@@ -512,20 +537,32 @@ class SettingsApp(ListMenuApp):
             return
         if self.current_menu == "tone_cal":
             from PIL import Image
-            t0 = getattr(self, "_tcal_t0", 48)
-            t1 = getattr(self, "_tcal_t1", 128)
-            t2 = getattr(self, "_tcal_t2", 208)
+            lo0 = getattr(self, "_tcal_lo0", 71)
+            lo1 = getattr(self, "_tcal_lo1", 103)
+            hi0 = getattr(self, "_tcal_hi0", 168)
+            hi1 = getattr(self, "_tcal_hi1", 200)
+            lo_v = getattr(self, "_tcal_lo_v", 87)
+            hi_v = getattr(self, "_tcal_hi_v", 184)
             ramp = getattr(self, "_tcal_ramp", True)
             sel = getattr(self, "_tcal_sel", 0)
-            s0 = f">{t0}<" if sel == 0 else str(t0)
-            s1 = f">{t1}<" if sel == 1 else str(t1)
-            s2 = f">{t2}<" if sel == 2 else str(t2)
-            self.display.draw_text(2, 0, f"T0:{s0} T1:{s1}", font_type="small")
-            self.display.draw_text(2, 12, f"T2:{s2} {'Grad' if ramp else 'Snap'} #:M", font_type="small")
-            self.display.draw_text(2, 24, "2/8:Sel 4/6:+- 0:Def C/D", font_type="small")
-            for tx in (t0, t1, t2):
-                px = max(0, min(127, int(tx * 127 / 255)))
+            s0 = f">{lo0}<" if sel == 0 else str(lo0)
+            s1 = f">{lo1}<" if sel == 1 else str(lo1)
+            s2 = f">{hi0}<" if sel == 2 else str(hi0)
+            s3 = f">{hi1}<" if sel == 3 else str(hi1)
+            self.display.draw_text(1, 0, f"L:{s0}-{s1} H:{s2}-{s3}", font_type="small")
+            self.display.draw_text(1, 12, f"Sync:{lo_v}/{hi_v} {'Grad' if ramp else 'Snap'} #:M", font_type="small")
+            self.display.draw_text(1, 24, "2/8:Sel 4/6:+- 0:Def C/D", font_type="small")
+            p_l0 = max(0, min(127, int(lo0 * 127 / 255)))
+            p_l1 = max(0, min(127, int(lo1 * 127 / 255)))
+            p_h0 = max(0, min(127, int(hi0 * 127 / 255)))
+            p_h1 = max(0, min(127, int(hi1 * 127 / 255)))
+            self.display.draw.line((p_l0, 36, p_l1, 36), fill=1)
+            self.display.draw.line((p_h0, 36, p_h1, 36), fill=1)
+            for px in (p_l0, p_l1, p_h0, p_h1):
                 self.display.draw.line((px, 36, px, 38), fill=1)
+            for ax in (lo_v, hi_v):
+                apx = max(0, min(127, int(ax * 127 / 255)))
+                self.display.draw.point((apx, 35), fill=1)
             # Comment (order): Paste the 16-scale dither bar onto self.image BEFORE draw_gray_frame() so ph1/lo snapshot it at full 3/3 (100% white) duty instead of 1/3 (33% dark gray).
             scale_row = bytes(int((x // 8) * 255 / 15) for x in range(128))
             if hasattr(self.display, "_apply_dither_img"):
@@ -1309,13 +1346,11 @@ class SettingsApp(ListMenuApp):
             lo_v = int(self.db.get_setting("oled_dither_lo", str(getattr(self.display, "dither_lo", 42))))
             hi_v = int(self.db.get_setting("oled_dither_hi", str(getattr(self.display, "dither_hi", 70))))
             pwm_ms = float(self.db.get_setting("oled_pwm_dt", str(getattr(self.display, "_pwm_base_dt", 0.006451948)))) * 1e3
-            t0 = int(self.db.get_setting("oled_pwm_t0", str(getattr(self.display, "pwm_t0", 48))))
-            t1 = int(self.db.get_setting("oled_pwm_t1", str(getattr(self.display, "pwm_t1", 128))))
-            t2 = int(self.db.get_setting("oled_pwm_t2", str(getattr(self.display, "pwm_t2", 208))))
+            lo0, lo1, hi0, hi1, _, _ = self.display.get_pwm_bands()
             items = [
                 {"name": "Gray Mode", "suffix": gm_lbl, "end_indicator": ">", "action": self._open_gray_mode_calibrator},
                 {"name": "Dither & Calib", "suffix": alg, "end_indicator": ">", "action": self._open_gray_calibrator},
-                {"name": "Gradient Mapping", "suffix": f"{t0}/{t1}/{t2}", "end_indicator": ">", "action": self._open_tone_calibrator},
+                {"name": "Gradient Mapping", "suffix": f"{lo0}-{lo1}|{hi0}-{hi1}", "end_indicator": ">", "action": self._open_tone_calibrator},
                 {"name": "PWM Sync Cal", "suffix": f"{pwm_ms:.2f}ms", "end_indicator": ">", "action": self._open_pwm_calibrator},
             ]
         elif self.current_menu == "hw_diag":
